@@ -85,3 +85,34 @@ CREATE TABLE IF NOT EXISTS node_usage (
  node_id INTEGER NOT NULL REFERENCES nodes ON DELETE CASCADE, record_at INTEGER NOT NULL,
  u INTEGER NOT NULL,d INTEGER NOT NULL,PRIMARY KEY(node_id,record_at)
 );
+CREATE TABLE IF NOT EXISTS gateway_payments(
+ track_id INTEGER PRIMARY KEY CHECK(track_id>0),trade_no TEXT NOT NULL REFERENCES orders(trade_no),
+ amount INTEGER NOT NULL CHECK(amount>0),created_at INTEGER NOT NULL DEFAULT(unixepoch()),
+ verified_at INTEGER, outcome TEXT CHECK(outcome IN('subscription','balance'))
+);
+CREATE INDEX IF NOT EXISTS payment_trade ON gateway_payments(trade_no);
+CREATE TABLE IF NOT EXISTS gift_cards(
+ id INTEGER PRIMARY KEY, code TEXT UNIQUE NOT NULL, type INTEGER NOT NULL CHECK(type BETWEEN 1 AND 5),
+ value INTEGER NOT NULL, plan_id INTEGER REFERENCES plans, remaining INTEGER NOT NULL CHECK(remaining>=0),
+ starts INTEGER,ends INTEGER,created_at INTEGER DEFAULT(unixepoch())
+);
+CREATE TABLE IF NOT EXISTS gift_uses(
+ card_id INTEGER NOT NULL REFERENCES gift_cards, user_id INTEGER NOT NULL REFERENCES users,
+ used_at INTEGER DEFAULT(unixepoch()),PRIMARY KEY(card_id,user_id)
+);
+CREATE TABLE IF NOT EXISTS invites(
+ id INTEGER PRIMARY KEY,user_id INTEGER NOT NULL REFERENCES users,code TEXT UNIQUE NOT NULL,created_at INTEGER DEFAULT(unixepoch())
+);
+CREATE TABLE IF NOT EXISTS referrals(
+ user_id INTEGER PRIMARY KEY REFERENCES users,referrer INTEGER NOT NULL REFERENCES users,
+ invite_id INTEGER NOT NULL REFERENCES invites,CHECK(user_id<>referrer)
+);
+CREATE TABLE IF NOT EXISTS commissions(
+ id INTEGER PRIMARY KEY,trade_no TEXT UNIQUE NOT NULL REFERENCES orders(trade_no),
+ user_id INTEGER NOT NULL REFERENCES users,order_amount INTEGER NOT NULL,get_amount INTEGER NOT NULL,
+ created_at INTEGER DEFAULT(unixepoch())
+);
+CREATE TABLE IF NOT EXISTS referral_settings(
+ id INTEGER PRIMARY KEY CHECK(id=1),rate INTEGER NOT NULL CHECK(rate BETWEEN 0 AND 50)
+);
+INSERT OR IGNORE INTO referral_settings(id,rate) VALUES(1,0);

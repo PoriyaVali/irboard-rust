@@ -15,6 +15,8 @@ const pages = {
   plan:['پلن‌ها','◇',{name:'نام پلن',transfer_enable:['حجم (GiB)',fmt],month_price:['قیمت',amount],enabled:['وضعیت',state]},['ساخت پلن','save',{name:'نام پلن',transfer_enable:'حجم (GiB)',month_price:'قیمت ماهانه (ریال)'}]],
   order:['سفارش‌ها','▤',{email:'کاربر',name:'پلن',total_amount:['مبلغ',amount],status:['وضعیت',n=>['در انتظار','در حال پردازش','لغوشده','پرداخت‌شده'][n]],created_at:['تاریخ',date],trade_no:'شماره سفارش'}],
   ledger:['تراکنش‌ها','⇄',{email:'کاربر',amount:['مبلغ',amount],reference:'مرجع',created_at:['تاریخ',date]}],
+  invite:['دعوت‌ها','↗',{code:'کد',email:'دعوت‌کننده',registrations:['ثبت‌نام',fmt],rate:['درصد پاداش',fmt]},['تنظیم پاداش','rate',{rate:'درصد پاداش از خریدهای بعدی (۰ تا ۵۰)'}]],
+  giftcard:['کارت هدیه','☆',{code:'کد هدیه',type:['نوع',n=>['','اعتبار','روز','حجم','بازنشانی','پلن'][n]],value:['مقدار',fmt],remaining:['باقی‌مانده',fmt]},['ساخت کارت','generate',{type:'نوع (۱ اعتبار، ۲ روز، ۳ حجم، ۴ بازنشانی، ۵ پلن)',value:'مقدار (ریال، روز، GiB، صفر یا تعداد روز پلن)',plan_id:'شناسه پلن فقط برای نوع ۵',limit_use:'تعداد استفاده'}]],
   coupon:['تخفیف‌ها','%',{code:'کد',percent:['درصد',fmt],uses:['رزرو یا مصرف',fmt],enabled:['وضعیت',state]},['ساخت کد','generate',{code:'کد تخفیف',percent:'درصد تخفیف'}]],
   ticket:['تیکت‌ها','◌',{email:'کاربر',subject:'موضوع',updated_at:['آخرین تغییر',date],status:['وضعیت',n=>n?'بسته':'باز']}],
   notice:['اطلاعیه‌ها','◈',{title:'عنوان',content:'متن',created_at:['تاریخ',date]},['انتشار اطلاعیه','save',{title:'عنوان',content:'متن اطلاعیه'}]],
@@ -56,7 +58,7 @@ function edit(title,route,fields={},defaults={},comments=[]){
   for(const [name,label] of Object.entries(fields)){
     const input=document.createElement(['body','content','message','feed'].includes(name)?'textarea':'input');
     if(['password','email'].includes(name)){input.type=name; input.autocomplete=name==='password'?'new-password':'off';}
-    input.name=name; input.required=true; input.maxLength=2000;
+    input.name=name; input.required=!(page==='giftcard'&&name==='plan_id'); input.maxLength=2000;
     if(['amount','transfer_enable','month_price','percent','plan_id'].includes(name)){
       input.type='number'; input.min=name==='month_price'?0:1;
       if(name==='percent') input.max=100;
@@ -100,6 +102,7 @@ function actions(row){
       {plan_id:'شناسه پلن'},{id},[row.name,...await bindings()]),true);
   }
   if(['plan','coupon','server/v2node'].includes(page))change(row.enabled?'غیرفعال کردن':'فعال کردن',page==='coupon'?'show':'update',{enabled:1-row.enabled});
+  if(page==='giftcard'&&row.remaining)change('ابطال','drop',{},true);
   if(page==='order'&&!row.status)change('لغو سفارش','cancel',{},true);
   if(page==='ticket'){
     button('گفت‌وگو',async()=>{
@@ -120,7 +123,7 @@ function draw(){
   const cols=pages[page][2], query=$('#q').value.trim().toLowerCase();
   const data=records.filter(r=>Object.values(r).some(x=>String(x).toLowerCase().includes(query)));
   const header=el('tr','');
-  const buttons=!['audit','ledger'].includes(page);
+  const buttons=!['audit','ledger','invite'].includes(page);
   for(const label of ['شناسه',...Object.values(cols),...(buttons?['عملیات']:[])])header.append(el('th',Array.isArray(label)?label[0]:label));
   $('thead').replaceChildren(header);
   $('tbody').replaceChildren();

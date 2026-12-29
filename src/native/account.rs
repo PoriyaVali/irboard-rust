@@ -42,6 +42,14 @@ pub(super) fn authenticate(db: &Db, path: &str, p: &V, register: bool) -> Result
     if path == "admin/user/generate" {
         return Ok(data(json!(db.last_insert_rowid())));
     }
+    if path.ends_with("/register")
+        && let Some(code) = p["invite_code"]
+            .as_str()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+    {
+        rewards::attach(db, db.last_insert_rowid(), code)?;
+    }
     let record = db
         .query_row(
             "SELECT id,password,token,banned FROM users WHERE email=?",
@@ -78,7 +86,7 @@ pub(super) fn authenticate(db: &Db, path: &str, p: &V, register: bool) -> Result
 }
 const TRAFFIC: &str = "SELECT user_id,u,d,record_at,1 server_rate FROM traffic WHERE user_id=?1 AND record_at>=CASE WHEN ?2>0 THEN unixepoch('now','start of day')-86400*?2 ELSE unixepoch('now','start of month') END ORDER BY record_at DESC";
 const PROFILE: &str = "SELECT email,uuid,balance,created_at,last_login_at,expired_at,plan_id,transfer_enable,banned,remind_traffic,remind_expire,0 is_staff,0 commission_balance,0 auto_renewal,0 reserved_count,NULL device_limit,NULL telegram_id FROM users WHERE id=?";
-const COUNTS: &str = "SELECT (SELECT count(*) FROM orders WHERE status=0 AND user_id=?1),(SELECT count(*) FROM tickets WHERE status=0 AND user_id=?1)";
+const COUNTS: &str = "SELECT (SELECT count(*) FROM orders WHERE status=0 AND user_id=?1),(SELECT count(*) FROM tickets WHERE status=0 AND user_id=?1),(SELECT count(*) FROM referrals WHERE referrer=?1)";
 const SESSIONS: &str = "SELECT id session_id,created_at login_at,expires,digest=? current FROM sessions WHERE user_id=? AND expires>unixepoch()";
 
 pub(super) fn handle(db: &Db, id: i64, route: &str, p: &V, auth: &str) -> Result<V> {
@@ -93,7 +101,11 @@ pub(super) fn handle(db: &Db, id: i64, route: &str, p: &V, auth: &str) -> Result
             json!({"currency":"IRR","currency_symbol":"﷼","is_telegram":0,"withdraw_close":1,"withdraw_methods":[]})
         }
         "getStat" => db.query_row(COUNTS, [id], |r| {
-            Ok(json!([r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, 0]))
+            Ok(json!([
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?
+            ]))
         })?,
         "getActiveSession" => rows(db, SESSIONS, params![digest(auth), id])?,
         "removeActiveSession" => json!(

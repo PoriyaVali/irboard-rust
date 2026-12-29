@@ -172,6 +172,7 @@ pub(super) fn handle(db: &Db, id: i64, route: &str, p: &V, base: &str) -> Result
                         "INSERT INTO ledger(user_id,amount,reference) VALUES(?,?,?)",
                         params![id, -amount, format!("order:{trade}")],
                     )?;
+                    rewards::commission(db, id, trade, amount)?;
                     return Ok(json!({"type":-1,"data":true}));
                 }
                 _ => return Err(MISSING),

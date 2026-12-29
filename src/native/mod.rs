@@ -4,6 +4,8 @@ mod commerce;
 mod import;
 mod manage;
 mod nodes;
+mod payment;
+mod rewards;
 mod subscriptions;
 mod support;
 
@@ -27,9 +29,11 @@ use uuid::Uuid;
 
 #[derive(Clone)]
 pub struct Store {
+    gateway: Option<payment::Gateway>,
     db: Arc<Mutex<Db>>,
     base: String,
     register: bool,
+    invite_required: bool,
     attempts: Arc<Mutex<Vec<Instant>>>,
 }
 #[derive(Debug)]
@@ -122,7 +126,7 @@ fn dispatch(
         .get(header::CONTENT_TYPE)
         .is_some_and(|v| v.as_bytes().starts_with(b"application/json"));
     let mut p = parse(uri.query().unwrap_or("").as_bytes(), false)?;
-    if method == Method::HEAD && path == "user/resetSecurity" {
+    if method == Method::HEAD && matches!(path, "user/resetSecurity" | "user/invite/save") {
         return Err(Error(405, "GET required"));
     }
     if ["password", "old_password", "new_password"]
@@ -152,6 +156,16 @@ fn dispatch(
         .or_else(|| p["auth_data"].as_str())
         .unwrap_or("");
     let auth = auth.strip_prefix("Bearer ").unwrap_or(auth);
+    if path == "guest/payment/zibal" {
+        return payment::callback(&store, &p);
+    }
+    if path == "user/order/checkout" && p.get("method").is_some() && !p["method"].is_null() {
+        match number(&p, "method")? {
+            2 => return payment::request(&store, auth, &p),
+            0 | 1 => {}
+            _ => return Err(INVALID),
+        }
+    }
     if path.starts_with("passport/") || path == "user/changePassword" {
         let mut times = store.attempts.lock().map_err(|_| INTERNAL)?;
         times.retain(|t| t.elapsed() < Duration::from_secs(60));
@@ -191,11 +205,25 @@ fn dispatch(
     } else if path == "client/subscribe" {
         commerce::feed(&tx, &p)?
     } else if path.starts_with("passport/") {
+        if path == "passport/auth/register"
+            && store.invite_required
+            && field(&p, "invite_code").is_err()
+        {
+            return Err(Error(422, "کد دعوت الزامی است"));
+        }
         Json(account::authenticate(&tx, path, &p, store.register)?).into_response()
     } else {
         let uid:i64=tx.query_row("SELECT user_id FROM sessions JOIN users ON users.id=user_id WHERE digest=? AND expires>unixepoch() AND banned=0",[digest(auth)],|r|r.get(0)).optional()?.ok_or(DENIED)?;
         let route = path.trim_start_matches("user/");
-        let v = if route == "server/fetch" {
+        let v = if route.starts_with("invite/") {
+            rewards::invite(&tx, uid, route, &p)?
+        } else if route == "redeemgiftcard" {
+            rewards::redeem(&tx, uid, &p)?
+        } else if route == "order/getPaymentMethod" && store.gateway.is_some() {
+            data(
+                json!([{"id":1,"name":"اعتبار حساب","payment":"Balance"},{"id":2,"name":"زیبال","payment":"ZibalPayment"}]),
+            )
+        } else if route == "server/fetch" {
             data(subscriptions::servers(&tx, uid)?)
         } else if route == "stat/getDeviceLog" {
             let days = number(&p, "days").unwrap_or(30).clamp(1, 35);
@@ -257,6 +285,7 @@ pub fn open(
     path: &str,
     base: &str,
     register: bool,
+    invite_required: bool,
 ) -> std::result::Result<Option<Router>, Box<dyn std::error::Error>> {
     if path.is_empty() || path == ":memory:" {
         return Err("use a persistent IRBOARD_DB file".into());
@@ -268,6 +297,7 @@ pub fn open(
         return Ok(None);
     }
     let mut r = admin::router().route("/api/v2/server/config", get(api).post(api));
+    r = r.route("/api/v1/guest/payment/zibal", get(api).post(api));
     for prefix in ["UniProxy", "uniProxy"] {
         for action in ["config", "user", "alivelist"] {
             r = r.route(&format!("/api/v1/server/{prefix}/{action}"), get(api));
@@ -280,6 +310,9 @@ pub fn open(
         }
     }
     for name in [
+        "user/invite/save",
+        "user/invite/fetch",
+        "user/invite/details",
         "user/server/fetch",
         "user/stat/getDeviceLog",
         "user/knowledge/fetch",
@@ -309,6 +342,7 @@ pub fn open(
         "user/changePassword",
         "user/update",
         "user/removeActiveSession",
+        "user/redeemgiftcard",
         "user/coupon/check",
         "user/logout",
         "user/order/save",
@@ -323,9 +357,11 @@ pub fn open(
     Ok(Some(
         r.layer(axum::extract::DefaultBodyLimit::max(32768))
             .with_state(Store {
+                gateway: payment::Gateway::from_env()?,
                 db: Arc::new(Mutex::new(db)),
                 base: base.trim_end_matches('/').into(),
                 register,
+                invite_required,
                 attempts: Default::default(),
             }),
     ))

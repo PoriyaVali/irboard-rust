@@ -19,6 +19,8 @@ pub(super) fn router() -> Router<Store> {
     for name in [
         "server/v2node/plans",
         "server/v2node/fetch",
+        "invite/fetch",
+        "giftcard/fetch",
         "stat/getStat",
         "user/fetch",
         "user/getUserInfoById",
@@ -38,6 +40,9 @@ pub(super) fn router() -> Router<Store> {
         "server/v2node/bind",
         "server/v2node/unbind",
         "server/v2node/update",
+        "invite/rate",
+        "giftcard/generate",
+        "giftcard/drop",
         "user/generate",
         "user/feed",
         "user/ban",
@@ -117,6 +122,9 @@ const STATS:&str="SELECT
  (SELECT coalesce(sum(total_amount),0) FROM orders WHERE status=3) sales";
 const USERS: &str = "SELECT u.id,email,banned,balance,plan_id,p.name AS plan,expired_at,u.u+u.d AS used,u.transfer_enable FROM users u LEFT JOIN plans p ON p.id=u.plan_id WHERE (?1 IS NULL OR u.id=?1) ORDER BY u.id DESC";
 pub(super) fn handle(db: &Db, route: &str, p: &V) -> Result<V> {
+    if route.starts_with("invite/") || route.starts_with("giftcard/") {
+        return rewards::admin(db, route, p);
+    }
     let id = || number(p, "id");
     let v = match route {
         "server/v2node/bind" => subscriptions::bind(db, p)?,

@@ -17,6 +17,7 @@ serde_urlencoded = "0.7.1"
 sha2 = "0.10"
 base64 = "0.22"
 percent-encoding = "2"
+ureq = { version = "3", features = ["json"] }
 
 [profile.release]
 strip = true
