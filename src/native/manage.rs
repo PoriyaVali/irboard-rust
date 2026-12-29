@@ -5,6 +5,10 @@ pub(super) fn run(
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
     let tx = db.unchecked_transaction()?;
     let a: Vec<_> = args.iter().map(String::as_str).collect();
+    if let [mode @ ("import" | "check-import"), path, unit] = a.as_slice() {
+        drop(tx);
+        return import::run(db, path, unit, *mode == "import");
+    }
     if let ["node", name, path] = a.as_slice() {
         let input: V = serde_json::from_slice(&std::fs::read(path)?)?;
         let config = nodes::normalize(input).map_err(|_| "invalid node configuration")?;

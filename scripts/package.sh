@@ -11,6 +11,7 @@ mkdir -p "$root/legacy" "$(dirname "$out")"
 install -m755 target/release/irboard-rust "$root/"
 install -m755 scripts/panel "$root/"
 cp README.md LICENSE guest.example.json "$root/"
+cp scripts/export.sql "$root/"
 rev=$(git rev-parse HEAD:legacy)
 git -C legacy archive "$rev" LICENSE public/fonts public/theme/default/assets resources/rules/default.dm-app.json | tar -xf - -C "$root/legacy"
 (cd "$stage" && zip -qr runtime.zip irboard-rust)
