@@ -1,0 +1,9 @@
+{
+  "app_name": "Irboard",
+  "app_description": "پنل مدیریت اشتراک",
+  "app_url": "http://127.0.0.1:8080",
+  "email_verify": 0,
+  "invite_force": 0,
+  "email_whitelist_enable": 0,
+  "recaptcha_enable": 0
+}
