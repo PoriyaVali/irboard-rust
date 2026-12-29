@@ -1,4 +1,4 @@
-use crate::http::handlers::{auth, dashboard, tickets};
+use crate::http::handlers::{auth, dashboard, shop, tickets};
 use laravel::auth::{Authenticate, RedirectIfAuthenticated};
 use laravel::http::middleware::Throttle;
 use laravel::prelude::*;
@@ -14,6 +14,13 @@ pub fn routes(route: &mut Router) {
     });
     route.middleware(Authenticate).group(|route| {
         route.get("/dashboard", dashboard::show);
+        route.get("/shop", shop::show);
+        route.post("/plans", shop::publish);
+        route.post("/plans/{id}/disable", shop::disable);
+        route.post("/credit", shop::credit);
+        route.post("/plans/{id}/order", shop::order);
+        route.post("/orders/{id}/pay", shop::pay);
+        route.post("/orders/{id}/cancel", shop::cancel);
         route.post("/logout", auth::logout);
         route
             .post("/tickets", tickets::open)

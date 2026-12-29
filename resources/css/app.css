@@ -234,3 +234,20 @@ article strong {
         padding-top: 16px;
     }
 }
+nav {
+    flex-wrap: wrap;
+    height: auto;
+    padding-block: 16px;
+}
+@media (max-width: 620px) {
+    nav {
+        gap: 10px;
+        font-size: 14px;
+    }
+    nav > a:first-child {
+        width: 100%;
+    }
+    nav .quiet {
+        padding: 6px 9px;
+    }
+}

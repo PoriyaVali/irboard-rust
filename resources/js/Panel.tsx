@@ -29,6 +29,8 @@ export function Panel({ title, children }: { title: string; children: ReactNode 
                     <Link href="/dashboard">
                         <Brand />
                     </Link>
+                    <Link href="/dashboard">پشتیبانی</Link>
+                    <Link href="/shop">اشتراک و کیف پول</Link>
                     <Link href="/logout" method="post" as="button" className="quiet">
                         خروج از حساب
                     </Link>
