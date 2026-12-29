@@ -3,3 +3,6 @@
 /.env
 /guest.json
 /irboard-rust
+
+*.sqlite*
+*.db*

@@ -1,5 +1,6 @@
 mod config;
 mod dashboard;
+mod native;
 use axum::{
     Json, Router,
     body::Body,
@@ -126,6 +127,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err("use a separate local backend port".into());
     }
+    let database = env::var("IRBOARD_DB").ok();
+    if database.is_some() && (backend.is_some() || !addr.ip().is_loopback()) {
+        return Err("native storage requires loopback and no IRBOARD_BACKEND".into());
+    }
+    if database.is_none() && env::args().len() > 1 {
+        return Err("commands require IRBOARD_DB".into());
+    }
     let mut router = Router::new().route(
         "/healthz",
         get(|| async { Json(json!({"status":"ok","service":"irboard-rust"})) }),
@@ -143,6 +151,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             router = router.route("/", get(move || async move { axum::response::Html(html) }));
         }
         let public = config::guest(&data);
+        if let Some(db) = database {
+            let register = env::var("IRBOARD_REGISTER").as_deref() == Ok("1");
+            let guest = &public["data"];
+            if register
+                && [
+                    "is_email_verify",
+                    "is_invite_force",
+                    "is_recaptcha",
+                    "email_whitelist_suffix",
+                ]
+                .iter()
+                .any(|k| guest[*k] != 0)
+            {
+                return Err(
+                    "native registration does not implement the requested verification policy"
+                        .into(),
+                );
+            }
+            let base = data["app_url"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("http://{addr}"));
+            let Some(api) = native::open(&db, &base, register)? else {
+                return Ok(());
+            };
+            router = router.merge(api.with_state(()));
+        }
         router = router.route(
             "/api/v1/guest/comm/config",
             get(move || async move { Json(public) }),

@@ -1,0 +1,153 @@
+use super::*;
+fn plan(db: &Db, id: i64) -> Result<V> {
+    one(
+        db,
+        "SELECT id,name,month_price,transfer_enable,enabled AS show,1 renew FROM plans WHERE id=?",
+        [id],
+    )
+}
+pub(super) fn feed(db: &Db, p: &V) -> Result<Response> {
+    let s = one(
+        db,
+        "SELECT feed,u,d,transfer_enable,expired_at FROM users WHERE token=? AND banned=0 AND expired_at>unixepoch() AND u+d<transfer_enable AND feed IS NOT NULL",
+        [field(p, "token")?],
+    )?;
+    let usage = format!(
+        "upload={}; download={}; total={}; expire={}",
+        s["u"], s["d"], s["transfer_enable"], s["expired_at"]
+    );
+    Ok((
+        [
+            ("subscription-userinfo", usage),
+            ("x-content-type-options", "nosniff".into()),
+        ],
+        s["feed"].as_str().ok_or(MISSING)?.to_owned(),
+    )
+        .into_response())
+}
+pub(super) fn handle(db: &Db, id: i64, route: &str, p: &V, base: &str) -> Result<V> {
+    let value = match route {
+        "resetSecurity" => {
+            let new_token = token();
+            db.execute(
+                "UPDATE users SET token=?,uuid=?,feed=NULL WHERE id=?",
+                params![new_token, Uuid::new_v4().to_string(), id],
+            )?;
+            json!(format!("{base}/api/v1/client/subscribe?token={new_token}"))
+        }
+        "getSubscribe" => {
+            let mut s = one(
+                db,
+                "SELECT email,uuid,token,plan_id,expired_at,transfer_enable,u,d,0 is_staff,0 auto_renewal,NULL device_limit FROM users WHERE id=?",
+                [id],
+            )?;
+            if let Some(pid) = s["plan_id"].as_i64() {
+                s["plan"] = plan(db, pid)?
+            }
+            s["subscribe_url"] = json!(format!(
+                "{base}/api/v1/client/subscribe?token={}",
+                s["token"].as_str().ok_or(INTERNAL)?
+            ));
+            s["ips"] = json!([]);
+            s["alive_ip"] = json!(0);
+            s
+        }
+        "plan/fetch" => {
+            let v = if p.get("id").is_some() {
+                let v = plan(db, number(p, "id")?)?;
+                if v["show"] != 1 {
+                    return Err(MISSING);
+                }
+                v
+            } else {
+                rows(
+                    db,
+                    "SELECT id,name,month_price,transfer_enable,1 AS show,1 renew FROM plans WHERE enabled=1 ORDER BY id",
+                    [],
+                )?
+            };
+            return Ok(json!({"data":v,"gift_purchase_enabled":false}));
+        }
+        "order/save" => {
+            if field(p, "period")? != "month_price"
+                || p["coupon_code"].as_str().is_some_and(|s| !s.is_empty())
+            {
+                return Err(INVALID);
+            }
+            let trade = token();
+            if db.execute("INSERT INTO orders(trade_no,user_id,plan_id,total_amount) SELECT ?,?,id,month_price FROM plans WHERE id=? AND enabled=1",params![trade,id,number(p,"plan_id")?])?!=1{return Err(MISSING)}
+            json!(trade)
+        }
+        "order/fetch" => {
+            let status = if p.get("status").is_some() {
+                Some(number(p, "status")?)
+            } else {
+                None
+            };
+            let mut list = rows(
+                db,
+                "SELECT trade_no,plan_id,period,total_amount,status,created_at,paid_at FROM orders WHERE user_id=?1 AND (?2 IS NULL OR status=?2) ORDER BY id DESC",
+                params![id, status],
+            )?;
+            for o in list.as_array_mut().unwrap() {
+                o["plan"] = plan(db, number(o, "plan_id")?)?
+            }
+            list
+        }
+        "order/getPaymentMethod" => json!([{"id":1,"name":"اعتبار حساب","payment":"Balance"}]),
+        _ => {
+            let trade = field(p, "trade_no")?;
+            let mut o = one(
+                db,
+                "SELECT trade_no,plan_id,period,total_amount,status,created_at,paid_at FROM orders WHERE user_id=? AND trade_no=?",
+                params![id, trade],
+            )?;
+            let pid = number(&o, "plan_id")?;
+            match route {
+                "order/detail" => {
+                    o["plan"] = plan(db, pid)?;
+                    o
+                }
+                "order/check" => o["status"].clone(),
+                "order/cancel" | "order/checkout" if o["status"] != 0 => {
+                    return Err(Error(409, "سفارش باز نیست"));
+                }
+                "order/cancel" => {
+                    db.execute("UPDATE orders SET status=2 WHERE trade_no=?", [trade])?;
+                    json!(true)
+                }
+                "order/checkout" => {
+                    let amount = number(&o, "total_amount")?;
+                    let pl = plan(db, pid)?;
+                    if pl["show"] != 1 {
+                        return Err(MISSING);
+                    }
+                    let quota = number(&pl, "transfer_enable")? * 1073741824;
+                    // Keep the current period's usage on early renewal.
+                    let updated = db.execute(
+                        "UPDATE users SET balance=balance-?1,plan_id=?2,transfer_enable=CASE WHEN expired_at>unixepoch() THEN transfer_enable+?3 ELSE ?3 END,
+ u=CASE WHEN expired_at>unixepoch() THEN u ELSE 0 END,
+ d=CASE WHEN expired_at>unixepoch() THEN d ELSE 0 END,
+ expired_at=max(coalesce(expired_at,0),unixepoch())+2592000
+ WHERE id=?4 AND balance>=?1 AND (expired_at IS NULL OR expired_at<=unixepoch() OR plan_id=?2)",
+                        params![amount, pid, quota, id],
+                    )?;
+                    if updated != 1 {
+                        return Err(Error(409, "اعتبار کافی نیست یا پلن دیگری فعال است"));
+                    }
+                    db.execute(
+                        "UPDATE orders SET status=3,paid_at=unixepoch() WHERE trade_no=?",
+                        [trade],
+                    )?;
+                    db.execute(
+                        "INSERT INTO ledger(user_id,amount,reference) VALUES(?,?,?)",
+                        params![id, -amount, format!("order:{trade}")],
+                    )?;
+                    return Ok(json!({"type":-1,"data":true}));
+                }
+                _ => return Err(MISSING),
+            }
+        }
+    };
+    Ok(data(value))
+}
