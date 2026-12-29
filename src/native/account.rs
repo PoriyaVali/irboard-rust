@@ -91,6 +91,17 @@ const SESSIONS: &str = "SELECT id session_id,created_at login_at,expires,digest=
 
 pub(super) fn handle(db: &Db, id: i64, route: &str, p: &V, auth: &str) -> Result<V> {
     let value = match route {
+        "wallet/options" => json!(
+            [100000, 500000, 1000000, 2000000, 5000000, 10000000]
+                .into_iter()
+                .map(|amount| json!({"amount":amount,"bonus":0,"total":amount}))
+                .collect::<Vec<_>>()
+        ),
+        "wallet/history" => rows(
+            db,
+            "SELECT trade_no,total_amount AS amount,status,created_at,paid_at FROM orders WHERE user_id=? AND period='deposit' AND status IN (2,3) ORDER BY id DESC LIMIT 20",
+            [id],
+        )?,
         "stat/getTrafficLog" => {
             let days = number(p, "days").unwrap_or(0).clamp(0, 90);
             rows(db, TRAFFIC, [id, days])?

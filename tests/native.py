@@ -22,6 +22,26 @@ class Native(unittest.TestCase):
                         IRBOARD_REGISTER="1")
         self.start()
 
+    def test_laravel(self):
+        routes = self.cli("route:list")
+        methods = {(r["uri"], method) for r in routes for method in r["methods"]}
+        for pair in [("/api/v1/passport/auth/login", "POST"),
+                     ("/api/v1/admin/user/fetch", "GET"),
+                     ("/api/v2/server/config", "POST")]:
+            self.assertIn(pair, methods)
+        for path, host, status in [("/up", "localhost", 200),
+                                   ("/api/v1/user/info", "untrusted.invalid", 400)]:
+            c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+            try:
+                c.request("GET", path, headers={"Host": host})
+                response = c.getresponse()
+                self.assertEqual(response.status, status)
+                if path == "/up":
+                    self.assertIn(b"Application up", response.read())
+            finally:
+                c.close()
+        self.assertEqual(self.api("passport/auth/login", post={"email": "a"*32768}, status=None), 413)
+
     def start(self):
         self.server = subprocess.Popen([BIN], env=self.env, stderr=subprocess.PIPE, text=True)
         self.addCleanup(self.server.stderr.close)

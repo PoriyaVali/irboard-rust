@@ -51,7 +51,7 @@ async function pay(trade){
 }
 async function load(){
   const seq=++sequence;
-  const paths={library:'product/purchases',goods:'product/fetch',apps:'appstore/list'};
+  const paths={wallet:'order/getPaymentMethod',library:'product/purchases',goods:'product/fetch',apps:'appstore/list'};
   const [user,orders,items]=await Promise.all([api('user/info'),api('user/order/fetch?status=0'),paths[tab]?api('user/'+paths[tab]):null]);
   if(seq!==sequence)return;
   $('#app').hidden=false;$('#login').hidden=true;$('#auth').reset();
@@ -62,6 +62,45 @@ async function load(){
     const a=card('سفارش باز · '+o.plan.name,money(o.total_amount),'#pending');
     button(a,'پرداخت از اعتبار',()=>dialog('پرداخت',[o.plan.name,money(o.total_amount)],()=>pay(o.trade_no)));
     button(a,'لغو سفارش',()=>dialog('لغو سفارش',[o.plan.name],()=>api('user/order/cancel',{trade_no:o.trade_no})));
+  }
+  if(tab==='wallet'){
+    if(items.some(item=>item.id===3)){
+      const wallet=card('کارت به کارت','پس از بررسی واریز توسط مدیر، مبلغ به اعتبار حساب اضافه می‌شود.');
+      button(wallet,'شارژ کیف پول',()=>{
+        dialog('شارژ کیف پول',['مبلغ را به ریال وارد کنید.'],async form=>{
+          await api('user/order/save',{plan_id:0,deposit_amount:form.deposit_amount});
+        });
+        const input=el('input','');
+        Object.assign(input,{type:'number',min:'1',max:'1000000000000',required:true,name:'deposit_amount',placeholder:'مبلغ (ریال)'});
+        $('#fields').append(input);
+      });
+      for(const o of orders.filter(o=>o.period==='deposit')){
+        const trade_no=o.trade_no;
+        const a=card('درخواست شارژ',money(o.total_amount));
+        const claim=o.card_payment;
+        if(claim?.status==='claimed'){
+          a.append(el('p','در انتظار بررسی مدیر. دوباره واریز نکنید.'));
+          continue;
+        }
+        if(claim?.status==='rejected')a.append(el('p','رد شده · '+claim.reject_reason));
+        if(claim?.status==='expired')a.append(el('p','مهلت ثبت واریز تمام شده است.'));
+        if(claim)a.append(el('p','اگر مبلغ را واریز کرده‌اید، برای پیگیری با پشتیبانی تماس بگیرید و دوباره واریز نکنید.'));
+        button(a,'لغو درخواست',()=>dialog('لغو درخواست',['فقط در صورتی لغو کنید که واریزی انجام نداده‌اید.'],()=>api('user/order/cancel',{trade_no})));
+        button(a,'اطلاعات واریز',async()=>{
+          const info=await api('user/order/checkout',{trade_no,method:3});
+          if(!info.can_claim){
+            dialog('در انتظار بررسی',['واریز مجدد انجام ندهید.',info.tracking_number||'']);
+            return;
+          }
+          dialog('ثبت واریز',[money(info.amount),info.card_holder,info.card_number,
+            'شماره پیگیری را پس از واریز وارد کنید. مهلت ثبت به دقیقه '+Math.ceil(info.remaining_seconds/60)],
+            form=>api('user/card-payment/claim',{trade_no,tracking_number:form.tracking_number}));
+          const input=el('input','');
+          Object.assign(input,{name:'tracking_number',required:true,inputMode:'numeric',pattern:'[0-9]{4,30}',placeholder:'شماره پیگیری با ارقام انگلیسی'});
+          $('#fields').append(input);
+        });
+      }
+    }else card('شارژ کیف پول','کارت به کارت در حال حاضر فعال نیست.');
   }
   if(tab==='goods')for(const item of items){
     const a=card(item.name,item.category+' · '+(item.delivery==='manual'?'تحویل دستی':'تحویل خودکار'));

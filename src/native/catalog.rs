@@ -134,7 +134,7 @@ pub(super) fn list(db: &Db, admin: bool, mobile: bool) -> Result<V> {
         .collect();
     Ok(json!({"categories":categories,"banners":banners}))
 }
-pub(super) async fn mobile(State(store): State<Store>) -> Response {
+pub(super) async fn mobile(store: Store) -> Response {
     let path = env::var("IRBOARD_MOBILE")
         .unwrap_or_else(|_| "legacy/resources/rules/default.dm-app.json".into());
     let Ok(bytes) = tokio::fs::read(path).await else {

@@ -1,8 +1,8 @@
 use super::*;
 use axum::response::Html;
 
-pub(super) fn router() -> Router<Store> {
-    let mut r = Router::new()
+pub(super) fn router() -> Router {
+    Router::new()
         .route("/store",get(|| async {
             let policy="default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
             ([(header::CONTENT_SECURITY_POLICY,policy),(header::CACHE_CONTROL,"no-store")],
@@ -12,7 +12,7 @@ pub(super) fn router() -> Router<Store> {
             ([(header::CONTENT_TYPE,"text/javascript; charset=utf-8")],include_str!("../../web/store.js"))
         }))
         .route("/admin",get(|| async {
-            let policy="default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+            let policy="default-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
             ([(header::CONTENT_SECURITY_POLICY,policy),(header::CACHE_CONTROL,"no-store")],
              Html(include_str!("../../web/admin.html")))
         }))
@@ -23,71 +23,9 @@ pub(super) fn router() -> Router<Store> {
         .route("/admin/app.css",get(|| async {
             ([(header::CONTENT_TYPE,"text/css; charset=utf-8")],
              include_str!("../../web/admin.css"))
-        }));
-    for name in [
-        "server/v2node/plans",
-        "server/v2node/fetch",
-        "product/fetch",
-        "product/items",
-        "product/deliveries",
-        "appstore/list",
-        "invite/fetch",
-        "giftcard/fetch",
-        "stat/getStat",
-        "user/fetch",
-        "user/getUserInfoById",
-        "plan/fetch",
-        "order/fetch",
-        "ledger/fetch",
-        "ticket/fetch",
-        "notice/fetch",
-        "knowledge/fetch",
-        "knowledge/getCategory",
-        "coupon/fetch",
-        "audit/fetch",
-    ] {
-        r = r.route(&format!("/api/v1/admin/{name}"), get(api));
-    }
-    for name in [
-        "server/v2node/bind",
-        "server/v2node/unbind",
-        "server/v2node/update",
-        "product/save",
-        "product/drop",
-        "product/import",
-        "product/item/update",
-        "product/item/drop",
-        "product/deliver",
-        "appstore/save-app",
-        "appstore/save-banner",
-        "appstore/delete-app",
-        "appstore/delete-banner",
-        "invite/rate",
-        "giftcard/generate",
-        "giftcard/drop",
-        "user/generate",
-        "user/feed",
-        "user/ban",
-        "user/credit",
-        "user/resetSecret",
-        "plan/save",
-        "plan/update",
-        "plan/drop",
-        "order/cancel",
-        "ticket/reply",
-        "ticket/close",
-        "notice/save",
-        "notice/drop",
-        "knowledge/save",
-        "knowledge/show",
-        "knowledge/drop",
-        "coupon/generate",
-        "coupon/show",
-    ] {
-        r = r.route(&format!("/api/v1/admin/{name}"), post(api));
-    }
-    r
+        }))
 }
+
 fn changed(n: usize) -> Result<V> {
     if n == 1 {
         Ok(json!(true))
@@ -141,9 +79,12 @@ const STATS:&str="SELECT
  (SELECT count(*) FROM users) users,
  (SELECT count(*) FROM users WHERE banned=0 AND expired_at>unixepoch() AND u+d<transfer_enable) active,
  (SELECT count(*) FROM tickets WHERE status=0) tickets,
- (SELECT coalesce(sum(total_amount),0) FROM orders WHERE status=3) sales";
+ (SELECT coalesce(sum(total_amount),0) FROM orders WHERE status=3 AND period<>'deposit') sales";
 const USERS: &str = "SELECT u.id,email,banned,balance,plan_id,p.name AS plan,expired_at,u.u+u.d AS used,u.transfer_enable FROM users u LEFT JOIN plans p ON p.id=u.plan_id WHERE (?1 IS NULL OR u.id=?1) ORDER BY u.id DESC";
 pub(super) fn handle(db: &Db, route: &str, p: &V) -> Result<V> {
+    if route.starts_with("card-payment/") {
+        return cards::admin(db, route, p);
+    }
     if route.starts_with("product/") {
         return products::admin(db, route, p);
     }
@@ -231,7 +172,7 @@ pub(super) fn handle(db: &Db, route: &str, p: &V) -> Result<V> {
         "plan/drop" => changed(db.execute("DELETE FROM plans WHERE id=? AND id>0", [id()?])?)?,
         "order/fetch" => rows(
             db,
-            "SELECT o.*,u.email,coalesce(g.name,p.name) AS name FROM orders o JOIN users u ON u.id=o.user_id JOIN plans p ON p.id=o.plan_id LEFT JOIN purchases x ON x.trade_no=o.trade_no LEFT JOIN products g ON g.id=x.product_id ORDER BY o.id DESC",
+            "SELECT o.*,u.email,CASE WHEN o.period='deposit' THEN 'شارژ کیف پول' ELSE coalesce(g.name,p.name) END AS name FROM orders o JOIN users u ON u.id=o.user_id JOIN plans p ON p.id=o.plan_id LEFT JOIN purchases x ON x.trade_no=o.trade_no LEFT JOIN products g ON g.id=x.product_id ORDER BY o.id DESC",
             [],
         )?,
         "order/cancel" => changed(db.execute(

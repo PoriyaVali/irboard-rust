@@ -1,9 +1,11 @@
 [package]
 name = "irboard-rust"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
+rust-version = "1.99"
 
 [dependencies]
+laravel-rust = { version = "=0.7.0", default-features = false }
 axum = "0.8"
 tokio = {version="1",features=["full"]}
 hyper-util = {version="0.1",features=["client-legacy","http1","tokio"]}
@@ -23,3 +25,7 @@ aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"]
 [profile.release]
 strip = true
 lto = "thin"
+
+[profile.dev]
+debug = 0
+incremental = false

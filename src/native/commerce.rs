@@ -77,6 +77,16 @@ pub(super) fn handle(db: &Db, id: i64, route: &str, p: &V, base: &str) -> Result
             };
             return Ok(json!({"data":v,"gift_purchase_enabled":false}));
         }
+        "order/save" if number(p, "plan_id").ok() == Some(0) => {
+            let amount = number(p, "deposit_amount")?;
+            if !(1..=1_000_000_000_000).contains(&amount) {
+                return Err(INVALID);
+            }
+            let trade = token();
+            db.execute("INSERT OR IGNORE INTO plans(id,name,transfer_enable,month_price,enabled) VALUES(0,'__digital_goods__',1,0,0)",[])?;
+            db.execute("INSERT INTO orders(user_id,trade_no,period,plan_id,total_amount) VALUES(?,?,'deposit',0,?)",params![id,trade,amount])?;
+            json!(trade)
+        }
         "order/save" => {
             if field(p, "period")? != "month_price" {
                 return Err(INVALID);
@@ -127,7 +137,7 @@ pub(super) fn handle(db: &Db, id: i64, route: &str, p: &V, base: &str) -> Result
             }
             list
         }
-        "order/getPaymentMethod" => json!([{"id":1,"name":"اعتبار حساب","payment":"Balance"}]),
+
         _ => {
             let trade = field(p, "trade_no")?;
             let mut o = one(
@@ -155,6 +165,9 @@ pub(super) fn handle(db: &Db, id: i64, route: &str, p: &V, base: &str) -> Result
                 }
                 "order/checkout" => {
                     let amount = number(&o, "total_amount")?;
+                    if o["period"] == "deposit" {
+                        return Err(INVALID);
+                    }
                     if pid == 0 {
                         return products::pay(db, id, trade, amount);
                     }

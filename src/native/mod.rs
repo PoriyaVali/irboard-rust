@@ -1,5 +1,6 @@
 mod account;
 mod admin;
+mod cards;
 mod catalog;
 mod commerce;
 mod email;
@@ -9,6 +10,7 @@ mod nodes;
 mod payment;
 mod products;
 mod rewards;
+mod routes;
 mod subscriptions;
 mod support;
 mod telegram;
@@ -16,10 +18,9 @@ mod telegram;
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{OriginalUri, State},
     http::{HeaderMap, Method, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::get,
 };
 use rusqlite::{Connection as Db, OptionalExtension, Params, params, types::ValueRef};
 use serde_json::{Value as V, json};
@@ -171,7 +172,7 @@ fn dispatch(
     if path == "user/order/checkout" && p.get("method").is_some() && !p["method"].is_null() {
         match number(&p, "method")? {
             2 => return payment::request(&store, auth, &p),
-            0 | 1 => {}
+            0 | 1 | 3 => {}
             _ => return Err(INVALID),
         }
     }
@@ -250,10 +251,12 @@ fn dispatch(
             rewards::invite(&tx, uid, route, &p)?
         } else if route == "redeemgiftcard" {
             rewards::redeem(&tx, uid, &p)?
-        } else if route == "order/getPaymentMethod" && store.gateway.is_some() {
-            data(
-                json!([{"id":1,"name":"اعتبار حساب","payment":"Balance"},{"id":2,"name":"زیبال","payment":"ZibalPayment"}]),
-            )
+        } else if route == "order/getPaymentMethod" {
+            cards::methods(store.gateway.is_some())
+        } else if route.starts_with("card-payment/")
+            || (route == "order/checkout" && number(&p, "method").ok() == Some(3))
+        {
+            cards::user(&tx, uid, route, &p)?
         } else if route == "server/fetch" {
             data(subscriptions::servers(&tx, uid)?)
         } else if route == "stat/getDeviceLog" {
@@ -289,13 +292,12 @@ fn dispatch(
     tx.commit()?;
     Ok::<_, Error>(result)
 }
-async fn api(
-    State(store): State<Store>,
-    OriginalUri(uri): OriginalUri,
-    method: Method,
-    h: HeaderMap,
-    body: Bytes,
-) -> Response {
+async fn api(store: Store, request: axum::extract::Request, limit: usize) -> Response {
+    let (parts, body) = request.into_parts();
+    let (uri, method, h) = (parts.uri, parts.method, parts.headers);
+    let Ok(body) = axum::body::to_bytes(body, limit).await else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
     let result = tokio::task::spawn_blocking(move || dispatch(store, uri, method, h, body))
         .await
         .unwrap_or(Err(INTERNAL));
@@ -312,7 +314,7 @@ async fn api(
     response
 }
 
-pub fn open(
+pub async fn open(
     path: &str,
     base: &str,
     register: bool,
@@ -323,90 +325,32 @@ pub fn open(
     }
     let db = Db::open(path)?;
     db.execute_batch(include_str!("schema.sql"))?;
-    if env::args().len() > 1 {
+    let list_routes = env::args().skip(1).eq(["route:list"]);
+    if env::args().len() > 1 && !list_routes {
         manage::run(&db, env::args().skip(1).collect())?;
         return Ok(None);
     }
-    let mut r = admin::router()
-        .route("/api/v1/guest/comm/appConfig", get(catalog::mobile))
-        .route("/api/v2/server/config", get(api).post(api));
-    r = r.route("/api/v1/guest/payment/zibal", get(api).post(api));
-    for prefix in ["UniProxy", "uniProxy"] {
-        for action in ["config", "user", "alivelist"] {
-            r = r.route(&format!("/api/v1/server/{prefix}/{action}"), get(api));
-        }
-        for action in ["status", "push", "alive"] {
-            r = r.route(
-                &format!("/api/v1/server/{prefix}/{action}"),
-                post(api).layer(axum::extract::DefaultBodyLimit::max(4 * 1024 * 1024)),
-            );
-        }
-    }
-    for name in [
-        "user/telegram/getBotInfo",
-        "user/unbindTelegram",
-        "user/product/fetch",
-        "user/product/purchases",
-        "user/product/delivery",
-        "user/appstore/list",
-        "user/invite/save",
-        "user/invite/fetch",
-        "user/invite/details",
-        "user/server/fetch",
-        "user/stat/getDeviceLog",
-        "user/knowledge/fetch",
-        "user/knowledge/getCategory",
-        "user/info",
-        "user/checkLogin",
-        "user/getStat",
-        "user/stat/getTrafficLog",
-        "user/resetSecurity",
-        "user/getActiveSession",
-        "user/comm/config",
-        "user/getSubscribe",
-        "user/plan/fetch",
-        "user/order/fetch",
-        "user/order/detail",
-        "user/order/check",
-        "user/order/getPaymentMethod",
-        "user/ticket/fetch",
-        "user/notice/fetch",
-        "client/subscribe",
-    ] {
-        r = r.route(&format!("/api/v1/{name}"), get(api))
-    }
-    for name in [
-        "guest/telegram/webhook",
-        "user/telegram/link",
-        "passport/auth/forget",
-        "passport/comm/sendEmailVerify",
-        "passport/auth/register",
-        "passport/auth/login",
-        "user/changePassword",
-        "user/update",
-        "user/removeActiveSession",
-        "user/product/order",
-        "user/redeemgiftcard",
-        "user/coupon/check",
-        "user/logout",
-        "user/order/save",
-        "user/order/checkout",
-        "user/order/cancel",
-        "user/ticket/save",
-        "user/ticket/reply",
-        "user/ticket/close",
-    ] {
-        r = r.route(&format!("/api/v1/{name}"), post(api))
+    let store = Store {
+        gateway: payment::Gateway::from_env()?,
+        db: Arc::new(Mutex::new(db)),
+        base: base.trim_end_matches('/').into(),
+        register,
+        policy: Arc::new(email::Policy::new(guest, register)?),
+        attempts: Default::default(),
+    };
+    let application = routes::application(store);
+    application
+        .boot()
+        .await
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    if list_routes {
+        println!(
+            "{}",
+            serde_json::to_string(&application.routes().iter().collect::<Vec<_>>())?
+        );
+        return Ok(None);
     }
     Ok(Some(
-        r.layer(axum::extract::DefaultBodyLimit::max(32768))
-            .with_state(Store {
-                gateway: payment::Gateway::from_env()?,
-                db: Arc::new(Mutex::new(db)),
-                base: base.trim_end_matches('/').into(),
-                register,
-                policy: Arc::new(email::Policy::new(guest, register)?),
-                attempts: Default::default(),
-            }),
+        admin::router().fallback_service(application.into_router()),
     ))
 }

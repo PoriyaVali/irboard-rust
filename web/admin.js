@@ -9,7 +9,9 @@ const fmt = n => Number(n).toLocaleString('fa-IR');
 const date = t => t ? new Date(t*1000).toLocaleDateString('fa-IR') : '—';
 const amount = n => fmt(n)+' ریال';
 const state = n => n ? 'فعال' : 'غیرفعال';
+const claimLabels={pending:'در انتظار واریز',claimed:'نیاز به بررسی',expired:'منقضی',cancelled:'لغو شده',rejected:'رد شده',verified_full:'تأیید شده',verified_excess:'واریز بیشتر',verified_partial:'واریز کمتر'};
 const pages = {
+  'card-payment':['کارت به کارت','⇆',{email:'کاربر',expected_amount:['مبلغ سفارش',amount],tracking_number:'پیگیری کاربر',status:['وضعیت',s=>claimLabels[s]],actual_amount:['واریز تأییدشده',v=>v?amount(v):'—']}],
   user:['کاربران','◎',{email:'ایمیل',plan:'پلن',balance:['اعتبار',amount],expired_at:['انقضا',date],banned:['وضعیت',n=>n?'مسدود':'فعال']},['ساخت کاربر','generate',{email:'ایمیل',password:'رمز عبور اولیه'}]],
   'server/v2node':['نودها','⊙',{name:'نام نود',plans:['پلن‌ها',fmt],traffic:['مصرف امروز (بایت)',fmt],last_seen:['آخرین دریافت تنظیمات',t=>t?new Date(t*1000).toLocaleString('fa-IR'):'—'],enabled:['وضعیت',state]}],
   plan:['پلن‌ها','◇',{name:'نام پلن',transfer_enable:['حجم (GiB)',fmt],month_price:['قیمت',amount],enabled:['وضعیت',state]},['ساخت پلن','save',{name:'نام پلن',transfer_enable:'حجم (GiB)',month_price:'قیمت ماهانه (ریال)'}]],
@@ -92,6 +94,18 @@ function actions(row){
     b.onclick=()=>Promise.resolve(fn()).catch(e=>toast(e.message)); cell.append(b);
   }
   const change=(label,method,params={},warn=false)=>button(label,()=>edit(label,page+'/'+method,{}, {id,...params},[row.email||row.title||row.name||row.code||row.subject,'شناسه '+fmt(id)]),warn);
+  if(page==='card-payment'&&row.status==='claimed'){
+    const summary=[row.email,amount(row.expected_amount),'پیگیری کاربر '+(row.tracking_number||'—'),'فقط پس از تطبیق با گردش حساب بانکی تأیید کنید.'];
+    if(row.has_receipt)button('رسید',async()=>{
+      const proof=await api('card-payment/detail?id='+id);
+      edit('تصویر رسید',null,{}, {},summary);
+      const img=document.createElement('img');img.src=proof.receipt;img.width=280;img.alt='رسید کاربر';$('#fields').append(img);
+    });
+    const bank_reference='شناسه یکتای تراکنش در بانک';
+    button('تأیید کامل',()=>edit('تأیید کامل','card-payment/verify-full',{bank_reference},{id},summary));
+    button('مبلغ متفاوت',()=>edit('تأیید مبلغ واقعی','card-payment/verify-different',{bank_reference,actual_amount:'مبلغ واریزی (ریال)'},{id},summary));
+    button('رد واریز',()=>edit('رد واریز','card-payment/reject',{reason:'علت رد'},{id},summary),true);
+  }
   if(page==='user'){
     button('افزایش اعتبار',()=>edit('افزایش اعتبار','user/credit',{amount:'مبلغ (ریال)',reference:'شماره رسید یکتا'},{id},[row.email]));
     button('اشتراک',()=>edit('ثبت فایل اشتراک','user/feed',{feed:'محتوای جدید اشتراک'},{id},[row.email]));
@@ -160,7 +174,7 @@ function draw(){
 }
 async function load(){
   const seq=++sequence;
-  const [stats,list]=await Promise.all([api('stat/getStat'),api(page==='deliveries'?'product/deliveries':['apps','banners'].includes(page)?'appstore/list':page+'/fetch')]);
+  const [stats,list]=await Promise.all([api('stat/getStat'),api(page==='card-payment'?'card-payment/list':page==='deliveries'?'product/deliveries':['apps','banners'].includes(page)?'appstore/list':page+'/fetch')]);
   if(seq!==sequence)return;
   records=page==='apps'?list.categories.flatMap(c=>c.apps):page==='banners'?list.banners:list;
   $('#login').hidden=true; $('#app').hidden=false; $('#auth').reset();

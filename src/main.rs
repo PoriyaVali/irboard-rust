@@ -158,10 +158,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .as_str()
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("http://{addr}"));
-            let Some(api) = native::open(db, &base, register, guest)? else {
+            let Some(api) = native::open(db, &base, register, guest).await? else {
                 return Ok(());
             };
-            router = router.merge(api.with_state(()));
+            router = router.fallback_service(api);
         }
         router = router.route(
             "/api/v1/guest/comm/config",
@@ -184,7 +184,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         address,
         client: Client::builder(TokioExecutor::new()).build_http(),
     });
-    let app = router.fallback(forward).with_state(state);
+    if database.is_none() {
+        router = router.fallback(forward);
+    }
+    let app = router.with_state(state);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     eprintln!(
         "Listening on {} (backend: {:?})",
@@ -196,6 +199,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(async {
+        #[cfg(unix)]
+        if let Ok(mut term) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            tokio::select! {
+                _ = term.recv() => {},
+                _ = tokio::signal::ctrl_c() => {},
+            }
+            return;
+        }
         let _ = tokio::signal::ctrl_c().await;
     })
     .await?;

@@ -127,7 +127,7 @@ fn settle(db: &mut Db, track: i64, verified: &V) -> Result<String> {
     }
     let trade = field(&payment, "trade_no")?;
     let amount = number(&payment, "amount")?;
-    let uid = number(&payment, "user_id")?;
+
     if !matches!(verified["result"].as_i64(), Some(100 | 201))
         || verified["orderId"] != trade
         || number(verified, "amount").ok() != Some(amount)
@@ -135,32 +135,60 @@ fn settle(db: &mut Db, track: i64, verified: &V) -> Result<String> {
     {
         return Err(FAILURE);
     }
-    tx.execute(
-        "UPDATE users SET balance=balance+? WHERE id=?",
-        [amount, uid],
-    )?;
-    tx.execute(
-        "INSERT INTO ledger(user_id,amount,reference) VALUES(?,?,?)",
-        params![uid, amount, format!("zibal:{track}")],
-    )?;
-    // When a separate payment or cancellation won the race, keep the real
-    // payment as wallet credit and never activate the same order twice.
-    let mut outcome = "balance";
-    if payment["status"] == 0 && payment["banned"] == 0 && payment["total_amount"] == amount {
-        tx.execute_batch("SAVEPOINT activate")?;
-        match commerce::handle(&tx, uid, "order/checkout", &json!({"trade_no":trade}), "") {
-            Ok(_) => outcome = "subscription",
-            Err(Error(404 | 409, _)) => tx.execute_batch("ROLLBACK TO activate")?,
-            Err(e) => return Err(e),
-        }
-        tx.execute_batch("RELEASE activate")?;
-    }
+    let outcome = apply_credit(&tx, trade, amount, &format!("zibal:{track}"))?;
     tx.execute(
         "UPDATE gateway_payments SET verified_at=unixepoch(),outcome=? WHERE track_id=?",
         params![outcome, track],
     )?;
     tx.commit()?;
     Ok(outcome.into())
+}
+
+pub(super) fn apply_credit(
+    tx: &Db,
+    trade: &str,
+    amount: i64,
+    reference: &str,
+) -> Result<&'static str> {
+    let payment = one(
+        tx,
+        "SELECT o.user_id,o.status,o.total_amount,o.period,u.banned FROM orders o JOIN users u ON u.id=o.user_id WHERE trade_no=?",
+        [trade],
+    )?;
+    let uid = number(&payment, "user_id")?;
+    tx.execute(
+        "UPDATE users SET balance=balance+? WHERE id=?",
+        [amount, uid],
+    )?;
+    tx.execute(
+        "INSERT INTO ledger(user_id,amount,reference) VALUES(?,?,?)",
+        params![uid, amount, reference],
+    )?;
+    // When a separate payment or cancellation won the race, keep the real
+    // payment as wallet credit and never activate the same order twice.
+    let mut outcome = "balance";
+    if payment["period"] == "deposit" {
+        if payment["status"] == 0 {
+            tx.execute(
+                "UPDATE orders SET status=3,total_amount=?,paid_at=unixepoch() WHERE trade_no=?",
+                params![amount, trade],
+            )?;
+        }
+        return Ok(outcome);
+    }
+    if payment["status"] == 0
+        && payment["banned"] == 0
+        && number(&payment, "total_amount")? <= amount
+    {
+        tx.execute_batch("SAVEPOINT activate")?;
+        match commerce::handle(tx, uid, "order/checkout", &json!({"trade_no":trade}), "") {
+            Ok(_) => outcome = "subscription",
+            Err(Error(404 | 409, _)) => tx.execute_batch("ROLLBACK TO activate")?,
+            Err(e) => return Err(e),
+        }
+        tx.execute_batch("RELEASE activate")?;
+    }
+    Ok(outcome)
 }
 
 #[cfg(test)]

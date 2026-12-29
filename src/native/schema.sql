@@ -150,3 +150,14 @@ CREATE TABLE IF NOT EXISTS telegram_challenges(
 CREATE TABLE IF NOT EXISTS telegram_updates(
  update_id INTEGER PRIMARY KEY, received INTEGER NOT NULL DEFAULT(unixepoch())
 );
+CREATE TABLE IF NOT EXISTS card_claims(
+ id INTEGER PRIMARY KEY, trade_no TEXT NOT NULL REFERENCES orders(trade_no),
+ expected_amount INTEGER NOT NULL CHECK(expected_amount>0),actual_amount INTEGER,
+ status TEXT NOT NULL DEFAULT 'pending',tracking_number TEXT, receipt TEXT, bank_reference TEXT UNIQUE,
+ created_at INTEGER DEFAULT(unixepoch()),expires_at INTEGER DEFAULT(unixepoch()+1800),
+ claimed_at INTEGER,verified_at INTEGER,reject_reason TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS card_open ON card_claims(trade_no) WHERE status IN('pending','claimed');
+CREATE TRIGGER IF NOT EXISTS close_pending_card AFTER UPDATE OF status ON orders WHEN NEW.status<>0 BEGIN
+ UPDATE card_claims SET status='cancelled' WHERE trade_no=NEW.trade_no AND status='pending';
+END;

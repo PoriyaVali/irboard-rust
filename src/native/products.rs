@@ -171,6 +171,17 @@ pub(super) fn user(db: &Db, uid: i64, route: &str, p: &V) -> Result<V> {
     Ok(data(v))
 }
 pub(super) fn present(db: &Db, order: &mut V) -> Result<()> {
+    if order["period"] == "deposit" {
+        let claims = rows(
+            db,
+            "SELECT CASE WHEN status='pending' AND expires_at<=unixepoch() THEN 'expired' ELSE status END AS status,reject_reason FROM card_claims WHERE trade_no=? ORDER BY id DESC LIMIT 1",
+            [field(order, "trade_no")?],
+        )?;
+        order["card_payment"] = claims[0].clone();
+        order["plan"] =
+            json!({"id":0,"name":"شارژ کیف پول","transfer_enable":0,"is_wallet_recharge":true});
+        return Ok(());
+    }
     let mut product = one(
         db,
         "SELECT p.id,p.name,p.category,p.delivery,x.delivered_at FROM purchases x JOIN products p ON p.id=x.product_id WHERE trade_no=?",
