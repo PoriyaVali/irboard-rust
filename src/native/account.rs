@@ -1,6 +1,6 @@
 use super::*;
 
-fn password<'a>(p: &'a V, key: &str) -> Result<&'a str> {
+pub(super) fn password<'a>(p: &'a V, key: &str) -> Result<&'a str> {
     field(p, key).and_then(|s| {
         if (8..=72).contains(&s.len()) && !s.contains('\0') {
             Ok(s)

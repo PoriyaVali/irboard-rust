@@ -154,22 +154,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(ref db) = database {
             let register = env::var("IRBOARD_REGISTER").as_deref() == Ok("1");
             let guest = &public["data"];
-            if register
-                && ["is_email_verify", "is_recaptcha", "email_whitelist_suffix"]
-                    .iter()
-                    .any(|k| guest[*k] != 0)
-            {
-                return Err(
-                    "native registration does not implement the requested verification policy"
-                        .into(),
-                );
-            }
             let base = data["app_url"]
                 .as_str()
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("http://{addr}"));
-            let Some(api) = native::open(db, &base, register, guest["is_invite_force"] == 1)?
-            else {
+            let Some(api) = native::open(db, &base, register, guest)? else {
                 return Ok(());
             };
             router = router.merge(api.with_state(()));

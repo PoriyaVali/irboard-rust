@@ -2,6 +2,7 @@ mod account;
 mod admin;
 mod catalog;
 mod commerce;
+mod email;
 mod import;
 mod manage;
 mod nodes;
@@ -35,7 +36,7 @@ pub struct Store {
     db: Arc<Mutex<Db>>,
     base: String,
     register: bool,
-    invite_required: bool,
+    policy: Arc<email::Policy>,
     attempts: Arc<Mutex<Vec<Instant>>>,
 }
 #[derive(Debug)]
@@ -176,6 +177,15 @@ fn dispatch(
         }
         times.push(Instant::now());
     }
+    if path == "passport/comm/sendEmailVerify" {
+        return email::issue(&store, &p);
+    }
+    if path == "passport/auth/register" {
+        store.policy.address(&p, true)?;
+        if !store.policy.verify {
+            store.policy.challenge(&p)?
+        }
+    }
     let mut db = store.db.lock().map_err(|_| INTERNAL)?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let result = if let Some(action) = node_action {
@@ -206,12 +216,17 @@ fn dispatch(
         Json(v).into_response()
     } else if path == "client/subscribe" {
         commerce::feed(&tx, &p)?
+    } else if path == "passport/auth/forget" {
+        Json(email::reset(&tx, &store.policy, &p)?).into_response()
     } else if path.starts_with("passport/") {
         if path == "passport/auth/register"
-            && store.invite_required
+            && store.policy.invite
             && field(&p, "invite_code").is_err()
         {
             return Err(Error(422, "کد دعوت الزامی است"));
+        }
+        if path == "passport/auth/register" && store.policy.verify {
+            store.policy.consume(&p, false)?;
         }
         Json(account::authenticate(&tx, path, &p, store.register)?).into_response()
     } else {
@@ -291,7 +306,7 @@ pub fn open(
     path: &str,
     base: &str,
     register: bool,
-    invite_required: bool,
+    guest: &V,
 ) -> std::result::Result<Option<Router>, Box<dyn std::error::Error>> {
     if path.is_empty() || path == ":memory:" {
         return Err("use a persistent IRBOARD_DB file".into());
@@ -349,6 +364,8 @@ pub fn open(
         r = r.route(&format!("/api/v1/{name}"), get(api))
     }
     for name in [
+        "passport/auth/forget",
+        "passport/comm/sendEmailVerify",
         "passport/auth/register",
         "passport/auth/login",
         "user/changePassword",
@@ -374,7 +391,7 @@ pub fn open(
                 db: Arc::new(Mutex::new(db)),
                 base: base.trim_end_matches('/').into(),
                 register,
-                invite_required,
+                policy: Arc::new(email::Policy::new(guest, register)?),
                 attempts: Default::default(),
             }),
     ))
