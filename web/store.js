@@ -85,6 +85,17 @@ async function load(){
     const a=card(app.name,category.title+' · '+(app.version||''));
     const link=el('a','دانلود');link.href=app.downloadUrl;link.rel='noreferrer';a.append(link);
   }
+  if(tab==='telegram'){
+    if(user.telegram_id)button(card('تلگرام','حساب متصل است'),'قطع اتصال',()=>dialog('قطع اتصال',[],()=>api('user/unbindTelegram')));
+    else{
+      const bot=card('اتصال تلگرام','لینک خصوصی فقط پنج دقیقه اعتبار دارد. آن را برای دیگران ارسال نکنید.');
+      button(bot,'ساخت پیوند یک‌بارمصرف',async()=>{
+        const {url}=await api('user/telegram/link',{});
+        const a=el('a','باز کردن ربات در تلگرام');a.href=url;a.rel='noreferrer';a.target='_blank';
+        bot.querySelector('button').replaceWith(a);
+      });
+    }
+  }
   if(tab==='gifts')button(card('کارت هدیه','برای استفاده، کد را وارد کنید.'),'ثبت کد',()=>dialog('استفاده از کارت هدیه',[],form=>api('user/redeemgiftcard',form),true));
   if(!$('#items').children.length)$('#items').append(el('p','هنوز موردی در این بخش وجود ندارد.'));
 }

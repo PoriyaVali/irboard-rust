@@ -11,6 +11,7 @@ mod products;
 mod rewards;
 mod subscriptions;
 mod support;
+mod telegram;
 
 use axum::{
     Json, Router,
@@ -129,7 +130,12 @@ fn dispatch(
         .get(header::CONTENT_TYPE)
         .is_some_and(|v| v.as_bytes().starts_with(b"application/json"));
     let mut p = parse(uri.query().unwrap_or("").as_bytes(), false)?;
-    if method == Method::HEAD && matches!(path, "user/resetSecurity" | "user/invite/save") {
+    if method == Method::HEAD
+        && matches!(
+            path,
+            "user/resetSecurity" | "user/invite/save" | "user/unbindTelegram"
+        )
+    {
         return Err(Error(405, "GET required"));
     }
     if ["password", "old_password", "new_password"]
@@ -188,7 +194,9 @@ fn dispatch(
     }
     let mut db = store.db.lock().map_err(|_| INTERNAL)?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let result = if let Some(action) = node_action {
+    let result = if path == "guest/telegram/webhook" {
+        Json(telegram::webhook(&tx, &h, &p)?).into_response()
+    } else if let Some(action) = node_action {
         nodes::handle(&tx, &h, &p, &report, action)?
     } else if path == "/api/v2/server/config" {
         nodes::handle(&tx, &h, &p, &report, "config")?
@@ -232,7 +240,9 @@ fn dispatch(
     } else {
         let uid:i64=tx.query_row("SELECT user_id FROM sessions JOIN users ON users.id=user_id WHERE digest=? AND expires>unixepoch() AND banned=0",[digest(auth)],|r|r.get(0)).optional()?.ok_or(DENIED)?;
         let route = path.trim_start_matches("user/");
-        let v = if route.starts_with("product/") {
+        let v = if route.starts_with("telegram/") || route == "unbindTelegram" {
+            telegram::user(&tx, uid, route)?
+        } else if route.starts_with("product/") {
             products::user(&tx, uid, route, &p)?
         } else if route == "appstore/list" {
             data(catalog::list(&tx, false, false)?)
@@ -333,6 +343,8 @@ pub fn open(
         }
     }
     for name in [
+        "user/telegram/getBotInfo",
+        "user/unbindTelegram",
         "user/product/fetch",
         "user/product/purchases",
         "user/product/delivery",
@@ -364,6 +376,8 @@ pub fn open(
         r = r.route(&format!("/api/v1/{name}"), get(api))
     }
     for name in [
+        "guest/telegram/webhook",
+        "user/telegram/link",
         "passport/auth/forget",
         "passport/comm/sendEmailVerify",
         "passport/auth/register",

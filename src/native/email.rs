@@ -214,5 +214,6 @@ pub(super) fn reset(db: &Db, policy: &Policy, p: &V) -> Result<V> {
     let hash = bcrypt::hash(pass, 12).map_err(|_| INTERNAL)?;
     db.execute("UPDATE users SET password=? WHERE id=?", params![hash, id])?;
     db.execute("DELETE FROM sessions WHERE user_id=?", [id])?;
+    telegram::revoke(db, id)?;
     Ok(data(json!(true)))
 }

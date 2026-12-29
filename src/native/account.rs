@@ -85,7 +85,7 @@ pub(super) fn authenticate(db: &Db, path: &str, p: &V, register: bool) -> Result
     Ok(data(json!({"auth_data":key,"token":sub,"is_admin":false})))
 }
 const TRAFFIC: &str = "SELECT user_id,u,d,record_at,1 server_rate FROM traffic WHERE user_id=?1 AND record_at>=CASE WHEN ?2>0 THEN unixepoch('now','start of day')-86400*?2 ELSE unixepoch('now','start of month') END ORDER BY record_at DESC";
-const PROFILE: &str = "SELECT email,uuid,balance,created_at,last_login_at,expired_at,plan_id,transfer_enable,banned,remind_traffic,remind_expire,0 is_staff,0 commission_balance,0 auto_renewal,0 reserved_count,NULL device_limit,NULL telegram_id FROM users WHERE id=?";
+const PROFILE: &str = "SELECT email,uuid,balance,created_at,last_login_at,expired_at,plan_id,transfer_enable,banned,remind_traffic,remind_expire,0 is_staff,0 commission_balance,0 auto_renewal,0 reserved_count,NULL device_limit,(SELECT chat_id FROM telegram_links WHERE user_id=users.id) telegram_id FROM users WHERE id=?";
 const COUNTS: &str = "SELECT (SELECT count(*) FROM orders WHERE status=0 AND user_id=?1),(SELECT count(*) FROM tickets WHERE status=0 AND user_id=?1),(SELECT count(*) FROM referrals WHERE referrer=?1)";
 const SESSIONS: &str = "SELECT id session_id,created_at login_at,expires,digest=? current FROM sessions WHERE user_id=? AND expires>unixepoch()";
 
@@ -124,6 +124,7 @@ pub(super) fn handle(db: &Db, id: i64, route: &str, p: &V, auth: &str) -> Result
             let hash = bcrypt::hash(password(p, "new_password")?, 12).map_err(|_| INTERNAL)?;
             db.execute("UPDATE users SET password=? WHERE id=?", params![hash, id])?;
             db.execute("DELETE FROM sessions WHERE user_id=?", [id])?;
+            telegram::revoke(db, id)?;
             json!(true)
         }
         "update" => {

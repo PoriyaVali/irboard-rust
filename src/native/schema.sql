@@ -139,3 +139,14 @@ CREATE TABLE IF NOT EXISTS inventory(
 CREATE INDEX IF NOT EXISTS stock_available ON inventory(product_id,trade_no);
 CREATE TRIGGER IF NOT EXISTS release_product AFTER UPDATE OF status ON orders
 WHEN NEW.status=2 BEGIN UPDATE inventory SET trade_no=NULL WHERE trade_no=NEW.trade_no; END;
+CREATE TABLE IF NOT EXISTS telegram_links(
+ user_id INTEGER PRIMARY KEY REFERENCES users ON DELETE CASCADE,
+ chat_id INTEGER NOT NULL UNIQUE, linked_at INTEGER NOT NULL DEFAULT(unixepoch())
+);
+CREATE TABLE IF NOT EXISTS telegram_challenges(
+ user_id INTEGER PRIMARY KEY REFERENCES users ON DELETE CASCADE,
+ digest TEXT UNIQUE NOT NULL, expires INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS telegram_updates(
+ update_id INTEGER PRIMARY KEY, received INTEGER NOT NULL DEFAULT(unixepoch())
+);
