@@ -21,7 +21,11 @@ pub fn render(data: &Value) -> String {
 <title>{title}</title>
 <link rel="stylesheet" href="/theme/default/assets/components.chunk.css">
 <link rel="stylesheet" href="/theme/default/assets/umi.css">
-<script>window.routerBase="/";window.settings={script};</script>"#
+<script>window.routerBase="/";window.settings={script};
+if(navigator.language.split('-')[0]==='fa' && !localStorage.getItem('umi_locale')){{
+  localStorage.setItem('umi_locale','fa-IR');
+}}
+</script>"#
     );
     for lang in [
         "zh-CN", "zh-TW", "en-US", "ja-JP", "vi-VN", "ko-KR", "fa-IR",

@@ -5,6 +5,27 @@ pub(super) fn run(
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
     let tx = db.unchecked_transaction()?;
     let a: Vec<_> = args.iter().map(String::as_str).collect();
+    if let ["node", name, path] = a.as_slice() {
+        let input: V = serde_json::from_slice(&std::fs::read(path)?)?;
+        let config = nodes::normalize(input).map_err(|_| "invalid node configuration")?;
+        let key = format!("{}{}", token(), token());
+        let id:i64=tx.query_row("INSERT INTO nodes(name,digest,config) VALUES(?,?,?) ON CONFLICT(name) DO UPDATE SET digest=excluded.digest,config=excluded.config,last_seen=NULL RETURNING id",params![name,digest(&key),config.to_string()],|r|r.get(0))?;
+        tx.commit()?;
+        println!("{}", json!({"node_id":id,"token":key}));
+        return Ok(());
+    }
+    if a == ["admin-key"] {
+        let key = format!("{}{}", token(), token());
+        tx.execute("INSERT OR REPLACE INTO admin_access(slot,digest,expires) VALUES(1,?,unixepoch()+43200)",[digest(&key)])?;
+        tx.commit()?;
+        println!("{key}");
+        return Ok(());
+    }
+    if a == ["admin-revoke"] {
+        tx.execute("DELETE FROM admin_access", [])?;
+        tx.commit()?;
+        return Ok(());
+    }
     let count = match a.as_slice() {
         ["plan", name, gb, price] => tx.execute(
             "INSERT INTO plans(name,transfer_enable,month_price) VALUES(?,?,?)",

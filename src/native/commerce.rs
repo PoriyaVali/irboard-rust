@@ -69,13 +69,33 @@ pub(super) fn handle(db: &Db, id: i64, route: &str, p: &V, base: &str) -> Result
             return Ok(json!({"data":v,"gift_purchase_enabled":false}));
         }
         "order/save" => {
-            if field(p, "period")? != "month_price"
-                || p["coupon_code"].as_str().is_some_and(|s| !s.is_empty())
-            {
+            if field(p, "period")? != "month_price" {
                 return Err(INVALID);
             }
+            let pid = number(p, "plan_id")?;
+            let pl = plan(db, pid)?;
+            if pl["show"] != 1 {
+                return Err(MISSING);
+            }
+            let price = number(&pl, "month_price")?;
             let trade = token();
-            if db.execute("INSERT INTO orders(trade_no,user_id,plan_id,total_amount) SELECT ?,?,id,month_price FROM plans WHERE id=? AND enabled=1",params![trade,id,number(p,"plan_id")?])?!=1{return Err(MISSING)}
+            let code = p["coupon_code"].as_str().unwrap_or("").trim();
+            let (discount, cid) = if code.is_empty() {
+                (0, None)
+            } else {
+                let c = coupon(db, id, code)?;
+                (price * number(&c, "value")? / 100, Some(number(&c, "id")?))
+            };
+            db.execute(
+                "INSERT INTO orders(trade_no,user_id,plan_id,total_amount) VALUES(?,?,?,?)",
+                params![trade, id, pid, price - discount],
+            )?;
+            if let Some(cid) = cid {
+                db.execute(
+                    "INSERT INTO discounts(trade_no,coupon_id,user_id,amount) VALUES(?,?,?,?)",
+                    params![trade, cid, id, discount],
+                )?;
+            }
             json!(trade)
         }
         "order/fetch" => {
@@ -150,4 +170,12 @@ pub(super) fn handle(db: &Db, id: i64, route: &str, p: &V, base: &str) -> Result
         }
     };
     Ok(data(value))
+}
+
+pub(super) fn coupon(db: &Db, id: i64, code: &str) -> Result<V> {
+    one(
+        db,
+        "SELECT id,code,2 AS type,percent AS value FROM coupons c WHERE code=? AND enabled=1 AND NOT EXISTS(SELECT 1 FROM discounts d WHERE d.coupon_id=c.id AND user_id=?)",
+        params![code.trim(), id],
+    )
 }

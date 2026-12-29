@@ -25,7 +25,7 @@ pub(super) fn authenticate(db: &Db, path: &str, p: &V, register: bool) -> Result
         return Err(INVALID);
     }
     let pass = password(p, "password")?;
-    if path.ends_with("/register") {
+    if path.ends_with("/register") || path == "admin/user/generate" {
         if !register {
             return Err(Error(403, "ثبت‌نام غیرفعال است"));
         }
@@ -38,6 +38,9 @@ pub(super) fn authenticate(db: &Db, path: &str, p: &V, register: bool) -> Result
                 token()
             ],
         )?;
+    }
+    if path == "admin/user/generate" {
+        return Ok(data(json!(db.last_insert_rowid())));
     }
     let record = db
         .query_row(

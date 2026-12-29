@@ -1,6 +1,8 @@
 mod account;
+mod admin;
 mod commerce;
 mod manage;
+mod nodes;
 mod support;
 
 use axum::{
@@ -149,14 +151,42 @@ fn dispatch(
     }
     let mut db = store.db.lock().map_err(|_| INTERNAL)?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let result = if path == "client/subscribe" {
+    let result = if path == "/api/v2/server/config" {
+        nodes::config(&tx, &h, &p)?
+    } else if let Some(route) = path.strip_prefix("admin/") {
+        let key = h
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "))
+            .ok_or(DENIED)?;
+        let ok: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM admin_access WHERE digest=? AND expires>unixepoch())",
+            [digest(key)],
+            |r| r.get(0),
+        )?;
+        if !ok {
+            return Err(DENIED);
+        }
+        let v = admin::handle(&tx, route, &p)?;
+        if method == Method::POST {
+            tx.execute(
+                "INSERT INTO admin_events(action,target) VALUES(?,?)",
+                params![route, p.get("id").map(V::to_string)],
+            )?;
+        }
+        Json(v).into_response()
+    } else if path == "client/subscribe" {
         commerce::feed(&tx, &p)?
     } else if path.starts_with("passport/") {
         Json(account::authenticate(&tx, path, &p, store.register)?).into_response()
     } else {
         let uid:i64=tx.query_row("SELECT user_id FROM sessions JOIN users ON users.id=user_id WHERE digest=? AND expires>unixepoch() AND banned=0",[digest(auth)],|r|r.get(0)).optional()?.ok_or(DENIED)?;
         let route = path.trim_start_matches("user/");
-        let v = if route.starts_with("order/")
+        let v = if route.starts_with("knowledge/") {
+            admin::knowledge(&tx, route, &p, false)?
+        } else if route == "coupon/check" {
+            json!({"data":commerce::coupon(&tx, uid, field(&p, "code")?)?,"is_gift":false})
+        } else if route.starts_with("order/")
             || route.starts_with("plan/")
             || matches!(route, "getSubscribe" | "resetSecurity")
         {
@@ -208,8 +238,10 @@ pub fn open(
         manage::run(&db, env::args().skip(1).collect())?;
         return Ok(None);
     }
-    let mut r = Router::new();
+    let mut r = admin::router().route("/api/v2/server/config", get(api).post(api));
     for name in [
+        "user/knowledge/fetch",
+        "user/knowledge/getCategory",
         "user/info",
         "user/checkLogin",
         "user/getStat",
@@ -235,6 +267,7 @@ pub fn open(
         "user/changePassword",
         "user/update",
         "user/removeActiveSession",
+        "user/coupon/check",
         "user/logout",
         "user/order/save",
         "user/order/checkout",
