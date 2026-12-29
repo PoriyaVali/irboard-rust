@@ -15,6 +15,9 @@ pub fn routes(route: &mut Router) {
     route.middleware(Authenticate).group(|route| {
         route.get("/dashboard", dashboard::show);
         route.get("/shop", shop::show);
+        route
+            .post("/subscription/rotate", shop::rotate)
+            .middleware(Throttle::per_minute(5));
         route.post("/plans", shop::publish);
         route.post("/plans/{id}/disable", shop::disable);
         route.post("/credit", shop::credit);

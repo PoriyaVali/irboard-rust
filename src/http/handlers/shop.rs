@@ -1,5 +1,5 @@
 use crate::{
-    models::{Administrator, Order, Plan, Posting, Subscription, User},
+    models::{AccessKey, Administrator, Node, Order, Plan, Posting, Subscription, TrafficLog, User},
     services::billing,
 };
 use laravel::{
@@ -32,9 +32,30 @@ pub async fn show(user: Authenticated<User>) -> laravel::Result<Page> {
         .limit(20)
         .get()
         .await?;
+    let nodes = if admin { Node::query().get().await? } else { Vec::new() };
+    let mut link = None;
+    let mut available = false;
+    if let Some(sub) = subscription.as_ref()
+        && crate::services::access::active(sub)
+    {
+        available = Node::query()
+            .filter(Node::plan_id.eq(sub.plan_id) & Node::enabled.eq(true))
+            .first()
+            .await?
+            .is_some();
+        if available && let Some(key) = AccessKey::first_where(AccessKey::user_id.eq(uid)).await? {
+            link = Some(format!("/api/v1/client/subscribe?token={}", key.token));
+        }
+    }
+    let traffic = TrafficLog::query()
+        .filter(TrafficLog::user_id.eq(uid))
+        .order_by(TrafficLog::day.desc())
+        .limit(30)
+        .get()
+        .await?;
     Ok(inertia::render(
         "Shop",
-        props! {plans,orders,admin,balance,subscription,ledger},
+        props! {plans,orders,admin,balance,subscription,ledger,nodes,link,available,traffic},
     ))
 }
 
@@ -149,6 +170,18 @@ pub async fn cancel(user: Authenticated<User>, Params(id): Params<u64>) -> larav
             .await?;
         update!(order { status: "cancelled" }).await?;
         Ok(())
+    })
+    .await?;
+    Ok(Redirect::to("/shop"))
+}
+
+pub async fn rotate(user: Authenticated<User>) -> laravel::Result<Redirect> {
+    db::transaction(async |_| {
+        Subscription::query()
+            .filter(Subscription::user_id.eq(user.id))
+            .first_or_fail()
+            .await?;
+        crate::services::access::issue(user.id, true).await
     })
     .await?;
     Ok(Redirect::to("/shop"))

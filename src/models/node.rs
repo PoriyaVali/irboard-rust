@@ -1,0 +1,51 @@
+use laravel::{model::model, time::Timestamp};
+
+#[model]
+pub struct Node {
+    pub id: u64,
+    pub plan_id: u64,
+    pub name: String,
+    pub protocol: String,
+    pub host: String,
+    pub port: i32,
+    #[serde(skip)]
+    pub secret_hash: String,
+    pub enabled: bool,
+    pub seen: i64,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+#[model]
+pub struct AccessKey {
+    pub id: u64,
+    pub user_id: u64,
+    #[serde(skip)]
+    pub token: String,
+    #[serde(skip)]
+    pub uuid: String,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+#[model]
+pub struct TrafficReport {
+    pub id: u64,
+    pub node_id: u64,
+    pub receipt: String,
+    pub digest: String,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+#[model]
+pub struct TrafficLog {
+    pub id: u64,
+    pub node_id: u64,
+    pub user_id: u64,
+    pub uploaded: i64,
+    pub downloaded: i64,
+    pub day: i64,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}

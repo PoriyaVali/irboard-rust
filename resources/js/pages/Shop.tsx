@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { Form, Link, usePage } from '@inertiajs/react';
 import { Panel, number } from '../Panel';
 
@@ -20,11 +21,72 @@ interface Props {
     orders: { data: Order[]; current_page: number; last_page: number };
     ledger: { id: number; amount: number; reference: string }[];
     admin: boolean;
+    nodes: {
+        id: number;
+        name: string;
+        plan_id: number;
+        protocol: string;
+        host: string;
+        port: number;
+        seen: number;
+        enabled: boolean;
+    }[];
+    link: string | null;
+    available: boolean;
+    traffic: { id: number; node_id: number; day: number; uploaded: number; downloaded: number }[];
     balance: number;
     subscription: { expires: number; quota_bytes: number; used_bytes: number; plan_id: number } | null;
 }
 const money = (n: number) => n.toLocaleString('fa-IR') + ' ریال';
 const status = { pending: 'در انتظار پرداخت', paid: 'پرداخت شده', cancelled: 'لغو شده' };
+
+function Access({ link, available }: { link: string | null; available: boolean }) {
+    const [status, setStatus] = useState('');
+    if (!available)
+        return (
+            <p className="mt-3">
+                برای این اشتراک اتصال فعالی در دسترس نیست. اعتبار زمانی، حجم و وضعیت نود را بررسی کنید.
+            </p>
+        );
+    async function copy() {
+        if (!link) return;
+        try {
+            await navigator.clipboard.writeText(new URL(link, window.location.origin).href);
+            setStatus('لینک کپی شد. آن را خصوصی نگه دارید.');
+        } catch {
+            setStatus('کپی خودکار ممکن نیست. لینک را به صورت دستی کپی کنید.');
+        }
+    }
+    return (
+        <div className="mt-4">
+            <div className="flex gap-2 flex-wrap">
+                {link && <button onClick={() => void copy()}>کپی لینک اشتراک</button>}
+                <Link
+                    as="button"
+                    method="post"
+                    className="quiet"
+                    href="/subscription/rotate"
+                    onBefore={() => !link || window.confirm('لینک قبلی و تنظیمات اتصال همهٔ دستگاه‌ها باطل شوند؟')}
+                >
+                    {link ? 'تعویض لینک' : 'ساخت لینک'}
+                </Link>
+            </div>
+            <p role="status">{status}</p>
+            {link && (
+                <details className="mt-3">
+                    <summary className="cursor-pointer">نمایش لینک خصوصی</summary>
+                    <input
+                        readOnly
+                        aria-label="لینک اشتراک"
+                        dir="ltr"
+                        onFocus={(e) => e.target.select()}
+                        value={typeof window === 'undefined' ? '' : new URL(link, window.location.origin).href}
+                    />
+                </details>
+            )}
+        </div>
+    );
+}
 
 function Management() {
     return (
@@ -93,7 +155,18 @@ function Management() {
     );
 }
 
-export default function Shop({ plans, orders, ledger, balance, subscription: sub, admin }: Props) {
+export default function Shop({
+    plans,
+    orders,
+    ledger,
+    balance,
+    subscription: sub,
+    nodes,
+    link,
+    available,
+    traffic,
+    admin,
+}: Props) {
     const page = orders.current_page;
     const errors = Object.values(usePage().props.errors);
     const pending = orders.data.find((o) => o.status === 'pending');
@@ -109,6 +182,31 @@ export default function Shop({ plans, orders, ledger, balance, subscription: sub
                 </p>
             )}
             {admin && <Management />}
+            {admin && (
+                <details className="box mb-6">
+                    <summary className="cursor-pointer font-bold">نودها و آخرین دریافت کاربران</summary>
+                    {!nodes.length && <p>هنوز نودی ثبت نشده است. از فرمان node:add روی سرور استفاده کنید.</p>}
+                    {nodes.map((n) => (
+                        <div className="row flex-wrap" key={n.id}>
+                            <div>
+                                <strong>
+                                    {n.name} · نود {number(n.id)} · پلن {number(n.plan_id)}
+                                </strong>
+                                <p dir="ltr">
+                                    {n.protocol} · {n.host}:{n.port}
+                                </p>
+                            </div>
+                            <p>
+                                {!n.enabled
+                                    ? 'غیرفعال'
+                                    : n.seen
+                                      ? new Date(n.seen * 1000).toLocaleString('fa-IR')
+                                      : 'بدون گزارش'}
+                            </p>
+                        </div>
+                    ))}
+                </details>
+            )}
             <div className="columns">
                 <div className="grid gap-6 min-w-0">
                     <section className="box">
@@ -128,18 +226,38 @@ export default function Shop({ plans, orders, ledger, balance, subscription: sub
                                     مصرف {number(sub.used_bytes / 2 ** 30)} از {number(sub.quota_bytes / 2 ** 30)}{' '}
                                     گیگابایت
                                 </p>
+                                <Access key={link} link={link} available={available} />
                             </>
                         ) : (
                             <p>هنوز اشتراکی نخریده‌اید.</p>
                         )}
                     </section>
+                    {traffic.length > 0 && (
+                        <details className="box">
+                            <summary className="cursor-pointer font-bold">مصرف روزانهٔ نودها (UTC)</summary>
+                            {traffic.map((row) => (
+                                <div className="row flex-wrap" key={row.id}>
+                                    <strong>
+                                        {new Date(row.day * 1000).toLocaleDateString('fa-IR', { timeZone: 'UTC' })} ·
+                                        نود {number(row.node_id)}
+                                    </strong>
+                                    <p>
+                                        ارسال {number(row.uploaded)} و دریافت {number(row.downloaded)} بایت
+                                    </p>
+                                </div>
+                            ))}
+                        </details>
+                    )}
                     <section className="box">
                         <h2>انتخاب پلن</h2>
                         {!plans.length && <p>در حال حاضر پلنی برای خرید وجود ندارد.</p>}
                         {plans.map((p) => (
                             <div key={p.id} className="row flex-wrap">
                                 <div>
-                                    <strong>{p.name}</strong>
+                                    <strong>
+                                        {p.name}
+                                        {admin ? ' · شناسه ' + number(p.id) : ''}
+                                    </strong>
                                     <p>
                                         {number(p.months)} ماه · {number(p.quota_gib)} گیگابایت
                                     </p>

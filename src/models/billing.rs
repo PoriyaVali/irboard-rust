@@ -42,6 +42,7 @@ pub struct Subscription {
     pub expires: i64,
     pub quota_bytes: i64,
     pub used_bytes: i64,
+    pub uploaded: i64,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 }

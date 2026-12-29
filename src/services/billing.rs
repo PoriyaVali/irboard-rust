@@ -54,12 +54,14 @@ pub async fn checkout(uid: u64, id: u64) -> laravel::Result<()> {
                 invalid!(order => "تا پایان اشتراک فقط می‌توانید همین پلن را تمدید کنید.");
             }
             let used = if sub.expires > now { sub.used_bytes } else { 0 };
+            let uploaded = if sub.expires > now { sub.uploaded } else { 0 };
             let end = period_end(sub.expires.max(now), plan.months)?;
             update!(sub {
                 plan_id: plan.id,
                 expires: end,
                 quota_bytes: quota,
-                used_bytes: used
+                used_bytes: used,
+                uploaded: uploaded
             })
             .await?;
         } else {
@@ -69,10 +71,12 @@ pub async fn checkout(uid: u64, id: u64) -> laravel::Result<()> {
                 plan_id: plan.id,
                 expires: end,
                 quota_bytes: quota,
-                used_bytes: 0_i64
+                used_bytes: 0_i64,
+                uploaded: 0_i64
             })
             .await?;
         }
+        super::access::issue(uid, false).await?;
         let reference = format!("order:{id}");
         create!(Posting {
             user_id: uid,
