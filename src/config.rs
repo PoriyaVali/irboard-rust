@@ -74,7 +74,7 @@ fn url(v: &V) -> Option<String> {
     let uri = s.parse::<axum::http::Uri>().ok()?;
     (uri.scheme_str() == Some("https") && uri.host().is_some()).then(|| s.into())
 }
-fn store(v: &V) -> V {
+pub(crate) fn store(v: &V) -> V {
     let mut out = json!({});
     for key in ["banners", "apps"] {
         let items:Vec<_>=v[key].as_array().into_iter().flatten().filter_map(|a|{

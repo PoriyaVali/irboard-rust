@@ -151,7 +151,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             router = router.route("/", get(move || async move { axum::response::Html(html) }));
         }
         let public = config::guest(&data);
-        if let Some(db) = database {
+        if let Some(ref db) = database {
             let register = env::var("IRBOARD_REGISTER").as_deref() == Ok("1");
             let guest = &public["data"];
             if register
@@ -168,7 +168,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .as_str()
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("http://{addr}"));
-            let Some(api) = native::open(&db, &base, register, guest["is_invite_force"] == 1)?
+            let Some(api) = native::open(db, &base, register, guest["is_invite_force"] == 1)?
             else {
                 return Ok(());
             };
@@ -179,7 +179,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             get(move || async move { Json(public) }),
         );
     }
-    if backend.is_none() || env::var_os("IRBOARD_MOBILE").is_some() {
+    if database.is_none() && (backend.is_none() || env::var_os("IRBOARD_MOBILE").is_some()) {
         router = router.route("/api/v1/guest/comm/appConfig", get(app_config));
     }
     if backend.is_none() || env::var("IRBOARD_ASSETS").as_deref() == Ok("1") {

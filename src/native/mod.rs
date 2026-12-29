@@ -1,5 +1,6 @@
 mod account;
 mod admin;
+mod catalog;
 mod commerce;
 mod import;
 mod manage;
@@ -215,7 +216,9 @@ fn dispatch(
     } else {
         let uid:i64=tx.query_row("SELECT user_id FROM sessions JOIN users ON users.id=user_id WHERE digest=? AND expires>unixepoch() AND banned=0",[digest(auth)],|r|r.get(0)).optional()?.ok_or(DENIED)?;
         let route = path.trim_start_matches("user/");
-        let v = if route.starts_with("invite/") {
+        let v = if route == "appstore/list" {
+            data(catalog::list(&tx, false, false)?)
+        } else if route.starts_with("invite/") {
             rewards::invite(&tx, uid, route, &p)?
         } else if route == "redeemgiftcard" {
             rewards::redeem(&tx, uid, &p)?
@@ -296,7 +299,9 @@ pub fn open(
         manage::run(&db, env::args().skip(1).collect())?;
         return Ok(None);
     }
-    let mut r = admin::router().route("/api/v2/server/config", get(api).post(api));
+    let mut r = admin::router()
+        .route("/api/v1/guest/comm/appConfig", get(catalog::mobile))
+        .route("/api/v2/server/config", get(api).post(api));
     r = r.route("/api/v1/guest/payment/zibal", get(api).post(api));
     for prefix in ["UniProxy", "uniProxy"] {
         for action in ["config", "user", "alivelist"] {
@@ -310,6 +315,7 @@ pub fn open(
         }
     }
     for name in [
+        "user/appstore/list",
         "user/invite/save",
         "user/invite/fetch",
         "user/invite/details",

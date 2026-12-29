@@ -108,6 +108,8 @@ pub(super) fn run(db: &Db, path: &str, unit: &str, commit: bool) -> ImportResult
         "orders",
         "nodes",
         "coupons",
+        "catalog",
+        "gift_cards",
         "knowledge",
         "admin_access",
         "admin_events",

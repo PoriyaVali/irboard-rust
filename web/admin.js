@@ -20,6 +20,8 @@ const pages = {
   coupon:['تخفیف‌ها','%',{code:'کد',percent:['درصد',fmt],uses:['رزرو یا مصرف',fmt],enabled:['وضعیت',state]},['ساخت کد','generate',{code:'کد تخفیف',percent:'درصد تخفیف'}]],
   ticket:['تیکت‌ها','◌',{email:'کاربر',subject:'موضوع',updated_at:['آخرین تغییر',date],status:['وضعیت',n=>n?'بسته':'باز']}],
   notice:['اطلاعیه‌ها','◈',{title:'عنوان',content:'متن',created_at:['تاریخ',date]},['انتشار اطلاعیه','save',{title:'عنوان',content:'متن اطلاعیه'}]],
+  apps:['برنامه‌ها','⇩',{name:'نام برنامه',category:'دسته',version:'نسخه',downloadUrl:'دانلود'},['ثبت برنامه','appstore/save-app',{name:'نام برنامه',category:'دسته (android یا windows)',version:'نسخه',downloadUrl:'نشانی HTTPS دانلود'}]],
+  banners:['بنرها','▧',{title:'عنوان',image:'تصویر',link:'پیوند'},['ثبت بنر','appstore/save-banner',{title:'عنوان',image:'نشانی HTTPS تصویر',link:'پیوند HTTPS'}]],
   knowledge:['راهنما','▥',{category:'دسته',title:'عنوان',body:'متن',visible:['نمایش',state]},['افزودن راهنما','save',{category:'دسته',title:'عنوان',body:'متن راهنما'}]],
   audit:['فعالیت مدیر','◷',{action:'عملیات',target:'شناسه هدف',created_at:['زمان',t=>new Date(t*1000).toLocaleString('fa-IR')]}]
 };
@@ -104,6 +106,15 @@ function actions(row){
   if(['plan','coupon','server/v2node'].includes(page))change(row.enabled?'غیرفعال کردن':'فعال کردن',page==='coupon'?'show':'update',{enabled:1-row.enabled});
   if(page==='giftcard'&&row.remaining)change('ابطال','drop',{},true);
   if(page==='order'&&!row.status)change('لغو سفارش','cancel',{},true);
+  if(['apps','banners'].includes(page)){
+    const kind=page==='apps'?'app':'banner';
+    button('ویرایش',()=>{
+      const add=pages[page][3];
+      edit('ذخیره',add[1],add[2],{...row});
+      for(const k of Object.keys(add[2])) $('#editor').elements.namedItem(k).value=row[k]??'';
+    });
+    button('حذف',()=>edit('حذف','appstore/delete-'+kind,{},{id},[row.title||row.name]),true);
+  }
   if(page==='ticket'){
     button('گفت‌وگو',async()=>{
       const ticket=await api('ticket/fetch?id='+id);
@@ -142,9 +153,9 @@ function draw(){
 }
 async function load(){
   const seq=++sequence;
-  const [stats,list]=await Promise.all([api('stat/getStat'),api(page+'/fetch')]);
+  const [stats,list]=await Promise.all([api('stat/getStat'),api(['apps','banners'].includes(page)?'appstore/list':page+'/fetch')]);
   if(seq!==sequence)return;
-  records=list;
+  records=page==='apps'?list.categories.flatMap(c=>c.apps):page==='banners'?list.banners:list;
   $('#login').hidden=true; $('#app').hidden=false; $('#auth').reset();
   $('#stats').replaceChildren();
   for(const [label,n] of [['کل کاربران',stats.users],['اشتراک فعال',stats.active],['تیکت باز',stats.tickets],['فروش (ریال)',stats.sales]]){
@@ -155,7 +166,7 @@ async function load(){
   $('#add').hidden=!add;
   if(add){
     $('#add').textContent='+ '+add[0];
-    $('#add').onclick=()=>edit(add[0],page+'/'+add[1],add[2]);
+    $('#add').onclick=()=>edit(add[0],add[1].includes('/')?add[1]:page+'/'+add[1],add[2]);
   }
   document.querySelectorAll('nav button').forEach(n=>n.classList.toggle('on',n.dataset.page===page));
   draw();
