@@ -11,7 +11,7 @@ const amount = n => fmt(n)+' ریال';
 const state = n => n ? 'فعال' : 'غیرفعال';
 const pages = {
   user:['کاربران','◎',{email:'ایمیل',plan:'پلن',balance:['اعتبار',amount],expired_at:['انقضا',date],banned:['وضعیت',n=>n?'مسدود':'فعال']},['ساخت کاربر','generate',{email:'ایمیل',password:'رمز عبور اولیه'}]],
-  'server/v2node':['نودها','⊙',{name:'نام نود',last_seen:['آخرین دریافت تنظیمات',t=>t?new Date(t*1000).toLocaleString('fa-IR'):'—'],enabled:['وضعیت',state]}],
+  'server/v2node':['نودها','⊙',{name:'نام نود',plans:['پلن‌ها',fmt],traffic:['مصرف امروز (بایت)',fmt],last_seen:['آخرین دریافت تنظیمات',t=>t?new Date(t*1000).toLocaleString('fa-IR'):'—'],enabled:['وضعیت',state]}],
   plan:['پلن‌ها','◇',{name:'نام پلن',transfer_enable:['حجم (GiB)',fmt],month_price:['قیمت',amount],enabled:['وضعیت',state]},['ساخت پلن','save',{name:'نام پلن',transfer_enable:'حجم (GiB)',month_price:'قیمت ماهانه (ریال)'}]],
   order:['سفارش‌ها','▤',{email:'کاربر',name:'پلن',total_amount:['مبلغ',amount],status:['وضعیت',n=>['در انتظار','در حال پردازش','لغوشده','پرداخت‌شده'][n]],created_at:['تاریخ',date],trade_no:'شماره سفارش'}],
   ledger:['تراکنش‌ها','⇄',{email:'کاربر',amount:['مبلغ',amount],reference:'مرجع',created_at:['تاریخ',date]}],
@@ -57,7 +57,7 @@ function edit(title,route,fields={},defaults={},comments=[]){
     const input=document.createElement(['body','content','message','feed'].includes(name)?'textarea':'input');
     if(['password','email'].includes(name)){input.type=name; input.autocomplete=name==='password'?'new-password':'off';}
     input.name=name; input.required=true; input.maxLength=2000;
-    if(['amount','transfer_enable','month_price','percent'].includes(name)){
+    if(['amount','transfer_enable','month_price','percent','plan_id'].includes(name)){
       input.type='number'; input.min=name==='month_price'?0:1;
       if(name==='percent') input.max=100;
     }
@@ -90,6 +90,14 @@ function actions(row){
     button('افزایش اعتبار',()=>edit('افزایش اعتبار','user/credit',{amount:'مبلغ (ریال)',reference:'شماره رسید یکتا'},{id},[row.email]));
     button('اشتراک',()=>edit('ثبت فایل اشتراک','user/feed',{feed:'محتوای جدید اشتراک'},{id},[row.email]));
     change(row.banned?'رفع مسدودی':'مسدود کردن','ban',{banned:1-row.banned},!row.banned);
+  }
+  if(page==='server/v2node'){
+    const bindings = async ()=>(await api('server/v2node/plans?id='+id)).map(
+      m=>m.name+' · '+fmt(m.plan_id)+' · '+m.host);
+    button('اتصال پلن',async()=>edit('اتصال پلن','server/v2node/bind',
+      {plan_id:'شناسه پلن',host:'دامنه یا IPv4 عمومی نود'},{id},[row.name,...await bindings()]));
+    if(row.plans)button('حذف اتصال',async()=>edit('حذف اتصال','server/v2node/unbind',
+      {plan_id:'شناسه پلن'},{id},[row.name,...await bindings()]),true);
   }
   if(['plan','coupon','server/v2node'].includes(page))change(row.enabled?'غیرفعال کردن':'فعال کردن',page==='coupon'?'show':'update',{enabled:1-row.enabled});
   if(page==='order'&&!row.status)change('لغو سفارش','cancel',{},true);

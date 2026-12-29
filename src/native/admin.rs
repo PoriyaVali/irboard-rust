@@ -17,6 +17,7 @@ pub(super) fn router() -> Router<Store> {
              include_str!("../../web/admin.css"))
         }));
     for name in [
+        "server/v2node/plans",
         "server/v2node/fetch",
         "stat/getStat",
         "user/fetch",
@@ -34,6 +35,8 @@ pub(super) fn router() -> Router<Store> {
         r = r.route(&format!("/api/v1/admin/{name}"), get(api));
     }
     for name in [
+        "server/v2node/bind",
+        "server/v2node/unbind",
         "server/v2node/update",
         "user/generate",
         "user/feed",
@@ -116,9 +119,19 @@ const USERS: &str = "SELECT u.id,email,banned,balance,plan_id,p.name AS plan,exp
 pub(super) fn handle(db: &Db, route: &str, p: &V) -> Result<V> {
     let id = || number(p, "id");
     let v = match route {
+        "server/v2node/bind" => subscriptions::bind(db, p)?,
+        "server/v2node/unbind" => changed(db.execute(
+            "DELETE FROM node_plans WHERE node_id=? AND plan_id=?",
+            [id()?, number(p, "plan_id")?],
+        )?)?,
+        "server/v2node/plans" => rows(
+            db,
+            "SELECT m.node_id AS id,m.plan_id,m.host,p.name FROM node_plans m JOIN plans p ON m.plan_id=p.id WHERE node_id=?",
+            [id()?],
+        )?,
         "server/v2node/fetch" => rows(
             db,
-            "SELECT id,name,enabled,last_seen FROM nodes ORDER BY id",
+            "SELECT n.id,n.name,n.enabled,n.last_seen,(SELECT count(*) FROM node_plans m WHERE m.node_id=n.id) AS plans, coalesce(t.u,0)+coalesce(t.d,0) AS traffic FROM nodes n LEFT JOIN node_usage t ON n.id=t.node_id AND t.record_at=unixepoch('now','start of day') ORDER BY n.id",
             [],
         )?,
         "server/v2node/update" => changed(db.execute(

@@ -9,7 +9,7 @@ fn plan(db: &Db, id: i64) -> Result<V> {
 pub(super) fn feed(db: &Db, p: &V) -> Result<Response> {
     let s = one(
         db,
-        "SELECT feed,u,d,transfer_enable,expired_at FROM users WHERE token=? AND banned=0 AND expired_at>unixepoch() AND u+d<transfer_enable AND feed IS NOT NULL",
+        "SELECT id,uuid,feed,u,d,transfer_enable,expired_at FROM users WHERE token=? AND banned=0 AND expired_at>unixepoch() AND u+d<transfer_enable",
         [field(p, "token")?],
     )?;
     let usage = format!(
@@ -21,7 +21,15 @@ pub(super) fn feed(db: &Db, p: &V) -> Result<Response> {
             ("subscription-userinfo", usage),
             ("x-content-type-options", "nosniff".into()),
         ],
-        s["feed"].as_str().ok_or(MISSING)?.to_owned(),
+        match s["feed"].as_str() {
+            Some(manual) => manual.to_owned(),
+            None => subscriptions::render(
+                db,
+                number(&s, "id")?,
+                field(&s, "uuid")?,
+                p["flag"] == "raw",
+            )?,
+        },
     )
         .into_response())
 }
@@ -48,8 +56,9 @@ pub(super) fn handle(db: &Db, id: i64, route: &str, p: &V, base: &str) -> Result
                 "{base}/api/v1/client/subscribe?token={}",
                 s["token"].as_str().ok_or(INTERNAL)?
             ));
-            s["ips"] = json!([]);
-            s["alive_ip"] = json!(0);
+            let ips = nodes::addresses(db, id)?;
+            s["ips"] = json!(ips);
+            s["alive_ip"] = json!(ips.len());
             s
         }
         "plan/fetch" => {

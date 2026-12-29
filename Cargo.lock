@@ -414,12 +414,14 @@ dependencies = [
 
 [[package]]
 name = "irboard-rust"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
+ "base64",
  "bcrypt",
  "hyper-util",
  "json_comments",
+ "percent-encoding",
  "rusqlite",
  "serde_json",
  "serde_urlencoded",

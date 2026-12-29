@@ -3,6 +3,7 @@ mod admin;
 mod commerce;
 mod manage;
 mod nodes;
+mod subscriptions;
 mod support;
 
 use axum::{
@@ -129,7 +130,16 @@ fn dispatch(
     {
         return Err(INVALID);
     }
-    if method == Method::POST {
+    let node_action = path
+        .strip_prefix("server/UniProxy/")
+        .or_else(|| path.strip_prefix("server/uniProxy/"));
+    let mut report = json!({});
+    if method == Method::POST && node_action.is_some() {
+        if !is_json {
+            return Err(INVALID);
+        }
+        report = parse(&body, true)?;
+    } else if method == Method::POST {
         let fields = parse(&body, is_json)?;
         p.as_object_mut()
             .unwrap()
@@ -151,8 +161,10 @@ fn dispatch(
     }
     let mut db = store.db.lock().map_err(|_| INTERNAL)?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let result = if path == "/api/v2/server/config" {
-        nodes::config(&tx, &h, &p)?
+    let result = if let Some(action) = node_action {
+        nodes::handle(&tx, &h, &p, &report, action)?
+    } else if path == "/api/v2/server/config" {
+        nodes::handle(&tx, &h, &p, &report, "config")?
     } else if let Some(route) = path.strip_prefix("admin/") {
         let key = h
             .get(header::AUTHORIZATION)
@@ -182,7 +194,23 @@ fn dispatch(
     } else {
         let uid:i64=tx.query_row("SELECT user_id FROM sessions JOIN users ON users.id=user_id WHERE digest=? AND expires>unixepoch() AND banned=0",[digest(auth)],|r|r.get(0)).optional()?.ok_or(DENIED)?;
         let route = path.trim_start_matches("user/");
-        let v = if route.starts_with("knowledge/") {
+        let v = if route == "server/fetch" {
+            data(subscriptions::servers(&tx, uid)?)
+        } else if route == "stat/getDeviceLog" {
+            let days = number(&p, "days").unwrap_or(30).clamp(1, 35);
+            let mut list = rows(
+                &tx,
+                "SELECT record_at,peak,total,samples FROM device_stats WHERE user_id=? AND record_at>=unixepoch('now','start of day')-?*86400 ORDER BY record_at",
+                [uid, days],
+            )?;
+            for row in list.as_array_mut().unwrap() {
+                let avg = (number(row, "total")? as f64 * 100.0 / number(row, "samples")? as f64)
+                    .round()
+                    / 100.0;
+                *row = json!({"record_at":row["record_at"],"peak":row["peak"],"avg":avg});
+            }
+            data(list)
+        } else if route.starts_with("knowledge/") {
             admin::knowledge(&tx, route, &p, false)?
         } else if route == "coupon/check" {
             json!({"data":commerce::coupon(&tx, uid, field(&p, "code")?)?,"is_gift":false})
@@ -239,7 +267,20 @@ pub fn open(
         return Ok(None);
     }
     let mut r = admin::router().route("/api/v2/server/config", get(api).post(api));
+    for prefix in ["UniProxy", "uniProxy"] {
+        for action in ["config", "user", "alivelist"] {
+            r = r.route(&format!("/api/v1/server/{prefix}/{action}"), get(api));
+        }
+        for action in ["status", "push", "alive"] {
+            r = r.route(
+                &format!("/api/v1/server/{prefix}/{action}"),
+                post(api).layer(axum::extract::DefaultBodyLimit::max(4 * 1024 * 1024)),
+            );
+        }
+    }
     for name in [
+        "user/server/fetch",
+        "user/stat/getDeviceLog",
         "user/knowledge/fetch",
         "user/knowledge/getCategory",
         "user/info",
