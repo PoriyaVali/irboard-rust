@@ -252,6 +252,12 @@ pub fn routes(route: &mut Router) {
     route.get("/v1/admin/payment/getPaymentMethods", api_admin::payment_methods_list);
     route.post("/v1/admin/payment/save", api_admin::payment_save);
     route.post("/v1/admin/payment/drop", api_admin::payment_drop);
+    route.get("/v1/admin/payment/proxyCheck", api_admin::payment_proxy_check);
+    route.get("/v1/admin/payment/health", api_admin::payment_health);
+    route.post("/v1/admin/payment/checkPending", api_admin::payment_check_pending);
+    route.get("/v1/admin/botChannel/fetch", api_admin::bot_channel_fetch);
+    route.post("/v1/admin/botChannel/save", api_admin::bot_channel_save);
+    route.post("/v1/admin/botChannel/drop", api_admin::bot_channel_drop);
     route.get("/v1/admin/card-payment/list", api_admin::card_list);
     route.get("/v1/admin/card-payment/stats", api_admin::card_stats);
     route.get("/v1/admin/card-payment/receipt", api_admin::card_receipt_download);
@@ -298,6 +304,9 @@ pub fn routes(route: &mut Router) {
     route.get("/v1/admin/agent/items", api_admin::agent_items);
     route.get("/v1/admin/agent/model", api_admin::agent_model_status);
     route.post("/v1/admin/agent/model", api_admin::agent_model_update);
+    route
+        .post("/v1/admin/agent/inspectPackage", api_admin::agent_inspect_package)
+        .middleware(LimitBody::bytes(8 * 1024 * 1024));
     route.post("/v1/admin/agent/source/save", api_admin::agent_source_save);
     route.post("/v1/admin/agent/source/drop", api_admin::agent_source_drop);
     route.post("/v1/admin/agent/source/test", api_admin::agent_source_test);
@@ -325,4 +334,5 @@ pub fn routes(route: &mut Router) {
     route.get("/v1/admin/server-traffic/top-users", api_admin::stat_user_today);
     route.get("/v1/admin/system/getSystemStatus", api_admin::system_status);
     route.get("/v1/admin/system/getSystemLog", api_admin::system_logs);
+    route.post("/v1/admin/system/backup", api_admin::system_backup);
 }

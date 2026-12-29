@@ -156,3 +156,75 @@ async fn rotate_server_token(console: &mut Console) -> laravel::Result<()> {
     console.line(format!("server_token={tok}"));
     Ok(())
 }
+
+/// Check Iran payment proxy connectivity and alert admins on state transitions.
+#[command("payment:proxy-check")]
+async fn payment_proxy_check(console: &mut Console) -> laravel::Result<()> {
+    let report = commerce::payment_proxy_check().await?;
+    console.line(serde_json::to_string_pretty(&report).unwrap_or_default());
+    Ok(())
+}
+
+/// Poll pending Zibal payment tracks via inquiry API and settle verified orders.
+#[command("payment:check-pending")]
+async fn payment_check_pending(console: &mut Console) -> laravel::Result<()> {
+    let report = commerce::check_pending_payments().await?;
+    console.line(serde_json::to_string_pretty(&report).unwrap_or_default());
+    Ok(())
+}
+
+/// Check overall payment gateway and card-to-card queue health.
+#[command("payment:health")]
+async fn payment_health(console: &mut Console) -> laravel::Result<()> {
+    let report = commerce::payment_health_check().await?;
+    console.line(serde_json::to_string_pretty(&report).unwrap_or_default());
+    Ok(())
+}
+
+/// Reset monthly/anniversary/yearly traffic counters according to plan reset methods.
+#[command("traffic:reset")]
+async fn reset_traffic(console: &mut Console) -> laravel::Result<()> {
+    let n = commerce::reset_monthly_traffic().await?;
+    console.success(format!("Reset traffic for {n} subscription(s)."));
+    Ok(())
+}
+
+/// Send expiry and low-traffic reminder notifications via email and Telegram.
+#[command("remind:send")]
+async fn send_reminds(console: &mut Console) -> laravel::Result<()> {
+    let report = commerce::send_remind_notifications().await?;
+    console.line(serde_json::to_string_pretty(&report).unwrap_or_default());
+    Ok(())
+}
+
+/// Detect offline nodes and notify admins on Telegram.
+#[command("server:check")]
+async fn check_servers(console: &mut Console) -> laravel::Result<()> {
+    let report = platform::check_servers_health().await?;
+    console.line(serde_json::to_string_pretty(&report).unwrap_or_default());
+    Ok(())
+}
+
+/// Auto-close stale open support tickets beyond the configured inactivity window.
+#[command("ticket:check")]
+async fn check_tickets(console: &mut Console) -> laravel::Result<()> {
+    let n = platform::auto_close_stale_tickets().await?;
+    console.success(format!("Closed {n} stale ticket(s)."));
+    Ok(())
+}
+
+/// Prune unfinished music upload sessions older than 24 hours.
+#[command("music:clean")]
+async fn clean_music(console: &mut Console) -> laravel::Result<()> {
+    let report = platform::clean_orphan_music().await?;
+    console.line(serde_json::to_string_pretty(&report).unwrap_or_default());
+    Ok(())
+}
+
+/// Export a portable JSON snapshot backup to storage and notify admins on Telegram.
+#[command("backup:send")]
+async fn send_backup(console: &mut Console) -> laravel::Result<()> {
+    let report = platform::send_scheduled_backup().await?;
+    console.line(serde_json::to_string_pretty(&report).unwrap_or_default());
+    Ok(())
+}

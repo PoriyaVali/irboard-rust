@@ -1,7 +1,8 @@
 use crate::models::{
-    AccessKey, Administrator, AppCatalogItem, CardPayment, DailyStat, MirrorExport, MusicTrack, Node, Order, Plan,
-    PlanExtra, Posting, ResellerLog, StatServer, Subscription, TelegramLinkCode, Ticket, TicketMessage, TrafficLog,
-    User, UserProfile,
+    AccessKey, Administrator, AppBanner, AppCatalogItem, BotChannel, CardPayment, Coupon, DailyStat, Giftcard,
+    KnowledgeArticle, MirrorExport, MusicSection, MusicTrack, MusicUpload, Node, Notice, Order, OrderExtra, Payment,
+    Plan, PlanExtra, Posting, Product, ResellerLog, ServerGroup, ServerRoute, StatServer, Subscription,
+    TelegramBotState, TelegramLinkCode, Ticket, TicketMessage, TrafficLog, User, UserProfile,
 };
 use crate::services::{access, auth_api, billing, commerce, protocols, settings};
 use base64::prelude::{BASE64_STANDARD, BASE64_URL_SAFE_NO_PAD, Engine as _};
@@ -9,12 +10,14 @@ use laravel::{
     db, hash,
     http::client,
     model::{create, update},
+    storage,
+    time::ToSpan,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-// ── Telegram Bot & SSO ─────────────────────────────────────────────────────
+// ── Telegram Bot, Force-Join, Trial, Interactive Store & SSO ───────────────
 
 pub async fn issue_telegram_link_code(user_id: u64) -> laravel::Result<String> {
     let raw = Uuid::new_v4().simple().to_string()[..12].to_uppercase();
@@ -28,6 +31,24 @@ pub async fn issue_telegram_link_code(user_id: u64) -> laravel::Result<String> {
     })
     .await?;
     Ok(raw)
+}
+
+pub async fn send_telegram_text(chat_id: i64, text: &str) -> laravel::Result<bool> {
+    send_telegram_message(chat_id, text, None).await
+}
+
+pub async fn notify_admins_telegram(text: &str) -> laravel::Result<usize> {
+    let admins = Administrator::query().get().await?;
+    let mut sent = 0usize;
+    for a in admins {
+        if let Some(prof) = UserProfile::first_where(UserProfile::user_id.eq(a.user_id)).await?
+            && let Some(tg_id) = prof.telegram_id
+            && send_telegram_message(tg_id, text, None).await.unwrap_or(false)
+        {
+            sent += 1;
+        }
+    }
+    Ok(sent)
 }
 
 pub async fn send_telegram_message(chat_id: i64, text: &str, reply_markup: Option<Value>) -> laravel::Result<bool> {
@@ -65,6 +86,270 @@ pub async fn verify_telegram_webhook_token(provided: Option<&str>) -> laravel::R
         || auth_api::constant_time_eq(token.as_bytes(), sha.as_bytes()))
 }
 
+async fn ensure_bot_state(telegram_id: i64, user_id: Option<u64>) -> laravel::Result<TelegramBotState> {
+    if let Some(mut st) = TelegramBotState::first_where(TelegramBotState::telegram_id.eq(telegram_id)).await? {
+        if let Some(uid) = user_id
+            && st.user_id != Some(uid as i64)
+        {
+            update!(st {
+                user_id: Some(uid as i64),
+            })
+            .await?;
+        }
+        return Ok(st);
+    }
+    create!(TelegramBotState {
+        telegram_id,
+        user_id: user_id.map(|u| u as i64),
+        step: "",
+        data_json: "{}",
+        test_count: 0_i32,
+    })
+    .await
+}
+
+async fn check_bot_channels(from_id: i64) -> laravel::Result<Option<(String, Value)>> {
+    if let Some(prof) = UserProfile::first_where(UserProfile::telegram_id.eq(Some(from_id))).await?
+        && Administrator::check(prof.user_id).await?
+    {
+        return Ok(None);
+    }
+    let channels = BotChannel::query()
+        .filter(BotChannel::enabled.eq(true))
+        .order_by(BotChannel::id.asc())
+        .get()
+        .await?;
+    if channels.is_empty() {
+        return Ok(None);
+    }
+    let Some(token) = settings::get("telegram_bot_token")
+        .await?
+        .filter(|t| !t.trim().is_empty())
+    else {
+        return Ok(None);
+    };
+    let mut missing = Vec::new();
+    for ch in channels {
+        let url = format!("https://api.telegram.org/bot{token}/getChatMember");
+        let joined = match client::post(&url)
+            .json(json!({ "chat_id": ch.chat_id, "user_id": from_id }))
+            .accept_json()
+            .await
+        {
+            Ok(resp) if resp.successful() => {
+                let body: Value = resp.json().unwrap_or_else(|_| json!({}));
+                let st = body.pointer("/result/status").and_then(Value::as_str).unwrap_or("");
+                matches!(st, "member" | "administrator" | "creator" | "restricted")
+            }
+            _ => false,
+        };
+        if !joined {
+            missing.push(ch);
+        }
+    }
+    if missing.is_empty() {
+        return Ok(None);
+    }
+    let mut rows: Vec<Value> = missing
+        .iter()
+        .map(|ch| {
+            let link = if ch.invite_link.trim().starts_with("http") {
+                ch.invite_link.trim().to_owned()
+            } else {
+                format!("https://t.me/{}", ch.chat_id.trim_start_matches('@'))
+            };
+            json!([{ "text": format!("عضویت در {}", ch.title), "url": link }])
+        })
+        .collect();
+    rows.push(json!([{ "text": "✅ بررسی عضویت", "callback_data": "tg_check_channels" }]));
+    Ok(Some((
+        "برای استفاده از ربات ابتدا در کانال‌های زیر عضو شوید و سپس دکمهٔ بررسی عضویت را بزنید:".into(),
+        json!({ "inline_keyboard": rows }),
+    )))
+}
+
+/// Activate a one-time Telegram trial subscription honoring `try_out_plan_id`, `try_out_hour`, and `test_limit`.
+pub async fn activate_telegram_trial(from_id: i64, user_id: u64) -> laravel::Result<(bool, String)> {
+    let plan_id = settings::get_i64("try_out_plan_id", 0).await?;
+    let hours = settings::get_i64("try_out_hour", 1).await?;
+    let limit = settings::get_i64("test_limit", 1).await? as i32;
+    if plan_id <= 0 || hours <= 0 || limit <= 0 {
+        return Ok((false, "اکانت تست در حال حاضر فعال نیست.".into()));
+    }
+    let Some(plan) = Plan::find(plan_id as u64).await? else {
+        return Ok((false, "پلن تست یافت نشد.".into()));
+    };
+    if !plan.enabled || plan.quota_gib <= 0 {
+        return Ok((false, "اکانت تست در حال حاضر فعال نیست.".into()));
+    }
+    let prof = auth_api::ensure_profile(user_id).await?;
+    let is_admin = Administrator::check(user_id).await?;
+    let mut state = ensure_bot_state(from_id, Some(user_id)).await?;
+    let has_sub = Subscription::first_where(Subscription::user_id.eq(user_id))
+        .await?
+        .is_some();
+    let has_paid_order = Order::query()
+        .filter(Order::user_id.eq(user_id) & Order::status.eq("paid"))
+        .first()
+        .await?
+        .is_some();
+    if prof.banned || is_admin || prof.is_staff || state.test_count >= limit || has_sub || has_paid_order {
+        return Ok((
+            false,
+            "اکانت تست مخصوص حساب‌های جدید و بدون اشتراک است؛ سرویس فعلی شما حفظ می‌شود.".into(),
+        ));
+    }
+    if let Some(pe) = PlanExtra::first_where(PlanExtra::plan_id.eq(plan.id)).await?
+        && let Some(cap) = pe.capacity_limit
+        && cap > 0
+    {
+        let current = Subscription::query()
+            .filter(Subscription::plan_id.eq(plan.id))
+            .get()
+            .await?
+            .len() as i32;
+        if current >= cap {
+            return Ok((false, "ظرفیت اکانت تست تکمیل شده است.".into()));
+        }
+    }
+    let expires = laravel::now().timestamp().as_second() + hours * 3600;
+    create!(Subscription {
+        user_id,
+        plan_id: plan.id,
+        quota_bytes: plan.quota_gib * protocols::BYTES_PER_GB,
+        used_bytes: 0_i64,
+        uploaded: 0_i64,
+        expires,
+    })
+    .await?;
+    let key = auth_api::ensure_access_key(user_id).await?;
+    let next_count = state.test_count + 1;
+    update!(state {
+        test_count: next_count,
+        step: "",
+        data_json: "{}",
+    })
+    .await?;
+    let base = settings::get_or("app_url", &laravel::config().app.url).await?;
+    let sub_url = format!(
+        "{}/api/v1/client/subscribe?token={}",
+        base.trim_end_matches('/'),
+        key.token
+    );
+    Ok((
+        true,
+        format!(
+            "اکانت تست ({} گیگابایت، {} ساعت) با موفقیت فعال شد.\nلینک اشتراک:\n{sub_url}",
+            plan.quota_gib, hours
+        ),
+    ))
+}
+
+async fn telegram_plans_menu() -> laravel::Result<(String, Option<Value>)> {
+    let plans = Plan::query()
+        .filter(Plan::enabled.eq(true))
+        .order_by(Plan::price.asc())
+        .get()
+        .await?;
+    if plans.is_empty() {
+        return Ok(("فعلاً پلن فعالی ثبت نشده است.".into(), None));
+    }
+    let mut lines = vec!["پلن‌های فعال اشتراک (برای خرید روی پلن بزنید):".to_owned()];
+    let mut rows = Vec::new();
+    for p in plans {
+        lines.push(format!("• {} — {} GiB — {} ریال", p.name, p.quota_gib, p.price));
+        rows.push(json!([{
+            "text": format!("خرید {} ({} GiB)", p.name, p.quota_gib),
+            "callback_data": format!("tg_plan_{}", p.id)
+        }]));
+    }
+    Ok((lines.join("\n"), Some(json!({ "inline_keyboard": rows }))))
+}
+
+async fn telegram_plan_periods(plan_id: u64) -> laravel::Result<(String, Option<Value>)> {
+    let Some(plan) = Plan::find(plan_id).await? else {
+        return Ok(("پلن یافت نشد.".into(), None));
+    };
+    let pe = PlanExtra::first_where(PlanExtra::plan_id.eq(plan.id)).await?;
+    let mut rows = Vec::new();
+    let periods: Vec<(&str, &str, Option<i64>)> = vec![
+        (
+            "month_price",
+            "ماهانه",
+            pe.as_ref().and_then(|e| e.month_price).or(Some(plan.price)),
+        ),
+        ("quarter_price", "سه‌ماهه", pe.as_ref().and_then(|e| e.quarter_price)),
+        ("half_year_price", "شش‌ماهه", pe.as_ref().and_then(|e| e.half_year_price)),
+        ("year_price", "سالانه", pe.as_ref().and_then(|e| e.year_price)),
+        ("onetime_price", "یک‌بارمصرف", pe.as_ref().and_then(|e| e.onetime_price)),
+    ];
+    for (key, label, price) in periods {
+        if let Some(val) = price
+            && val >= 0
+        {
+            rows.push(json!([{
+                "text": format!("{label} — {val} ریال"),
+                "callback_data": format!("tg_order_{}_{}", plan.id, key)
+            }]));
+        }
+    }
+    Ok((
+        format!(
+            "دورهٔ اشتراک برای پلن «{}» ({} GiB) را انتخاب کنید:",
+            plan.name, plan.quota_gib
+        ),
+        Some(json!({ "inline_keyboard": rows })),
+    ))
+}
+
+async fn telegram_create_order(from_id: i64, plan_id: u64, period: &str) -> laravel::Result<(String, Option<Value>)> {
+    let Some(prof) = UserProfile::first_where(UserProfile::telegram_id.eq(Some(from_id))).await? else {
+        return Ok(("ابتدا حساب خود را با دستور /bind <کد> متصل کنید.".into(), None));
+    };
+    // Cancel stale pending orders before creating a new Telegram order
+    let pending = Order::query()
+        .filter(Order::user_id.eq(prof.user_id) & Order::status.eq("pending"))
+        .get()
+        .await?;
+    for mut old in pending {
+        let _ = update!(old { status: "cancelled" }).await;
+    }
+    let (order, extra) =
+        match commerce::create_api_order(prof.user_id, plan_id, period, None, None, false, "telegram").await {
+            Ok(res) => res,
+            Err(e) => return Ok((format!("امکان ثبت سفارش نیست: {e}"), None)),
+        };
+    let bal = billing::balance(prof.user_id).await?;
+    if order.amount == 0 || bal >= order.amount {
+        commerce::open_order(order.id, Some("telegram_wallet"), order.amount > 0).await?;
+        let key = auth_api::ensure_access_key(prof.user_id).await?;
+        let base = settings::get_or("app_url", &laravel::config().app.url).await?;
+        let sub_url = format!(
+            "{}/api/v1/client/subscribe?token={}",
+            base.trim_end_matches('/'),
+            key.token
+        );
+        return Ok((
+            format!(
+                "سفارش {} با موفقیت از کیف پول پرداخت و اشتراک فعال شد.\nلینک اشتراک:\n{sub_url}",
+                extra.trade_no
+            ),
+            None,
+        ));
+    }
+    let rows = vec![
+        json!([{ "text": "💳 پرداخت آنلاین (زیبال)", "callback_data": format!("tg_pay_zibal_{}", extra.trade_no) }]),
+        json!([{ "text": "🏦 پرداخت کارت‌به‌کارت", "callback_data": format!("tg_pay_card_{}", extra.trade_no) }]),
+    ];
+    Ok((
+        format!(
+            "سفارش {} ثبت شد.\nمبلغ قابل پرداخت: {} ریال\nموجودی کیف پول شما: {} ریال\nروش پرداخت را انتخاب کنید:",
+            extra.trade_no, order.amount, bal
+        ),
+        Some(json!({ "inline_keyboard": rows })),
+    ))
+}
+
 pub async fn handle_telegram_webhook(payload: &Value) -> laravel::Result<Value> {
     if let Some(cb) = payload.get("callback_query") {
         let chat_id = cb
@@ -77,8 +362,8 @@ pub async fn handle_telegram_webhook(payload: &Value) -> laravel::Result<Value> 
         if chat_id <= 0 || chat_id != from_id {
             return Ok(json!({ "ok": true, "ignored": true }));
         }
-        let reply = handle_telegram_callback(from_id, data).await?;
-        let _ = send_telegram_message(chat_id, &reply, None).await;
+        let (reply, markup) = handle_telegram_callback(from_id, data).await?;
+        let _ = send_telegram_message(chat_id, &reply, markup).await;
         return Ok(json!({ "ok": true, "reply": reply }));
     }
 
@@ -119,37 +404,79 @@ pub async fn handle_telegram_webhook(payload: &Value) -> laravel::Result<Value> 
     let arg = parts.next().unwrap_or("");
     let rest: String = text.strip_prefix(raw_cmd).unwrap_or("").trim().to_owned();
 
-    let reply = match cmd.as_str() {
-        "/start" if arg.starts_with("bind_") => bind_telegram_code(from_id, arg.trim_start_matches("bind_")).await?,
-        "/bind" => bind_telegram_code(from_id, arg).await?,
+    // Force-join channel verification before non-bind commands
+    if !matches!(cmd.as_str(), "/bind" | "/unbind")
+        && !(cmd == "/start" && arg.starts_with("bind_"))
+        && let Some((prompt, kb)) = check_bot_channels(from_id).await?
+    {
+        let _ = send_telegram_message(chat_id, &prompt, Some(kb)).await;
+        return Ok(json!({ "ok": true, "force_join": true, "reply": prompt }));
+    }
+
+    // Handle active multi-step state (e.g., submitting card-to-card tracking code)
+    if !text.starts_with('/')
+        && !text.is_empty()
+        && let Some(mut st) = TelegramBotState::first_where(TelegramBotState::telegram_id.eq(from_id)).await?
+        && let Some(trade_no) = st.step.strip_prefix("card_tracking:")
+        && let Some(prof) = UserProfile::first_where(UserProfile::telegram_id.eq(Some(from_id))).await?
+    {
+        let trade = trade_no.to_owned();
+        if CardPayment::first_where(CardPayment::trade_no.eq(&trade))
+            .await?
+            .is_none()
+        {
+            let _ = commerce::card_payment_info(prof.user_id, &trade).await;
+        }
+        let reply = match commerce::card_payment_claim(prof.user_id, &trade, Some(text), None).await {
+            Ok(cp) => {
+                update!(st {
+                    step: "",
+                    data_json: "{}"
+                })
+                .await?;
+                let admin_msg = format!(
+                    "درخواست کارت‌به‌کارت جدید #{}\nسفارش: {}\nکد پیگیری: {}\nمبلغ: {} ریال",
+                    cp.id, trade, text, cp.expected_amount
+                );
+                let _ = notify_admins_telegram(&admin_msg).await;
+                format!("کد پیگیری برای سفارش {trade} ثبت شد و در صف تأیید مدیر قرار گرفت.")
+            }
+            Err(e) => format!("خطا در ثبت کد پیگیری: {e}"),
+        };
+        let _ = send_telegram_message(chat_id, &reply, None).await;
+        return Ok(json!({ "ok": true, "reply": reply }));
+    }
+
+    let (reply, markup): (String, Option<Value>) = match cmd.as_str() {
+        "/start" if arg.starts_with("bind_") => (bind_telegram_code(from_id, arg.trim_start_matches("bind_")).await?, None),
+        "/bind" => (bind_telegram_code(from_id, arg).await?, None),
         "/unbind" => {
             if let Some(mut prof) = UserProfile::first_where(UserProfile::telegram_id.eq(Some(from_id))).await? {
                 update!(prof {
                     telegram_id: None::<i64>
                 })
                 .await?;
-                "اتصال تلگرام از حساب شما حذف شد.".into()
+                ("اتصال تلگرام از حساب شما حذف شد.".into(), None)
             } else {
-                "حسابی به این تلگرام متصل نیست.".into()
+                ("حسابی به این تلگرام متصل نیست.".into(), None)
             }
         }
-        "/start" | "/menu" => {
-            "به ربات ایربورد خوش آمدید.\nدستورات: /bind <کد> | /traffic | /plans | /getlatesturl | /ticket موضوع|پیام | /unbind".into()
-        }
-        "/plans" => {
-            let plans = Plan::query()
-                .filter(Plan::enabled.eq(true))
-                .order_by(Plan::price.asc())
-                .get()
-                .await?;
-            if plans.is_empty() {
-                "فعلاً پلن فعالی ثبت نشده است.".into()
+        "/start" | "/menu" => (
+            "به ربات ایربورد خوش آمدید.\nدستورات: /bind <کد> | /buy | /trial | /traffic | /plans | /getlatesturl | /ticket موضوع|پیام | /unbind".into(),
+            Some(json!({
+                "inline_keyboard": [
+                    [{ "text": "🛒 خرید اشتراک", "callback_data": "tg_buy" }, { "text": "🎁 اکانت تست", "callback_data": "tg_trial" }],
+                    [{ "text": "📊 وضعیت اشتراک", "callback_data": "tg_status" }]
+                ]
+            })),
+        ),
+        "/plans" | "/buy" => telegram_plans_menu().await?,
+        "/trial" => {
+            if let Some(prof) = UserProfile::first_where(UserProfile::telegram_id.eq(Some(from_id))).await? {
+                let (_ok, msg) = activate_telegram_trial(from_id, prof.user_id).await?;
+                (msg, None)
             } else {
-                plans
-                    .into_iter()
-                    .map(|p| format!("• {} — {} گیگابایت / {} ماه — {} ریال", p.name, p.quota_gib, p.months, p.price))
-                    .collect::<Vec<_>>()
-                    .join("\n")
+                ("ابتدا حساب خود را با دستور /bind <کد> متصل کنید.".into(), None)
             }
         }
         "/traffic" | "/services" | "/account" => {
@@ -158,35 +485,41 @@ pub async fn handle_telegram_webhook(payload: &Value) -> laravel::Result<Value> 
                 if let Some(sub) = Subscription::first_where(Subscription::user_id.eq(prof.user_id)).await? {
                     let used_gb = sub.used_bytes as f64 / protocols::BYTES_PER_GB as f64;
                     let total_gb = sub.quota_bytes as f64 / protocols::BYTES_PER_GB as f64;
-                    format!("مصرف: {used_gb:.2} از {total_gb:.2} GiB\nاعتبار کیف پول: {bal} ریال\nامتیاز وفاداری: {}", prof.loyalty_points)
+                    (
+                        format!(
+                            "مصرف: {used_gb:.2} از {total_gb:.2} GiB\nاعتبار کیف پول: {bal} ریال\nامتیاز وفاداری: {}",
+                            prof.loyalty_points
+                        ),
+                        None,
+                    )
                 } else {
-                    format!("اشتراک فعالی ندارید.\nاعتبار کیف پول: {bal} ریال")
+                    (format!("اشتراک فعالی ندارید.\nاعتبار کیف پول: {bal} ریال"), None)
                 }
             } else {
-                "ابتدا حساب خود را با دستور /bind <کد> متصل کنید.".into()
+                ("ابتدا حساب خود را با دستور /bind <کد> متصل کنید.".into(), None)
             }
         }
         "/getlatesturl" => {
             if let Some(prof) = UserProfile::first_where(UserProfile::telegram_id.eq(Some(from_id))).await? {
                 let key = auth_api::ensure_access_key(prof.user_id).await?;
                 let base = settings::get_or("app_url", &laravel::config().app.url).await?;
-                format!("{}/api/v1/client/subscribe?token={}", base.trim_end_matches('/'), key.token)
+                (format!("{}/api/v1/client/subscribe?token={}", base.trim_end_matches('/'), key.token), None)
             } else {
-                "ابتدا حساب خود را متصل کنید.".into()
+                ("ابتدا حساب خود را متصل کنید.".into(), None)
             }
         }
         "/ticket" => {
             if let Some(prof) = UserProfile::first_where(UserProfile::telegram_id.eq(Some(from_id))).await? {
                 let (subject, body) = rest.split_once('|').unwrap_or(("پشتیبانی تلگرام", rest.as_str()));
                 if body.trim().is_empty() {
-                    "قالب صحیح: /ticket موضوع | متن پیام".into()
+                    ("قالب صحیح: /ticket موضوع | متن پیام".into(), None)
                 } else if Ticket::query()
                     .filter(Ticket::user_id.eq(prof.user_id) & Ticket::closed.eq(false))
                     .first()
                     .await?
                     .is_some()
                 {
-                    "شما یک تیکت باز دارید.".into()
+                    ("شما یک تیکت باز دارید.".into(), None)
                 } else {
                     let t = create!(Ticket {
                         user_id: prof.user_id,
@@ -201,10 +534,10 @@ pub async fn handle_telegram_webhook(payload: &Value) -> laravel::Result<Value> 
                         message: body.trim(),
                     })
                     .await?;
-                    format!("تیکت #{} ثبت شد.", t.id)
+                    (format!("تیکت #{} ثبت شد.", t.id), None)
                 }
             } else {
-                "ابتدا حساب خود را متصل کنید.".into()
+                ("ابتدا حساب خود را متصل کنید.".into(), None)
             }
         }
         "/admin" | "/search" => {
@@ -214,36 +547,124 @@ pub async fn handle_telegram_webhook(payload: &Value) -> laravel::Result<Value> 
                 if cmd == "/search" && !arg.is_empty() {
                     if let Some(u) = User::first_where(User::email.eq(arg.to_ascii_lowercase())).await? {
                         let bal = billing::balance(u.id).await?;
-                        format!("کاربر #{}: {} | اعتبار: {bal}", u.id, u.email)
+                        (format!("کاربر #{}: {} | اعتبار: {bal}", u.id, u.email), None)
                     } else {
-                        "کاربری با این ایمیل پیدا نشد.".into()
+                        ("کاربری با این ایمیل پیدا نشد.".into(), None)
                     }
                 } else {
                     let stats = stat_overview().await?;
-                    format!(
-                        "پنل مدیریت\nکل کاربران: {}\nسفارش‌های پرداخت‌شده: {}\nتیکت‌های باز: {}",
-                        stats["total_users"], stats["paid_orders"], stats["open_tickets"]
+                    (
+                        format!(
+                            "پنل مدیریت\nکل کاربران: {}\nسفارش‌های پرداخت‌شده: {}\nتیکت‌های باز: {}",
+                            stats["total_users"], stats["paid_orders"], stats["open_tickets"]
+                        ),
+                        None,
                     )
                 }
             } else {
-                "این دستور مخصوص مدیران است.".into()
+                ("این دستور مخصوص مدیران است.".into(), None)
             }
         }
-        _ => "دستور شناخته نشد. /menu را بفرستید.".into(),
+        _ => ("دستور شناخته نشد. /menu را بفرستید.".into(), None),
     };
 
-    let _ = send_telegram_message(chat_id, &reply, None).await;
+    let _ = send_telegram_message(chat_id, &reply, markup).await;
     Ok(json!({ "ok": true, "reply": reply }))
 }
 
-async fn handle_telegram_callback(from_id: i64, data: &str) -> laravel::Result<String> {
+async fn handle_telegram_callback(from_id: i64, data: &str) -> laravel::Result<(String, Option<Value>)> {
+    if data == "tg_check_channels" {
+        if let Some((prompt, kb)) = check_bot_channels(from_id).await? {
+            return Ok((prompt, Some(kb)));
+        }
+        return Ok((
+            "عضویت شما در کانال‌ها تأیید شد! اکنون می‌توانید از /menu یا /buy استفاده کنید.".into(),
+            None,
+        ));
+    }
+    if let Some((prompt, kb)) = check_bot_channels(from_id).await? {
+        return Ok((prompt, Some(kb)));
+    }
+    if data == "tg_buy" {
+        return telegram_plans_menu().await;
+    }
+    if data == "tg_trial" {
+        if let Some(prof) = UserProfile::first_where(UserProfile::telegram_id.eq(Some(from_id))).await? {
+            let (_ok, msg) = activate_telegram_trial(from_id, prof.user_id).await?;
+            return Ok((msg, None));
+        }
+        return Ok(("ابتدا حساب خود را با دستور /bind <کد> متصل کنید.".into(), None));
+    }
+    if data == "tg_status" {
+        if let Some(prof) = UserProfile::first_where(UserProfile::telegram_id.eq(Some(from_id))).await? {
+            let bal = billing::balance(prof.user_id).await?;
+            if let Some(sub) = Subscription::first_where(Subscription::user_id.eq(prof.user_id)).await? {
+                let used = sub.used_bytes as f64 / protocols::BYTES_PER_GB as f64;
+                let total = sub.quota_bytes as f64 / protocols::BYTES_PER_GB as f64;
+                return Ok((format!("مصرف: {used:.2} / {total:.2} GiB | کیف پول: {bal} ریال"), None));
+            }
+            return Ok((format!("اشتراک فعالی ندارید. کیف پول: {bal} ریال"), None));
+        }
+        return Ok(("ابتدا حساب خود را با دستور /bind <کد> متصل کنید.".into(), None));
+    }
+    if let Some(pid_s) = data.strip_prefix("tg_plan_")
+        && let Ok(pid) = pid_s.parse::<u64>()
+    {
+        return telegram_plan_periods(pid).await;
+    }
+    if let Some(rest) = data.strip_prefix("tg_order_")
+        && let Some((pid_s, period)) = rest.split_once('_')
+        && let Ok(pid) = pid_s.parse::<u64>()
+    {
+        return telegram_create_order(from_id, pid, period).await;
+    }
+    if let Some(trade_no) = data.strip_prefix("tg_pay_zibal_")
+        && let Some(prof) = UserProfile::first_where(UserProfile::telegram_id.eq(Some(from_id))).await?
+        && let Some(extra) = OrderExtra::first_where(OrderExtra::trade_no.eq(trade_no)).await?
+        && let Some(order) = Order::find(extra.order_id).await?
+        && order.user_id == prof.user_id
+    {
+        let payments = Payment::query().filter(Payment::enable.eq(true)).get().await?;
+        if let Some(zibal) = payments
+            .into_iter()
+            .find(|p| p.payment.eq_ignore_ascii_case("zibal") || p.payment.eq_ignore_ascii_case("zibalpayment"))
+        {
+            match commerce::initiate_zibal(&order, &extra, &zibal).await {
+                Ok(url) => {
+                    return Ok((
+                        format!("لینک پرداخت آنلاین سفارش {trade_no}:\n{url}"),
+                        Some(json!({ "inline_keyboard": [[{ "text": "ورود به درگاه زیبال", "url": url }]] })),
+                    ));
+                }
+                Err(e) => return Ok((format!("خطا در ایجاد لینک پرداخت: {e}"), None)),
+            }
+        }
+        return Ok(("درگاه زیبال فعال نیست.".into(), None));
+    }
+    if let Some(trade_no) = data.strip_prefix("tg_pay_card_")
+        && let Some(prof) = UserProfile::first_where(UserProfile::telegram_id.eq(Some(from_id))).await?
+    {
+        let info = commerce::card_payment_info(prof.user_id, trade_no).await?;
+        let mut st = ensure_bot_state(from_id, Some(prof.user_id)).await?;
+        let next_step = format!("card_tracking:{trade_no}");
+        update!(st { step: &next_step }).await?;
+        return Ok((
+            format!(
+                "پرداخت کارت‌به‌کارت سفارش {trade_no}\nشماره کارت: {}\nبه نام: {}\nمبلغ: {} ریال\nپس از واریز، شماره پیگیری را همین‌جا ارسال کنید.",
+                info["card_number"].as_str().unwrap_or("—"),
+                info["card_holder"].as_str().unwrap_or("—"),
+                info["expected_amount"].as_i64().unwrap_or(0)
+            ),
+            None,
+        ));
+    }
     if let Some(id_s) = data.strip_prefix("card_verify_full_")
         && let Ok(cid) = id_s.parse::<u64>()
         && let Some(prof) = UserProfile::first_where(UserProfile::telegram_id.eq(Some(from_id))).await?
         && Administrator::check(prof.user_id).await?
     {
         commerce::card_verify_full(prof.user_id, cid).await?;
-        return Ok(format!("پرداخت کارت‌به‌کارت #{cid} تأیید کامل شد."));
+        return Ok((format!("پرداخت کارت‌به‌کارت #{cid} تأیید کامل شد."), None));
     }
     if let Some(id_s) = data.strip_prefix("card_reject_")
         && let Ok(cid) = id_s.parse::<u64>()
@@ -251,9 +672,9 @@ async fn handle_telegram_callback(from_id: i64, data: &str) -> laravel::Result<S
         && Administrator::check(prof.user_id).await?
     {
         commerce::card_reject(prof.user_id, cid, "رد شده توسط مدیر از تلگرام").await?;
-        return Ok(format!("پرداخت کارت‌به‌کارت #{cid} رد شد."));
+        return Ok((format!("پرداخت کارت‌به‌کارت #{cid} رد شد."), None));
     }
-    Ok("عملیات پردازش شد.".into())
+    Ok(("عملیات پردازش شد.".into(), None))
 }
 
 async fn bind_telegram_code(telegram_id: i64, raw_code: &str) -> laravel::Result<String> {
@@ -910,13 +1331,419 @@ pub async fn import_legacy_json(data: &Value, dry_run: bool) -> laravel::Result<
             }
         }
 
+        let mut imported_groups = 0usize;
+        if let Some(arr) = data.get("groups").and_then(Value::as_array) {
+            for g in arr {
+                let name = g.get("name").and_then(Value::as_str).unwrap_or("گروه");
+                let price_per_gb = g.get("price_per_gb").and_then(Value::as_i64).unwrap_or(0).max(0);
+                let addon_enabled = g
+                    .get("addon_enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(price_per_gb > 0);
+                let note = g.get("addon_note").and_then(Value::as_str).unwrap_or("");
+                create!(ServerGroup {
+                    name,
+                    addon_enabled,
+                    price_per_gb,
+                    addon_note: note,
+                })
+                .await?;
+                imported_groups += 1;
+            }
+        }
+
+        let mut imported_routes = 0usize;
+        if let Some(arr) = data.get("routes").and_then(Value::as_array) {
+            for r in arr {
+                let remarks = r.get("remarks").and_then(Value::as_str).unwrap_or("قانون");
+                let match_rules = r
+                    .get("match")
+                    .map(|v| v.as_str().map(ToOwned::to_owned).unwrap_or_else(|| v.to_string()))
+                    .unwrap_or_else(|| "[]".into());
+                let action = r.get("action").and_then(Value::as_str).unwrap_or("block");
+                let action_value = r.get("action_value").and_then(Value::as_str);
+                create!(ServerRoute {
+                    remarks,
+                    match_rules: &match_rules,
+                    action,
+                    action_value,
+                })
+                .await?;
+                imported_routes += 1;
+            }
+        }
+
+        let mut imported_coupons = 0usize;
+        if let Some(arr) = data.get("coupons").and_then(Value::as_array) {
+            let now = laravel::now().timestamp().as_second();
+            for c in arr {
+                let Some(code) = c.get("code").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                if Coupon::first_where(Coupon::code.eq(code)).await?.is_some() {
+                    continue;
+                }
+                create!(Coupon {
+                    code,
+                    name: c.get("name").and_then(Value::as_str).unwrap_or("کوپن"),
+                    coupon_type: c.get("type").and_then(Value::as_i64).unwrap_or(2) as i32,
+                    value: c.get("value").and_then(Value::as_i64).unwrap_or(10),
+                    show: c.get("show").and_then(Value::as_bool).unwrap_or(true),
+                    limit_use: c.get("limit_use").and_then(Value::as_i64).map(|v| v as i32),
+                    limit_use_with_user: c.get("limit_use_with_user").and_then(Value::as_i64).map(|v| v as i32),
+                    limit_plan_ids: "[]",
+                    limit_period: "[]",
+                    owner_user_id: None::<i64>,
+                    is_gift: c.get("is_gift").and_then(Value::as_bool).unwrap_or(false),
+                    gift_plan_id: None::<i64>,
+                    gift_period: None::<String>,
+                    gift_custom_snapshot: None::<String>,
+                    used_count: c.get("used_count").and_then(Value::as_i64).unwrap_or(0) as i32,
+                    started_at: c.get("started_at").and_then(Value::as_i64).unwrap_or(now - 60),
+                    ended_at: c.get("ended_at").and_then(Value::as_i64).unwrap_or(now + 90 * 86400),
+                })
+                .await?;
+                imported_coupons += 1;
+            }
+        }
+
+        let mut imported_giftcards = 0usize;
+        if let Some(arr) = data.get("giftcards").and_then(Value::as_array) {
+            let now = laravel::now().timestamp().as_second();
+            for g in arr {
+                let Some(code) = g.get("code").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                if Giftcard::first_where(Giftcard::code.eq(code)).await?.is_some() {
+                    continue;
+                }
+                create!(Giftcard {
+                    code,
+                    name: g.get("name").and_then(Value::as_str).unwrap_or("کارت هدیه"),
+                    card_type: g.get("type").and_then(Value::as_i64).unwrap_or(1) as i32,
+                    value: g.get("value").and_then(Value::as_i64).unwrap_or(10000),
+                    plan_id: g.get("plan_id").and_then(Value::as_i64),
+                    limit_use: g.get("limit_use").and_then(Value::as_i64).unwrap_or(1) as i32,
+                    used_count: g.get("used_count").and_then(Value::as_i64).unwrap_or(0) as i32,
+                    started_at: g.get("started_at").and_then(Value::as_i64).unwrap_or(now - 60),
+                    ended_at: g.get("ended_at").and_then(Value::as_i64).unwrap_or(now + 90 * 86400),
+                })
+                .await?;
+                imported_giftcards += 1;
+            }
+        }
+
+        let mut imported_notices = 0usize;
+        if let Some(arr) = data.get("notices").and_then(Value::as_array) {
+            for n in arr {
+                create!(Notice {
+                    title: n.get("title").and_then(Value::as_str).unwrap_or("اطلاعیه"),
+                    content: n.get("content").and_then(Value::as_str).unwrap_or(""),
+                    img_url: n.get("img_url").and_then(Value::as_str),
+                    tags: "[]",
+                    show: n.get("show").and_then(Value::as_bool).unwrap_or(true),
+                    target_email: n.get("target_email").and_then(Value::as_str),
+                })
+                .await?;
+                imported_notices += 1;
+            }
+        }
+
+        let mut imported_knowledge = 0usize;
+        if let Some(arr) = data.get("knowledge").and_then(Value::as_array) {
+            for k in arr {
+                create!(KnowledgeArticle {
+                    language: k.get("language").and_then(Value::as_str).unwrap_or("fa-IR"),
+                    category: k.get("category").and_then(Value::as_str).unwrap_or("عمومی"),
+                    title: k.get("title").and_then(Value::as_str).unwrap_or("راهنما"),
+                    body: k.get("body").and_then(Value::as_str).unwrap_or(""),
+                    sort: k.get("sort").and_then(Value::as_i64).unwrap_or(0) as i32,
+                    show: k.get("show").and_then(Value::as_bool).unwrap_or(true),
+                })
+                .await?;
+                imported_knowledge += 1;
+            }
+        }
+
+        let mut imported_products = 0usize;
+        if let Some(arr) = data.get("products").and_then(Value::as_array) {
+            for p in arr {
+                let fields = p.get("fields").map(ToString::to_string).unwrap_or_else(|| "[]".into());
+                create!(Product {
+                    name: p.get("name").and_then(Value::as_str).unwrap_or("محصول"),
+                    category: p.get("category").and_then(Value::as_str).unwrap_or("دیجیتال"),
+                    description: p.get("description").and_then(Value::as_str).unwrap_or(""),
+                    icon: p.get("icon").and_then(Value::as_str),
+                    price: p.get("price").and_then(Value::as_i64).unwrap_or(0).max(0),
+                    delivery_mode: p.get("delivery_mode").and_then(Value::as_str).unwrap_or("stock"),
+                    fields_json: &fields,
+                    unlimited_sealed: None::<String>,
+                    show: p.get("show").and_then(Value::as_bool).unwrap_or(true),
+                    sort: p.get("sort").and_then(Value::as_i64).unwrap_or(0) as i32,
+                })
+                .await?;
+                imported_products += 1;
+            }
+        }
+
+        let mut imported_apps = 0usize;
+        if let Some(arr) = data.get("apps").and_then(Value::as_array) {
+            for a in arr {
+                let slug = a
+                    .get("slug")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| format!("app-{}", Uuid::new_v4().simple()));
+                if AppCatalogItem::first_where(AppCatalogItem::slug.eq(&slug))
+                    .await?
+                    .is_some()
+                {
+                    continue;
+                }
+                let platforms = a
+                    .get("platforms")
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| r#"["android"]"#.into());
+                let size_str = a
+                    .get("size")
+                    .map(|v| v.as_str().map(ToOwned::to_owned).unwrap_or_else(|| v.to_string()))
+                    .unwrap_or_default();
+                create!(AppCatalogItem {
+                    category: a.get("category").and_then(Value::as_str).unwrap_or("general"),
+                    category_title: a.get("category_title").and_then(Value::as_str).unwrap_or("برنامه‌ها"),
+                    slug: &slug,
+                    name: a.get("name").and_then(Value::as_str).unwrap_or("App"),
+                    description: a.get("description").and_then(Value::as_str).unwrap_or(""),
+                    icon: a.get("icon").and_then(Value::as_str),
+                    download_url: a.get("download_url").and_then(Value::as_str).unwrap_or(""),
+                    urls_json: "{}",
+                    version: a.get("version").and_then(Value::as_str).unwrap_or(""),
+                    size: &size_str,
+                    platforms_json: &platforms,
+                    external: true,
+                    show: a.get("show").and_then(Value::as_bool).unwrap_or(true),
+                    sort: a.get("sort").and_then(Value::as_i64).unwrap_or(0) as i32,
+                })
+                .await?;
+                imported_apps += 1;
+            }
+        }
+
+        if let Some(arr) = data.get("banners").and_then(Value::as_array) {
+            for b in arr {
+                let _ = create!(AppBanner {
+                    title: b.get("title").and_then(Value::as_str).unwrap_or(""),
+                    image_url: b.get("image_url").and_then(Value::as_str).unwrap_or(""),
+                    link_url: b.get("link_url").and_then(Value::as_str),
+                    show: b.get("show").and_then(Value::as_bool).unwrap_or(true),
+                    sort: b.get("sort").and_then(Value::as_i64).unwrap_or(0) as i32,
+                })
+                .await;
+            }
+        }
+
+        if let Some(arr) = data.get("music_sections").and_then(Value::as_array) {
+            for s in arr {
+                let _ = create!(MusicSection {
+                    name: s.get("name").and_then(Value::as_str).unwrap_or("بخش"),
+                    icon: s.get("icon").and_then(Value::as_str).unwrap_or(""),
+                    image: s.get("image").and_then(Value::as_str),
+                    color: s.get("color").and_then(Value::as_str),
+                    sort: s.get("sort").and_then(Value::as_i64).unwrap_or(0) as i32,
+                    show: s.get("show").and_then(Value::as_bool).unwrap_or(true),
+                })
+                .await;
+            }
+        }
+
+        let mut imported_tracks = 0usize;
+        if let Some(arr) = data.get("music_tracks").and_then(Value::as_array) {
+            for t in arr {
+                let hash = t
+                    .get("hash")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| access::hash(&Uuid::new_v4().to_string())[..32].to_owned());
+                if MusicTrack::first_where(MusicTrack::hash.eq(&hash)).await?.is_some() {
+                    continue;
+                }
+                create!(MusicTrack {
+                    title: t.get("title").and_then(Value::as_str).unwrap_or("قطعه"),
+                    artist: t.get("artist").and_then(Value::as_str).unwrap_or(""),
+                    album: t.get("album").and_then(Value::as_str).unwrap_or(""),
+                    hash: &hash,
+                    format: t.get("format").and_then(Value::as_str).unwrap_or("mp3"),
+                    size: t.get("size").and_then(Value::as_i64).unwrap_or(0),
+                    duration: t.get("duration").and_then(Value::as_i64).unwrap_or(0) as i32,
+                    cover: t.get("cover").and_then(Value::as_str),
+                    color: t.get("color").and_then(Value::as_str),
+                    stream_url: t.get("stream_url").and_then(Value::as_str),
+                    lyrics: t.get("lyrics").and_then(Value::as_str),
+                    play_count: t
+                        .get("play_count")
+                        .or_else(|| t.get("plays"))
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0),
+                    download_count: t
+                        .get("download_count")
+                        .or_else(|| t.get("downloads"))
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0),
+                    like_count: t
+                        .get("like_count")
+                        .or_else(|| t.get("likes"))
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0),
+                    show: t.get("show").and_then(Value::as_bool).unwrap_or(true),
+                })
+                .await?;
+                imported_tracks += 1;
+            }
+        }
+
+        if let Some(arr) = data.get("bot_channels").and_then(Value::as_array) {
+            for ch in arr {
+                let _ = create!(BotChannel {
+                    chat_id: ch.get("chat_id").and_then(Value::as_str).unwrap_or(""),
+                    title: ch.get("title").and_then(Value::as_str).unwrap_or("کانال"),
+                    invite_link: ch.get("invite_link").and_then(Value::as_str).unwrap_or(""),
+                    enabled: ch.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+                })
+                .await;
+            }
+        }
+
         Ok(json!({
             "dry_run": false,
             "plans": imported_plans,
             "users": imported_users,
             "nodes": imported_nodes,
+            "groups": imported_groups,
+            "routes": imported_routes,
+            "coupons": imported_coupons,
+            "giftcards": imported_giftcards,
+            "notices": imported_notices,
+            "knowledge": imported_knowledge,
+            "products": imported_products,
+            "apps": imported_apps,
+            "music_tracks": imported_tracks,
             "settings": settings_in.len(),
         }))
     })
     .await
+}
+
+// ── Maintenance Cron Jobs: Server Health, Ticket Auto-Close, Music Clean, Backup
+
+/// Check enabled nodes for stale heartbeats (>5m) and alert admins on Telegram with 30m dedupe.
+pub async fn check_servers_health() -> laravel::Result<Value> {
+    let now = laravel::now().timestamp().as_second();
+    let offline_threshold = settings::get_i64("server_offline_seconds", 300).await?.max(60);
+    let nodes = Node::query().filter(Node::enabled.eq(true)).get().await?;
+    let mut offline_names = Vec::new();
+    let mut alerted = 0usize;
+    for n in &nodes {
+        if n.seen > 0 && now - n.seen > offline_threshold {
+            offline_names.push(format!("{} ({}:{})", n.name, n.host, n.port));
+            let key = format!("node_offline_alert:{}", n.id);
+            if laravel::cache::get::<i32>(&key).await.ok().flatten().is_none() {
+                let mins = (now - n.seen) / 60;
+                let msg = format!(
+                    "⚠️ هشدار نود آفلاین:\nنود «{}» ({}:{}) حدود {} دقیقه است گزارش وضعیت ارسال نکرده است.",
+                    n.name, n.host, n.port, mins
+                );
+                let _ = notify_admins_telegram(&msg).await;
+                let _ = laravel::cache::put(&key, &1_i32, 30.minutes()).await;
+                alerted += 1;
+            }
+        }
+    }
+    Ok(json!({
+        "checked": nodes.len(),
+        "offline": offline_names.len(),
+        "alerted": alerted,
+        "offline_nodes": offline_names,
+    }))
+}
+
+/// Automatically close open support tickets inactive for more than `ticket_auto_close_hours` (default 72h).
+pub async fn auto_close_stale_tickets() -> laravel::Result<usize> {
+    let hours = settings::get_i64("ticket_auto_close_hours", 72).await?;
+    if hours <= 0 {
+        return Ok(0);
+    }
+    let cutoff = laravel::now().timestamp().as_second() - hours * 3600;
+    let open_tickets = Ticket::query().filter(Ticket::closed.eq(false)).get().await?;
+    let mut closed = 0usize;
+    for mut t in open_tickets {
+        let last_msg = TicketMessage::query()
+            .filter(TicketMessage::ticket_id.eq(t.id))
+            .order_by(TicketMessage::id.desc())
+            .first()
+            .await?;
+        let last_ts = last_msg
+            .map(|m| m.created_at.as_second())
+            .unwrap_or_else(|| t.updated_at.as_second());
+        if last_ts < cutoff {
+            update!(t { closed: true }).await?;
+            closed += 1;
+        }
+    }
+    Ok(closed)
+}
+
+/// Prune unfinished chunked music upload sessions older than 24 hours and delete their temporary storage files.
+pub async fn clean_orphan_music() -> laravel::Result<Value> {
+    let cutoff = laravel::now().timestamp().as_second() - 24 * 3600;
+    let uploads = MusicUpload::query().get().await?;
+    let mut removed_uploads = 0usize;
+    for u in uploads {
+        if u.created_at.as_second() < cutoff {
+            if !u.temp_path.is_empty() {
+                let _ = storage::delete(&u.temp_path).await;
+            }
+            let _ = u.delete().await;
+            removed_uploads += 1;
+        }
+    }
+    Ok(json!({ "removed_uploads": removed_uploads }))
+}
+
+/// Export a portable JSON snapshot backup to `storage/app/backups/` and notify admins on Telegram.
+pub async fn send_scheduled_backup() -> laravel::Result<Value> {
+    let now = laravel::now().timestamp().as_second();
+    let backup = json!({
+        "exported_at": now,
+        "settings": settings::all_map().await?,
+        "plans": Plan::query().get().await?,
+        "plan_extras": PlanExtra::query().get().await?,
+        "groups": ServerGroup::query().get().await?,
+        "routes": ServerRoute::query().get().await?,
+        "nodes": Node::query().get().await?,
+        "users": User::query().get().await?,
+        "user_profiles": UserProfile::query().get().await?,
+        "subscriptions": Subscription::query().get().await?,
+        "coupons": Coupon::query().get().await?,
+        "giftcards": Giftcard::query().get().await?,
+        "notices": Notice::query().get().await?,
+        "knowledge": KnowledgeArticle::query().get().await?,
+        "products": Product::query().get().await?,
+        "apps": AppCatalogItem::query().get().await?,
+        "banners": AppBanner::query().get().await?,
+        "music_sections": MusicSection::query().get().await?,
+        "music_tracks": MusicTrack::query().get().await?,
+        "bot_channels": BotChannel::query().get().await?,
+    });
+    let serialized = serde_json::to_vec(&backup).unwrap_or_default();
+    let path = format!("backups/irboard-backup-{now}.json");
+    storage::put(&path, serialized.as_slice()).await?;
+    let size = serialized.len();
+    let msg = format!(
+        "✅ پشتیبان‌گیری خودکار ایربورد انجام شد.\nمسیر: {path}\nحجم: {} کیلوبایت",
+        (size / 1024).max(1)
+    );
+    let notified = notify_admins_telegram(&msg).await.unwrap_or(0);
+    Ok(json!({ "path": path, "bytes": size, "admins_notified": notified }))
 }

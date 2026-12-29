@@ -1,8 +1,8 @@
 use crate::models::{
-    Administrator, AgentItem, AgentSource, ApiSession, AppBanner, AppCatalogItem, CardPayment, CommissionLog, Coupon,
-    Giftcard, InviteCode, KnowledgeArticle, LoyaltyLog, MusicSection, MusicTrack, Notice, Order, Payment, Plan,
-    Product, ProductDelivery, ResellerLog, ReservedPlan, ServerGroup, ServerRoute, Subscription, Ticket, User,
-    UserProfile,
+    Administrator, AgentItem, AgentSource, ApiSession, AppBanner, AppCatalogItem, BotChannel, CardPayment,
+    CommissionLog, Coupon, DeviceBan, Giftcard, InviteCode, KnowledgeArticle, LoyaltyLog, MusicSection, MusicTrack,
+    Node, NodeExtra, Notice, Order, Payment, Plan, Product, ProductDelivery, ProductItem, ResellerLog, ReservedPlan,
+    ServerGroup, ServerRoute, Subscription, Ticket, TunnelMap, User, UserProfile,
 };
 use crate::services::{auth_api, billing, commerce, content, device, platform, protocols, settings};
 use laravel::{
@@ -410,6 +410,25 @@ pub async fn admin_show(user: Authenticated<User>) -> laravel::Result<Page> {
         .await?;
     let payments = Payment::query().order_by(Payment::sort.asc()).get().await?;
     let shared_devices = device::shared_devices().await?;
+    let device_bans = DeviceBan::query()
+        .order_by(DeviceBan::id.desc())
+        .limit(50)
+        .get()
+        .await?;
+    let bot_channels = BotChannel::query().order_by(BotChannel::id.asc()).get().await?;
+    let agent_model = content::agent_model_status().await?;
+    let payment_health = commerce::payment_health_check().await?;
+    let payment_proxy = json!({
+        "enabled": settings::get_bool("payment_proxy_enable", false).await?,
+        "url": settings::get_or("payment_proxy_url", "").await?,
+        "has_secret": !settings::get_or("mirror_secret", "").await?.trim().is_empty()
+            || !settings::get_or("payment_proxy_secret", "").await?.trim().is_empty(),
+    });
+    let stock_counts = content::product_stock_counts().await?;
+    let now = laravel::now().timestamp().as_second();
+    let today = now - now % 86400;
+    let server_rank = platform::stat_server_rank(today).await?;
+    let secure_path = settings::get_or("secure_path", "admin").await?;
     let orders = Order::query().order_by(Order::id.desc()).limit(50).get().await?;
     let tickets = Ticket::query().order_by(Ticket::id.desc()).limit(50).get().await?;
     let config = settings::admin_config(None).await?;
@@ -429,6 +448,7 @@ pub async fn admin_show(user: Authenticated<User>) -> laravel::Result<Page> {
             coupons,
             giftcards,
             products,
+            stock_counts,
             deliveries,
             apps,
             banners,
@@ -436,10 +456,17 @@ pub async fn admin_show(user: Authenticated<User>) -> laravel::Result<Page> {
             music_tracks,
             agent_sources,
             agent_items,
+            agent_model,
             notices,
             articles,
             payments,
+            payment_health,
+            payment_proxy,
+            bot_channels,
             shared_devices,
+            device_bans,
+            server_rank,
+            secure_path,
             orders,
             tickets,
             config,
@@ -475,6 +502,12 @@ pub async fn admin_notice_create(
     Ok(Redirect::to("/admin"))
 }
 
+pub async fn admin_notice_drop(user: Authenticated<User>, Params(id): Params<u64>) -> laravel::Result<Redirect> {
+    require_web_admin(user.id).await?;
+    Notice::query().filter(Notice::id.eq(id)).delete().await?;
+    Ok(Redirect::to("/admin"))
+}
+
 #[laravel::input]
 #[validate(anyone)]
 pub struct AdminKnowledgeInput {
@@ -503,6 +536,15 @@ pub async fn admin_knowledge_create(
     Ok(Redirect::to("/admin"))
 }
 
+pub async fn admin_knowledge_drop(user: Authenticated<User>, Params(id): Params<u64>) -> laravel::Result<Redirect> {
+    require_web_admin(user.id).await?;
+    KnowledgeArticle::query()
+        .filter(KnowledgeArticle::id.eq(id))
+        .delete()
+        .await?;
+    Ok(Redirect::to("/admin"))
+}
+
 #[laravel::input]
 #[validate(anyone)]
 pub struct AdminGroupInput {
@@ -523,6 +565,90 @@ pub async fn admin_group_create(
         addon_note: "",
     })
     .await?;
+    Ok(Redirect::to("/admin"))
+}
+
+pub async fn admin_group_drop(user: Authenticated<User>, Params(id): Params<u64>) -> laravel::Result<Redirect> {
+    require_web_admin(user.id).await?;
+    ServerGroup::query().filter(ServerGroup::id.eq(id)).delete().await?;
+    Ok(Redirect::to("/admin"))
+}
+
+#[laravel::input]
+#[validate(anyone)]
+pub struct AdminRouteInput {
+    #[validate(required, max_length(120))]
+    remarks: String,
+    #[validate(required, max_length(2000))]
+    match_rules: String,
+    #[validate(required, max_length(32))]
+    action: String,
+    #[validate(max_length(255))]
+    action_value: Option<String>,
+}
+
+pub async fn admin_route_create(
+    user: Authenticated<User>,
+    Valid(form): Valid<AdminRouteInput>,
+) -> laravel::Result<Redirect> {
+    require_web_admin(user.id).await?;
+    let trimmed = form.match_rules.trim();
+    let rules_json = if trimmed.starts_with('[') {
+        trimmed.to_owned()
+    } else {
+        let list: Vec<&str> = trimmed
+            .lines()
+            .flat_map(|l| l.split(','))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        json!(list).to_string()
+    };
+    let action_val = form.action_value.as_deref().unwrap_or("").trim();
+    create!(ServerRoute {
+        remarks: form.remarks.trim(),
+        match_rules: &rules_json,
+        action: form.action.trim(),
+        action_value: (!action_val.is_empty()).then_some(action_val),
+    })
+    .await?;
+    Ok(Redirect::to("/admin"))
+}
+
+pub async fn admin_route_drop(user: Authenticated<User>, Params(id): Params<u64>) -> laravel::Result<Redirect> {
+    require_web_admin(user.id).await?;
+    ServerRoute::query().filter(ServerRoute::id.eq(id)).delete().await?;
+    Ok(Redirect::to("/admin"))
+}
+
+#[laravel::input]
+#[validate(anyone)]
+pub struct AdminTunnelInput {
+    node_id: u64,
+    #[validate(required, max_length(253))]
+    direct_host: String,
+    #[validate(required, max_length(253))]
+    tunnel_ip: String,
+}
+
+pub async fn admin_tunnel_register(
+    user: Authenticated<User>,
+    Valid(form): Valid<AdminTunnelInput>,
+) -> laravel::Result<Redirect> {
+    require_web_admin(user.id).await?;
+    protocols::register_tunnel(form.node_id, &form.direct_host, &form.tunnel_ip).await?;
+    Ok(Redirect::to("/admin"))
+}
+
+pub async fn admin_tunnel_toggle(user: Authenticated<User>, Params(id): Params<u64>) -> laravel::Result<Redirect> {
+    require_web_admin(user.id).await?;
+    protocols::toggle_tunnel(id, None).await?;
+    Ok(Redirect::to("/admin"))
+}
+
+pub async fn admin_tunnel_drop(user: Authenticated<User>, Params(id): Params<u64>) -> laravel::Result<Redirect> {
+    require_web_admin(user.id).await?;
+    TunnelMap::query().filter(TunnelMap::node_id.eq(id)).delete().await?;
     Ok(Redirect::to("/admin"))
 }
 
@@ -565,6 +691,12 @@ pub async fn admin_coupon_create(
     Ok(Redirect::to("/admin"))
 }
 
+pub async fn admin_coupon_drop(user: Authenticated<User>, Params(id): Params<u64>) -> laravel::Result<Redirect> {
+    require_web_admin(user.id).await?;
+    Coupon::query().filter(Coupon::id.eq(id)).delete().await?;
+    Ok(Redirect::to("/admin"))
+}
+
 #[laravel::input]
 #[validate(anyone)]
 pub struct AdminGiftcardInput {
@@ -596,6 +728,84 @@ pub async fn admin_giftcard_create(
     Ok(Redirect::to("/admin"))
 }
 
+pub async fn admin_giftcard_drop(user: Authenticated<User>, Params(id): Params<u64>) -> laravel::Result<Redirect> {
+    require_web_admin(user.id).await?;
+    Giftcard::query().filter(Giftcard::id.eq(id)).delete().await?;
+    Ok(Redirect::to("/admin"))
+}
+
+#[laravel::input]
+#[validate(anyone)]
+pub struct AdminPaymentInput {
+    #[validate(required, max_length(80))]
+    name: String,
+    #[validate(required, max_length(40))]
+    payment: String,
+    #[validate(max_length(2000))]
+    config_json: Option<String>,
+    #[validate(max_length(253))]
+    notify_domain: Option<String>,
+}
+
+pub async fn admin_payment_create(
+    user: Authenticated<User>,
+    Valid(form): Valid<AdminPaymentInput>,
+) -> laravel::Result<Redirect> {
+    require_web_admin(user.id).await?;
+    let cfg_raw = form.config_json.as_deref().unwrap_or("").trim();
+    let cfg = if cfg_raw.is_empty() {
+        "{}".to_owned()
+    } else {
+        serde_json::from_str::<Value>(cfg_raw)
+            .map(|v| v.to_string())
+            .unwrap_or_else(|_| "{}".to_owned())
+    };
+    let notify = form.notify_domain.as_deref().unwrap_or("").trim();
+    create!(Payment {
+        uuid: &uuid::Uuid::new_v4().simple().to_string(),
+        payment: form.payment.trim(),
+        name: form.name.trim(),
+        icon: None::<String>,
+        config_json: &cfg,
+        notify_domain: (!notify.is_empty()).then_some(notify.to_owned()),
+        handling_fee_fixed: None::<i64>,
+        handling_fee_percent: None::<String>,
+        enable: true,
+        sort: 0_i32,
+    })
+    .await?;
+    Ok(Redirect::to("/admin"))
+}
+
+pub async fn admin_payment_drop(user: Authenticated<User>, Params(id): Params<u64>) -> laravel::Result<Redirect> {
+    require_web_admin(user.id).await?;
+    Payment::query().filter(Payment::id.eq(id)).delete().await?;
+    Ok(Redirect::to("/admin"))
+}
+
+pub async fn admin_payment_proxy_check(user: Authenticated<User>, request: Request) -> laravel::Result<Redirect> {
+    require_web_admin(user.id).await?;
+    let res = commerce::payment_proxy_check().await?;
+    if let Ok(session) = request.session() {
+        session.put("status", commerce::payment_proxy_describe(&res));
+    }
+    Ok(Redirect::to("/admin"))
+}
+
+pub async fn admin_payment_check_pending(user: Authenticated<User>, request: Request) -> laravel::Result<Redirect> {
+    require_web_admin(user.id).await?;
+    let res = commerce::check_pending_payments().await?;
+    if let Ok(session) = request.session() {
+        let checked = res.get("checked").and_then(Value::as_i64).unwrap_or(0);
+        let settled = res.get("settled").and_then(Value::as_i64).unwrap_or(0);
+        session.put(
+            "status",
+            format!("بررسی معلق‌ها انجام شد: {checked} مورد بررسی، {settled} تسویه شد."),
+        );
+    }
+    Ok(Redirect::to("/admin"))
+}
+
 #[laravel::input]
 #[validate(anyone)]
 pub struct AdminProductInput {
@@ -607,7 +817,7 @@ pub struct AdminProductInput {
     #[validate(required, max_length(20))]
     delivery_mode: String,
     #[validate(max_length(1000))]
-    description: String,
+    description: Option<String>,
 }
 
 pub async fn admin_product_create(
@@ -623,7 +833,7 @@ pub async fn admin_product_create(
     create!(Product {
         name: &form.name,
         category: &form.category,
-        description: &form.description,
+        description: form.description.as_deref().unwrap_or("").trim(),
         icon: None::<String>,
         price: form.price.max(0),
         delivery_mode: mode,
@@ -638,6 +848,429 @@ pub async fn admin_product_create(
 
 #[laravel::input]
 #[validate(anyone)]
+pub struct AdminProductStockInput {
+    product_id: u64,
+    #[validate(required, max_length(20000))]
+    raw: String,
+}
+
+pub async fn admin_product_stock_import(
+    user: Authenticated<User>,
+    session: Session,
+    Valid(form): Valid<AdminProductStockInput>,
+) -> laravel::Result<Redirect> {
+    require_web_admin(user.id).await?;
+    let product = Product::find_or_fail(form.product_id).await?;
+    let fields: Vec<Value> = serde_json::from_str(&product.fields_json).unwrap_or_default();
+    let (units, rejected) = content::parse_product_import(&fields, &form.raw);
+    for u in &units {
+        let sealed = content::seal_json(u)?;
+        create!(ProductItem {
+            product_id: product.id,
+            sealed_data: &sealed,
+            status: 0_i32,
+            order_id: None::<i64>,
+            reserved_at: None::<i64>,
+            sold_at: None::<i64>,
+        })
+        .await?;
+    }
+    session.put(
+        "status",
+        format!(
+            "ورود انبار انجام شد: {} مورد ثبت و {} خط رد شد.",
+            units.len(),
+            rejected.len()
+        ),
+    );
+    Ok(Redirect::to("/admin"))
+}
+
+#[laravel::input]
+#[validate(anyone)]
+pub struct AdminManualDeliverInput {
+    #[validate(required, max_length(2000))]
+    account: String,
+    #[validate(max_length(2000))]
+    secret: Option<String>,
+}
+
+pub async fn admin_product_deliver(
+    user: Authenticated<User>,
+    Params(id): Params<u64>,
+    Valid(form): Valid<AdminManualDeliverInput>,
+) -> laravel::Result<Redirect> {
+    require_web_admin(user.id).await?;
+    let mut del = ProductDelivery::find_or_fail(id).await?;
+    let payload = json!({
+        "account": form.account.trim(),
+        "secret": form.secret.as_deref().unwrap_or("").trim(),
+    });
+    let sealed = content::seal_json(&payload)?;
+    let now = laravel::now().timestamp().as_second();
+    update!(del {
+        sealed_data: Some(sealed),
+        status: 1_i32,
+        delivered_at: Some(now),
+    })
+    .await?;
+    Ok(Redirect::to("/admin"))
+}
+
+#[laravel::input]
+#[validate(anyone)]
+pub struct AdminAppInput {
+    #[validate(required, max_length(80))]
+    name: String,
+    #[validate(required, max_length(40))]
+    category: String,
+    #[validate(required, max_length(1000))]
+    download_url: String,
+    #[validate(max_length(40))]
+    version: Option<String>,
+    #[validate(max_length(1000))]
+    description: Option<String>,
+}
+
+pub async fn admin_app_create(
+    user: Authenticated<User>,
+    Valid(form): Valid<AdminAppInput>,
+) -> laravel::Result<Redirect> {
+    require_web_admin(user.id).await?;
+    let url = content::validate_public_https_url(&form.download_url, true)?;
+    let slug_base: String = form
+        .name
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let slug = format!(
+        "{}-{}",
+        slug_base.trim_matches('-'),
+        &uuid::Uuid::new_v4().simple().to_string()[..6]
+    );
+    let cat = form.category.trim();
+    let cat_title = match cat {
+        "windows" => "ویندوز",
+        "ios" => "آیفون",
+        "macos" => "مک",
+        _ => "اندروید",
+    };
+    create!(AppCatalogItem {
+        slug: &slug,
+        category: cat,
+        category_title: cat_title,
+        name: form.name.trim(),
+        description: form.description.as_deref().unwrap_or("").trim(),
+        icon: None::<String>,
+        download_url: &url,
+        urls_json: "{}",
+        version: form.version.as_deref().unwrap_or("").trim(),
+        size: "",
+        platforms_json: &json!([cat]).to_string(),
+        external: true,
+        show: true,
+        sort: 0_i32,
+    })
+    .await?;
+    Ok(Redirect::to("/admin"))
+}
+
+pub async fn admin_app_drop(user: Authenticated<User>, Params(id): Params<u64>) -> laravel::Result<Redirect> {
+    require_web_admin(user.id).await?;
+    AppCatalogItem::query()
+        .filter(AppCatalogItem::id.eq(id))
+        .delete()
+        .await?;
+    Ok(Redirect::to("/admin"))
+}
+
+#[laravel::input]
+#[validate(anyone)]
+pub struct AdminBannerInput {
+    #[validate(required, max_length(120))]
+    title: String,
+    #[validate(required, max_length(1000))]
+    image_url: String,
+    #[validate(max_length(1000))]
+    link_url: Option<String>,
+}
+
+pub async fn admin_banner_create(
+    user: Authenticated<User>,
+    Valid(form): Valid<AdminBannerInput>,
+) -> laravel::Result<Redirect> {
+    require_web_admin(user.id).await?;
+    let link = form.link_url.as_deref().unwrap_or("").trim();
+    create!(AppBanner {
+        title: form.title.trim(),
+        image_url: form.image_url.trim(),
+        link_url: (!link.is_empty()).then_some(link.to_owned()),
+        show: true,
+        sort: 0_i32,
+    })
+    .await?;
+    Ok(Redirect::to("/admin"))
+}
+
+pub async fn admin_banner_drop(user: Authenticated<User>, Params(id): Params<u64>) -> laravel::Result<Redirect> {
+    require_web_admin(user.id).await?;
+    AppBanner::query().filter(AppBanner::id.eq(id)).delete().await?;
+    Ok(Redirect::to("/admin"))
+}
+
+#[laravel::input]
+#[validate(anyone)]
+pub struct AdminMusicSectionInput {
+    #[validate(required, max_length(80))]
+    name: String,
+    #[validate(max_length(32))]
+    icon: Option<String>,
+}
+
+pub async fn admin_music_section_create(
+    user: Authenticated<User>,
+    Valid(form): Valid<AdminMusicSectionInput>,
+) -> laravel::Result<Redirect> {
+    require_web_admin(user.id).await?;
+    create!(MusicSection {
+        name: form.name.trim(),
+        icon: form.icon.as_deref().unwrap_or("").trim(),
+        image: None::<String>,
+        color: None::<String>,
+        show: true,
+        sort: 0_i32,
+    })
+    .await?;
+    content::bump_music_rev().await?;
+    Ok(Redirect::to("/admin"))
+}
+
+#[laravel::input]
+#[validate(anyone)]
+pub struct AdminMusicStreamInput {
+    #[validate(required, max_length(120))]
+    title: String,
+    #[validate(max_length(120))]
+    artist: Option<String>,
+    #[validate(required, max_length(1000))]
+    stream_url: String,
+}
+
+pub async fn admin_music_stream_create(
+    user: Authenticated<User>,
+    Valid(form): Valid<AdminMusicStreamInput>,
+) -> laravel::Result<Redirect> {
+    require_web_admin(user.id).await?;
+    let url = content::validate_public_https_url(&form.stream_url, true)?;
+    let hash = content::hex_sha256(url.as_bytes());
+    let format = if url.to_ascii_lowercase().ends_with(".m4a") {
+        "m4a"
+    } else {
+        "mp3"
+    };
+    if MusicTrack::first_where(MusicTrack::hash.eq(&hash)).await?.is_none() {
+        create!(MusicTrack {
+            title: form.title.trim(),
+            artist: form.artist.as_deref().unwrap_or("").trim(),
+            album: "",
+            hash: &hash,
+            format,
+            size: 0_i64,
+            duration: 0_i32,
+            cover: None::<String>,
+            color: None::<String>,
+            lyrics: None::<String>,
+            stream_url: Some(url),
+            show: true,
+            play_count: 0_i64,
+            like_count: 0_i64,
+            download_count: 0_i64,
+        })
+        .await?;
+        content::bump_music_rev().await?;
+    }
+    Ok(Redirect::to("/admin"))
+}
+
+pub async fn admin_music_track_drop(user: Authenticated<User>, Params(id): Params<u64>) -> laravel::Result<Redirect> {
+    require_web_admin(user.id).await?;
+    MusicTrack::query().filter(MusicTrack::id.eq(id)).delete().await?;
+    content::bump_music_rev().await?;
+    Ok(Redirect::to("/admin"))
+}
+
+#[laravel::input]
+#[validate(anyone)]
+pub struct AdminAgentModelInput {
+    #[validate(required, max_length(24))]
+    action: String,
+    #[validate(required, max_length(32))]
+    model: String,
+    #[validate(max_length(500))]
+    endpoint: Option<String>,
+}
+
+pub async fn admin_agent_model_update(
+    user: Authenticated<User>,
+    Valid(form): Valid<AdminAgentModelInput>,
+) -> laravel::Result<Redirect> {
+    require_web_admin(user.id).await?;
+    let ep = form.endpoint.as_deref().unwrap_or("").trim();
+    content::agent_model_update(form.action.trim(), form.model.trim(), Some(ep)).await?;
+    Ok(Redirect::to("/admin"))
+}
+
+#[laravel::input]
+#[validate(anyone)]
+pub struct AdminAgentSourceInput {
+    #[validate(required, max_length(16))]
+    kind: String,
+    #[validate(required, max_length(120))]
+    name: String,
+    #[validate(required, max_length(1000))]
+    address: String,
+    #[validate(max_length(255))]
+    wanted: Option<String>,
+}
+
+pub async fn admin_agent_source_create(
+    user: Authenticated<User>,
+    Valid(form): Valid<AdminAgentSourceInput>,
+) -> laravel::Result<Redirect> {
+    require_web_admin(user.id).await?;
+    let kind = if form.kind.trim() == "apps" { "apps" } else { "music" };
+    let url = content::validate_public_https_url(&form.address, true)?;
+    create!(AgentSource {
+        kind,
+        name: form.name.trim(),
+        address: &url,
+        wanted: form.wanted.as_deref().unwrap_or("").trim(),
+        enabled: true,
+        auto: false,
+        every: 6_i32,
+        per_day: 20_i32,
+        options_json: "{}",
+        last_run_at: None::<i64>,
+        last_error: None::<String>,
+    })
+    .await?;
+    Ok(Redirect::to("/admin"))
+}
+
+pub async fn admin_agent_source_run(
+    user: Authenticated<User>,
+    Params(id): Params<u64>,
+    request: Request,
+) -> laravel::Result<Redirect> {
+    require_web_admin(user.id).await?;
+    let added = content::agent_run_source(id).await?;
+    if let Ok(session) = request.session() {
+        session.put(
+            "status",
+            format!("اسکن منبع #{id} پایان یافت: {added} مورد جدید کشف شد."),
+        );
+    }
+    Ok(Redirect::to("/admin"))
+}
+
+pub async fn admin_agent_item_accept(user: Authenticated<User>, Params(id): Params<u64>) -> laravel::Result<Redirect> {
+    require_web_admin(user.id).await?;
+    content::publish_agent_item(id, None).await?;
+    Ok(Redirect::to("/admin"))
+}
+
+pub async fn admin_agent_item_refuse(user: Authenticated<User>, Params(id): Params<u64>) -> laravel::Result<Redirect> {
+    require_web_admin(user.id).await?;
+    if let Some(mut item) = AgentItem::find(id).await? {
+        let kind = item.kind.clone();
+        let name = item.name.clone();
+        let url = item.url.clone();
+        update!(item { state: "refused" }).await?;
+        let _ = content::agent_learn(&kind, &name, &url, false).await;
+    }
+    Ok(Redirect::to("/admin"))
+}
+
+#[laravel::input]
+#[validate(anyone)]
+pub struct AdminBotChannelInput {
+    #[validate(required, max_length(80))]
+    chat_id: String,
+    #[validate(required, max_length(120))]
+    title: String,
+    #[validate(max_length(500))]
+    invite_link: Option<String>,
+}
+
+pub async fn admin_bot_channel_create(
+    user: Authenticated<User>,
+    Valid(form): Valid<AdminBotChannelInput>,
+) -> laravel::Result<Redirect> {
+    require_web_admin(user.id).await?;
+    create!(BotChannel {
+        chat_id: form.chat_id.trim(),
+        title: form.title.trim(),
+        invite_link: form.invite_link.as_deref().unwrap_or("").trim(),
+        enabled: true,
+    })
+    .await?;
+    Ok(Redirect::to("/admin"))
+}
+
+pub async fn admin_bot_channel_drop(user: Authenticated<User>, Params(id): Params<u64>) -> laravel::Result<Redirect> {
+    require_web_admin(user.id).await?;
+    BotChannel::query().filter(BotChannel::id.eq(id)).delete().await?;
+    Ok(Redirect::to("/admin"))
+}
+
+#[laravel::input]
+#[validate(anyone)]
+pub struct AdminDeviceBanInput {
+    #[validate(required, max_length(128))]
+    hash: String,
+    #[validate(max_length(255))]
+    reason: Option<String>,
+}
+
+pub async fn admin_device_ban(
+    user: Authenticated<User>,
+    Valid(form): Valid<AdminDeviceBanInput>,
+) -> laravel::Result<Redirect> {
+    require_web_admin(user.id).await?;
+    let lookup = device::lookup_hash(form.hash.trim()).await?;
+    let uids: Vec<u64> = lookup
+        .iter()
+        .filter_map(|a| a.get("user_id").and_then(Value::as_u64))
+        .collect();
+    device::ban_device(
+        user.id,
+        form.hash.trim(),
+        &uids,
+        form.reason.as_deref().unwrap_or("").trim(),
+    )
+    .await?;
+    Ok(Redirect::to("/admin"))
+}
+
+pub async fn admin_device_revert(user: Authenticated<User>, Params(id): Params<u64>) -> laravel::Result<Redirect> {
+    require_web_admin(user.id).await?;
+    device::revert_ban(id).await?;
+    Ok(Redirect::to("/admin"))
+}
+
+pub async fn admin_backup_now(user: Authenticated<User>, request: Request) -> laravel::Result<Redirect> {
+    require_web_admin(user.id).await?;
+    let res = platform::send_scheduled_backup().await?;
+    if let Ok(session) = request.session() {
+        let path = res.get("path").and_then(Value::as_str).unwrap_or("backups/");
+        session.put("status", format!("نسخهٔ پشتیبان ذخیره شد: {path}"));
+    }
+    Ok(Redirect::to("/admin"))
+}
+
+#[laravel::input]
+#[validate(anyone)]
 pub struct AdminNodeInput {
     #[validate(required, max_length(32))]
     protocol: String,
@@ -647,6 +1280,24 @@ pub struct AdminNodeInput {
     host: String,
     port: i32,
     plan_id: u64,
+    #[validate(max_length(32))]
+    network: Option<String>,
+    #[validate(max_length(8))]
+    tls: Option<String>,
+    #[validate(max_length(253))]
+    sni: Option<String>,
+    #[validate(max_length(255))]
+    public_key: Option<String>,
+    #[validate(max_length(64))]
+    short_id: Option<String>,
+    #[validate(max_length(64))]
+    flow: Option<String>,
+    #[validate(max_length(32))]
+    rate: Option<String>,
+    #[validate(max_length(200))]
+    group_ids: Option<String>,
+    #[validate(max_length(4000))]
+    protocol_settings: Option<String>,
 }
 
 pub async fn admin_node_create(
@@ -654,14 +1305,60 @@ pub async fn admin_node_create(
     Valid(form): Valid<AdminNodeInput>,
 ) -> laravel::Result<Redirect> {
     require_web_admin(user.id).await?;
+    let tls_mode = form.tls.as_deref().unwrap_or("").trim().parse::<i64>().unwrap_or(1);
+    let mut tls_settings = json!({});
+    let sni = form.sni.as_deref().unwrap_or("").trim();
+    if !sni.is_empty() {
+        tls_settings["server_name"] = json!(sni);
+    }
+    let pk = form.public_key.as_deref().unwrap_or("").trim();
+    if !pk.is_empty() {
+        tls_settings["public_key"] = json!(pk);
+    }
+    let sid = form.short_id.as_deref().unwrap_or("").trim();
+    if !sid.is_empty() {
+        tls_settings["short_id"] = json!(sid);
+    }
+    let group_ids: Vec<u64> = form
+        .group_ids
+        .as_deref()
+        .unwrap_or("")
+        .split([',', ' '])
+        .filter_map(|s| s.trim().parse::<u64>().ok())
+        .collect();
+    let ps_raw = form.protocol_settings.as_deref().unwrap_or("").trim();
+    let proto_settings: Value = if ps_raw.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str(ps_raw).unwrap_or_else(|_| json!({}))
+    };
+    let net_raw = form.network.as_deref().unwrap_or("").trim();
+    let network = if net_raw.is_empty() { "tcp" } else { net_raw };
+    let rate_raw = form.rate.as_deref().unwrap_or("").trim();
+    let rate = if rate_raw.is_empty() { "1" } else { rate_raw };
     let payload = json!({
         "name": form.name,
         "host": form.host,
         "port": form.port,
         "plan_id": form.plan_id,
+        "network": network,
+        "tls": tls_mode,
+        "tls_settings": tls_settings,
+        "flow": form.flow.as_deref().unwrap_or("").trim(),
+        "rate": rate,
+        "group_ids": group_ids,
+        "protocol_settings": proto_settings,
         "show": true,
     });
     protocols::save_node(&form.protocol, &payload).await?;
+    Ok(Redirect::to("/admin"))
+}
+
+pub async fn admin_node_drop(user: Authenticated<User>, Params(id): Params<u64>) -> laravel::Result<Redirect> {
+    require_web_admin(user.id).await?;
+    NodeExtra::query().filter(NodeExtra::node_id.eq(id)).delete().await?;
+    TunnelMap::query().filter(TunnelMap::node_id.eq(id)).delete().await?;
+    Node::query().filter(Node::id.eq(id)).delete().await?;
     Ok(Redirect::to("/admin"))
 }
 
@@ -683,7 +1380,7 @@ pub struct AdminSettingInput {
     #[validate(required, max_length(80))]
     key: String,
     #[validate(max_length(500))]
-    value: String,
+    value: Option<String>,
 }
 
 pub async fn admin_setting_save(
@@ -691,7 +1388,7 @@ pub async fn admin_setting_save(
     Valid(form): Valid<AdminSettingInput>,
 ) -> laravel::Result<Redirect> {
     require_web_admin(user.id).await?;
-    settings::set(form.key.trim(), form.value.trim()).await?;
+    settings::set(form.key.trim(), form.value.as_deref().unwrap_or("").trim()).await?;
     Ok(Redirect::to("/admin"))
 }
 

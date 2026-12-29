@@ -9,7 +9,7 @@ use laravel::{
     crypt, db,
     http::client,
     model::{create, update},
-    time::Timestamp,
+    time::{Timestamp, ToSpan},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1800,12 +1800,97 @@ pub async fn addon_usage(user_id: u64) -> laravel::Result<Vec<UserGroupUsage>> {
         .await
 }
 
-// ── Payment Gateways: Zibal & Card-to-Card ─────────────────────────────────
+// ── Payment Gateways: Zibal (+ Iran PaymentProxy) & Card-to-Card ───────────
+
+const PAYMENT_PROXY_DEFAULT_URL: &str = "https://127.0.0.1:19443/payment_proxy.php";
+const PAYMENT_PROXY_DERIVE_LABEL: &str = "drmobjay-payment-proxy-v1";
+const PAYMENT_PROXY_LEGACY_SECRET: &str = "DrMobj_Proxy_Secret_2026_XyZ";
+const PAYMENT_PROXY_KEY_CACHE: &str = "payment_proxy_working_key";
+const PAYMENT_PROXY_HEALTH_CACHE: &str = "payment_proxy_health";
+
+async fn payment_proxy_credentials() -> laravel::Result<Vec<(String, &'static str)>> {
+    let mut keys: Vec<(String, &'static str)> = Vec::new();
+    let cached = laravel::cache::get::<String>(PAYMENT_PROXY_KEY_CACHE)
+        .await
+        .ok()
+        .flatten();
+    if let Some(mirror) = settings::get("mirror_secret")
+        .await?
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    {
+        let mac = auth_api::hmac_sha256(mirror.as_bytes(), PAYMENT_PROXY_DERIVE_LABEL.as_bytes());
+        let hex: String = mac.iter().map(|b| format!("{b:02x}")).collect();
+        keys.push((hex, "derived"));
+    }
+    if let Some(typed) = settings::get("payment_proxy_secret")
+        .await?
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        && !keys.iter().any(|(k, _)| k == &typed)
+    {
+        keys.push((typed, "typed"));
+    }
+    if !keys.iter().any(|(k, _)| k == PAYMENT_PROXY_LEGACY_SECRET) {
+        keys.push((PAYMENT_PROXY_LEGACY_SECRET.to_owned(), "legacy"));
+    }
+    if let Some(working) = cached
+        && let Some(pos) = keys.iter().position(|(k, _)| k == &working)
+        && pos > 0
+    {
+        let item = keys.remove(pos);
+        keys.insert(0, item);
+    }
+    Ok(keys)
+}
+
+async fn zibal_post(action: &str, direct_url: &str, payload: Value) -> laravel::Result<Value> {
+    if settings::get_bool("payment_proxy_enable", false).await? {
+        let proxy_url = settings::get("payment_proxy_url")
+            .await?
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| PAYMENT_PROXY_DEFAULT_URL.to_owned());
+        if !(proxy_url.starts_with("http://") || proxy_url.starts_with("https://")) {
+            return Err(laravel::abort_with(502, "نشانی پروکسی درگاه پرداخت معتبر نیست."));
+        }
+        let creds = payment_proxy_credentials().await?;
+        for (secret, _) in creds {
+            let mut body = payload.as_object().cloned().unwrap_or_default();
+            body.insert("_action".into(), json!(action));
+            body.insert("_secret".into(), json!(secret));
+            let resp = client::post(&proxy_url)
+                .json(Value::Object(body))
+                .accept_json()
+                .await
+                .map_err(|_| laravel::abort_with(502, "ارتباط با پروکسی درگاه پرداخت برقرار نشد."))?;
+            if resp.status().as_u16() == 403 {
+                continue;
+            }
+            let parsed: Value = resp.json().unwrap_or_else(|_| json!({}));
+            if parsed.get("result").is_some() {
+                let _ = laravel::cache::put(PAYMENT_PROXY_KEY_CACHE, &secret, 24.hours()).await;
+                return Ok(parsed);
+            }
+            return Err(laravel::abort_with(502, "پاسخ پروکسی درگاه پرداخت نامعتبر است."));
+        }
+        return Err(laravel::abort_with(502, "کلید پروکسی درگاه پرداخت پذیرفته نشد."));
+    }
+
+    let resp = client::post(direct_url)
+        .json(payload)
+        .accept_json()
+        .await
+        .map_err(|_| laravel::abort_with(502, "ارتباط با درگاه زیبال برقرار نشد."))?;
+    resp.json()
+        .map_err(|_| laravel::abort_with(502, "پاسخ درگاه زیبال نامعتبر است."))
+}
 
 pub async fn initiate_zibal(order: &Order, extra: &OrderExtra, payment: &Payment) -> laravel::Result<String> {
     let cfg: Value = serde_json::from_str(&payment.config_json).unwrap_or_else(|_| json!({}));
     let merchant = cfg
         .get("zibal_merchant")
+        .or_else(|| cfg.get("merchant"))
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| laravel::abort_with(422, "تنظیمات مرچنت زیبال ناقص است."))?;
@@ -1831,20 +1916,18 @@ pub async fn initiate_zibal(order: &Order, extra: &OrderExtra, payment: &Payment
         .unwrap_or("https://gateway.zibal.ir/v1/request");
 
     let amount_rial = order.amount * 10;
-    let resp = client::post(endpoint)
-        .json(json!({
+    let body = zibal_post(
+        "request",
+        endpoint,
+        json!({
             "merchant": merchant,
             "amount": amount_rial,
             "callbackUrl": format!("{}/{}", base_cb.trim_end_matches('/'), extra.trade_no),
             "orderId": extra.trade_no,
             "description": format!("پرداخت سفارش {}", extra.trade_no),
-        }))
-        .accept_json()
-        .await
-        .map_err(|_| laravel::abort_with(502, "ارتباط با درگاه زیبال برقرار نشد."))?;
-    let body: Value = resp
-        .json()
-        .map_err(|_| laravel::abort_with(502, "پاسخ درگاه زیبال نامعتبر است."))?;
+        }),
+    )
+    .await?;
     if body.get("result").and_then(Value::as_i64) != Some(100) {
         return Err(laravel::abort_with(502, "درخواست پرداخت زیبال رد شد."));
     }
@@ -1899,6 +1982,7 @@ pub async fn verify_zibal_callback(
     let cfg: Value = serde_json::from_str(&payment.config_json).unwrap_or_else(|_| json!({}));
     let merchant = cfg
         .get("zibal_merchant")
+        .or_else(|| cfg.get("merchant"))
         .and_then(Value::as_str)
         .ok_or_else(|| laravel::abort_with(422, "مرچنت زیبال تنظیم نشده است."))?;
     let verify_url = cfg
@@ -1918,15 +2002,15 @@ pub async fn verify_zibal_callback(
         .ok_or_else(|| laravel::abort_with(404, "سفارش یافت نشد."))?;
     let order = Order::find_or_fail(extra.order_id).await?;
 
-    let resp = client::post(verify_url)
-        .json(json!({
+    let body = zibal_post(
+        "verify",
+        verify_url,
+        json!({
             "merchant": merchant,
             "trackId": track_id.parse::<i64>().unwrap_or(0),
-        }))
-        .accept_json()
-        .await
-        .map_err(|_| laravel::abort_with(502, "خطا در استعلام تایید زیبال"))?;
-    let body: Value = resp.json().unwrap_or_else(|_| json!({}));
+        }),
+    )
+    .await?;
     let result = body.get("result").and_then(Value::as_i64).unwrap_or(0);
     if !matches!(result, 100 | 201) {
         return Ok(false);
@@ -2222,4 +2306,344 @@ pub async fn run_auto_renewals() -> laravel::Result<usize> {
         }
     }
     Ok(renewed)
+}
+
+pub async fn payment_proxy_check() -> laravel::Result<Value> {
+    if !settings::get_bool("payment_proxy_enable", false).await? {
+        let report = json!({ "ok": false, "state": "off", "routes": [] });
+        let _ = laravel::cache::put(PAYMENT_PROXY_HEALTH_CACHE, &report.to_string(), 24.hours()).await;
+        return Ok(report);
+    }
+    let proxy_url = settings::get("payment_proxy_url")
+        .await?
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| PAYMENT_PROXY_DEFAULT_URL.to_owned());
+    let creds = payment_proxy_credentials().await?;
+    let mut status = "unreachable";
+    let mut detail = String::new();
+    for (secret, kind) in creds {
+        match client::post(&proxy_url)
+            .json(json!({ "_action": "ping", "_secret": secret }))
+            .accept_json()
+            .await
+        {
+            Ok(resp) => {
+                let code = resp.status().as_u16();
+                let body: Value = resp.json().unwrap_or_else(|_| json!({}));
+                if code == 403 {
+                    status = "secret_rejected";
+                    detail = kind.to_owned();
+                    continue;
+                }
+                if code == 400
+                    && body
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .is_some_and(|e| e.eq_ignore_ascii_case("Invalid action"))
+                {
+                    let _ = laravel::cache::put(PAYMENT_PROXY_KEY_CACHE, &secret, 24.hours()).await;
+                    status = "ok_old_proxy";
+                    detail = kind.to_owned();
+                } else if (200..300).contains(&code) && body.get("ok").and_then(Value::as_bool) == Some(true) {
+                    let _ = laravel::cache::put(PAYMENT_PROXY_KEY_CACHE, &secret, 24.hours()).await;
+                    status = if body.get("gateway").and_then(Value::as_bool) == Some(true) {
+                        "ok"
+                    } else {
+                        "gateway_unreachable"
+                    };
+                    detail = kind.to_owned();
+                } else {
+                    status = "bad_answer";
+                    detail = format!("HTTP {code}");
+                }
+                break;
+            }
+            Err(e) => {
+                status = "unreachable";
+                detail = e.to_string();
+                break;
+            }
+        }
+    }
+    let state = if matches!(status, "ok" | "ok_old_proxy") {
+        "ok"
+    } else {
+        "down"
+    };
+    let report = json!({
+        "ok": state == "ok",
+        "state": state,
+        "url": proxy_url,
+        "routes": [{ "label": "proxy", "status": status, "detail": detail }],
+    });
+    let prev = laravel::cache::get::<String>(PAYMENT_PROXY_HEALTH_CACHE)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.get("state").and_then(Value::as_str).map(ToOwned::to_owned));
+    let _ = laravel::cache::put(PAYMENT_PROXY_HEALTH_CACHE, &report.to_string(), 24.hours()).await;
+    if prev.as_deref() != Some(state) {
+        let msg = payment_proxy_describe(&report);
+        let _ = crate::services::platform::notify_admins_telegram(&msg).await;
+    }
+    Ok(report)
+}
+
+pub fn payment_proxy_describe(report: &Value) -> String {
+    match report.get("state").and_then(Value::as_str).unwrap_or("down") {
+        "off" => "⚠️ پروکسی درگاه پرداخت خاموش است؛ درخواست‌های زیبال مستقیم ارسال می‌شوند.".into(),
+        "ok" => "✅ پروکسی درگاه پرداخت سالم است و به زیبال دسترسی دارد.".into(),
+        _ => "❌ پروکسی درگاه پرداخت قطع یا دچار خطاست؛ تا رفع مشکل پرداخت زیبال متوقف می‌ماند.".into(),
+    }
+}
+
+pub async fn check_pending_payments() -> laravel::Result<Value> {
+    let now = laravel::now().timestamp().as_second();
+    let tracks = PaymentTrack::query()
+        .filter(PaymentTrack::status.eq("pending") & PaymentTrack::is_used.eq(false))
+        .order_by(PaymentTrack::id.asc())
+        .limit(100)
+        .get()
+        .await?;
+    let payments = Payment::query().filter(Payment::enable.eq(true)).get().await?;
+    let zibal = payments
+        .into_iter()
+        .find(|p| p.payment.eq_ignore_ascii_case("zibal") || p.payment.eq_ignore_ascii_case("zibalpayment"));
+    let Some(payment) = zibal else {
+        return Ok(json!({ "checked": 0, "settled": 0, "expired": 0 }));
+    };
+    let cfg: Value = serde_json::from_str(&payment.config_json).unwrap_or_else(|_| json!({}));
+    let merchant = cfg
+        .get("zibal_merchant")
+        .or_else(|| cfg.get("merchant"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let inquiry_url = cfg
+        .get("zibal_inquiry_endpoint")
+        .and_then(Value::as_str)
+        .unwrap_or("https://gateway.zibal.ir/v1/inquiry");
+    if merchant.trim().is_empty() {
+        return Ok(json!({ "checked": 0, "settled": 0, "expired": 0 }));
+    }
+
+    let mut checked = 0usize;
+    let mut settled = 0usize;
+    let mut expired = 0usize;
+    for mut tr in tracks {
+        if tr.inquiry_fails >= 10 || now - tr.created_at.as_second() > 7 * 86400 {
+            update!(tr {
+                status: "expired",
+                last_checked_at: Some(now)
+            })
+            .await?;
+            expired += 1;
+            continue;
+        }
+        checked += 1;
+        let res = zibal_post(
+            "inquiry",
+            inquiry_url,
+            json!({
+                "merchant": merchant,
+                "trackId": tr.track_id.parse::<i64>().unwrap_or(0),
+            }),
+        )
+        .await;
+        match res {
+            Ok(body) => {
+                let status_code = body.get("status").and_then(Value::as_i64).unwrap_or(0);
+                // Zibal status 1 = paid & verified, 2 = paid awaiting verify
+                if matches!(status_code, 1 | 2) {
+                    if verify_zibal_callback(&payment.uuid, &tr.track_id, Some(&tr.trade_no))
+                        .await
+                        .unwrap_or(false)
+                    {
+                        settled += 1;
+                    }
+                } else {
+                    let fails = tr.inquiry_fails + 1;
+                    update!(tr {
+                        inquiry_fails: fails,
+                        last_checked_at: Some(now),
+                    })
+                    .await?;
+                }
+            }
+            Err(_) => {
+                let fails = tr.inquiry_fails + 1;
+                update!(tr {
+                    inquiry_fails: fails,
+                    last_checked_at: Some(now),
+                })
+                .await?;
+            }
+        }
+    }
+    Ok(json!({ "checked": checked, "settled": settled, "expired": expired }))
+}
+
+pub async fn payment_health_check() -> laravel::Result<Value> {
+    let now = laravel::now().timestamp().as_second();
+    let proxy = payment_proxy_check().await?;
+    let gateways = Payment::query().filter(Payment::enable.eq(true)).get().await?;
+    let pending_rows = PaymentTrack::query()
+        .filter(PaymentTrack::status.eq("pending"))
+        .get()
+        .await?;
+    let pending_tracks = pending_rows.len();
+    let stale_tracks = pending_rows
+        .iter()
+        .filter(|t| now - t.created_at.as_second() > 1800)
+        .count();
+    let pending_cards = CardPayment::query()
+        .filter(CardPayment::status.eq("claimed"))
+        .get()
+        .await?
+        .len();
+    let proxy_state = proxy.get("state").and_then(Value::as_str).unwrap_or("off");
+    let healthy = proxy_state != "down" && stale_tracks == 0;
+    Ok(json!({
+        "enabled_gateways": gateways.len(),
+        "proxy": proxy,
+        "pending_tracks": pending_tracks,
+        "stale_tracks": stale_tracks,
+        "pending_cards": pending_cards,
+        "pending_card_claims": pending_cards,
+        "healthy": healthy,
+    }))
+}
+
+/// Reset monthly/anniversary/yearly traffic counters according to each plan's `reset_traffic_method`.
+/// 0 = 1st of Persian month, 1 = user's subscription day-of-month, 2 = never, 3 = Farvardin 1st, 4 = yearly purchase date.
+pub async fn reset_monthly_traffic() -> laravel::Result<usize> {
+    let now = laravel::now().timestamp().as_second();
+    let tehran = Timestamp::from_second(now)
+        .and_then(|t| t.in_tz("Asia/Tehran"))
+        .map_err(|_| laravel::abort(500))?;
+    let iso = Date::try_new_iso(tehran.year().into(), tehran.month() as u8, tehran.day() as u8)
+        .map_err(|_| laravel::abort(500))?;
+    let persian = iso.to_calendar(Persian);
+    let p_month = persian.month().ordinal;
+    let p_day = persian.day_of_month().0;
+    let day_key = format!("{}-{}-{}", persian.year().era_year_or_related_iso(), p_month, p_day);
+
+    let default_method = settings::get_i64("reset_traffic_method", 2).await? as i32;
+    let plan_methods: BTreeMap<u64, Option<i32>> = PlanExtra::query()
+        .get()
+        .await?
+        .into_iter()
+        .map(|pe| (pe.plan_id, pe.reset_traffic_method))
+        .collect();
+    let subs = Subscription::query()
+        .filter(Subscription::expires.gt(now))
+        .get()
+        .await?;
+
+    let mut reset_count = 0usize;
+    for mut sub in subs {
+        if sub.used_bytes == 0 && sub.uploaded == 0 {
+            continue;
+        }
+        let method = plan_methods
+            .get(&sub.plan_id)
+            .copied()
+            .flatten()
+            .unwrap_or(default_method);
+        let should_reset = match method {
+            0 => p_day == 1,
+            1 => {
+                let sub_ts = sub.created_at.as_second();
+                if let Ok(st) = Timestamp::from_second(sub_ts).and_then(|t| t.in_tz("Asia/Tehran"))
+                    && let Ok(si) = Date::try_new_iso(st.year().into(), st.month() as u8, st.day() as u8)
+                {
+                    let sp = si.to_calendar(Persian);
+                    sp.day_of_month().0.min(persian.days_in_month()) == p_day
+                } else {
+                    false
+                }
+            }
+            3 => p_month == 1 && p_day == 1,
+            4 => {
+                let sub_ts = sub.created_at.as_second();
+                if let Ok(st) = Timestamp::from_second(sub_ts).and_then(|t| t.in_tz("Asia/Tehran"))
+                    && let Ok(si) = Date::try_new_iso(st.year().into(), st.month() as u8, st.day() as u8)
+                {
+                    let sp = si.to_calendar(Persian);
+                    sp.month().ordinal == p_month && sp.day_of_month().0.min(persian.days_in_month()) == p_day
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+        if !should_reset {
+            continue;
+        }
+        let dedupe = format!("traffic_reset:{}:{day_key}", sub.user_id);
+        if laravel::cache::get::<i32>(&dedupe).await.ok().flatten().is_some() {
+            continue;
+        }
+        update!(sub {
+            used_bytes: 0_i64,
+            uploaded: 0_i64,
+        })
+        .await?;
+        let _ = laravel::cache::put(&dedupe, &1_i32, 36.hours()).await;
+        reset_count += 1;
+    }
+    Ok(reset_count)
+}
+
+/// Send expiry (<48h) and low-traffic (>=80% used) reminders to opted-in users via email and Telegram.
+pub async fn send_remind_notifications() -> laravel::Result<Value> {
+    let now = laravel::now().timestamp().as_second();
+    let profiles = UserProfile::query().filter(UserProfile::banned.eq(false)).get().await?;
+    let mut expire_sent = 0usize;
+    let mut traffic_sent = 0usize;
+    for prof in profiles {
+        if !prof.remind_expire && !prof.remind_traffic {
+            continue;
+        }
+        let Some(sub) = Subscription::first_where(Subscription::user_id.eq(prof.user_id)).await? else {
+            continue;
+        };
+        if sub.expires <= now {
+            continue;
+        }
+        let Some(user) = User::find(prof.user_id).await? else {
+            continue;
+        };
+        if prof.remind_expire && sub.expires - now <= 48 * 3600 {
+            let key = format!("remind_expire:{}:{}", user.id, sub.expires / 86400);
+            if laravel::cache::get::<i32>(&key).await.ok().flatten().is_none() {
+                let hours = ((sub.expires - now) / 3600).max(1);
+                let msg = format!(
+                    "اشتراک شما تا حدود {hours} ساعت دیگر منقضی می‌شود. برای جلوگیری از قطعی، نسبت به تمدید اقدام کنید."
+                );
+                let _ = auth_api::send_plain_mail(&user.email, "یادآوری انقضای اشتراک", &msg, "remind_expire").await;
+                if let Some(tg_id) = prof.telegram_id {
+                    let _ = crate::services::platform::send_telegram_text(tg_id, &msg).await;
+                }
+                let _ = laravel::cache::put(&key, &1_i32, 24.hours()).await;
+                expire_sent += 1;
+            }
+        }
+        if prof.remind_traffic && sub.quota_bytes > 0 && (sub.used_bytes * 100 / sub.quota_bytes) >= 80 {
+            let key = format!("remind_traffic:{}:{}", user.id, sub.expires / 86400);
+            if laravel::cache::get::<i32>(&key).await.ok().flatten().is_none() {
+                let pct = (sub.used_bytes * 100 / sub.quota_bytes).min(100);
+                let msg =
+                    format!("بیش از {pct}٪ از حجم اشتراک شما مصرف شده است. می‌توانید بستهٔ حجمی یا تمدید تهیه کنید.");
+                let _ = auth_api::send_plain_mail(&user.email, "یادآوری مصرف حجم اشتراک", &msg, "remind_traffic").await;
+                if let Some(tg_id) = prof.telegram_id {
+                    let _ = crate::services::platform::send_telegram_text(tg_id, &msg).await;
+                }
+                let _ = laravel::cache::put(&key, &1_i32, 24.hours()).await;
+                traffic_sent += 1;
+            }
+        }
+    }
+    Ok(json!({ "expire_sent": expire_sent, "traffic_sent": traffic_sent }))
 }

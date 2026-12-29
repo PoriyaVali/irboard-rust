@@ -613,6 +613,22 @@ pub async fn finish_music_upload(
         .await
         .map(|b| b.as_ref().to_vec())
         .unwrap_or_default();
+    let parsed_tags = crate::services::media_meta::parse_audio_bytes(&bytes, title);
+    let final_title = if title.trim().is_empty() {
+        parsed_tags.title.unwrap_or_else(|| "قطعه بدون نام".into())
+    } else {
+        title.trim().to_owned()
+    };
+    let final_artist = if artist.trim().is_empty() {
+        parsed_tags.artist.unwrap_or_default()
+    } else {
+        artist.trim().to_owned()
+    };
+    let final_album = if album.trim().is_empty() {
+        parsed_tags.album.unwrap_or_default()
+    } else {
+        album.trim().to_owned()
+    };
     let hash_hex = hex_sha256(&bytes);
     let final_path = format!("music/t/{hash_hex}.{}", up.format);
     storage::put(&final_path, bytes.clone()).await?;
@@ -622,16 +638,16 @@ pub async fn finish_music_upload(
         existing
     } else {
         create!(MusicTrack {
-            title: title.trim(),
-            artist: artist.trim(),
-            album: album.trim(),
+            title: &final_title,
+            artist: &final_artist,
+            album: &final_album,
             hash: &hash_hex,
             format: &up.format,
             size: bytes.len() as i64,
-            duration: 0_i32,
+            duration: parsed_tags.duration,
             cover: None::<String>,
             color: None::<String>,
-            lyrics: None::<String>,
+            lyrics: parsed_tags.lyrics.as_deref(),
             stream_url: None::<String>,
             show: true,
             play_count: 0_i64,
@@ -654,34 +670,116 @@ pub fn hex_sha256(bytes: &[u8]) -> String {
     out
 }
 
-// ── Music & App AI Agents ──────────────────────────────────────────────────
+// ── Music & App AI Agents (AgentBrain + Local LLM + Binary Inspection) ─────
+
+pub async fn agent_load_brain(kind: &str) -> laravel::Result<Value> {
+    let key = if kind == "apps" || kind == "app" {
+        "agent_brain_app"
+    } else {
+        "agent_brain_music"
+    };
+    let raw = settings::get_or(key, r#"{"v":2,"yes":0,"no":0,"f":{}}"#).await?;
+    Ok(serde_json::from_str(&raw).unwrap_or_else(|_| json!({ "v": 2, "yes": 0, "no": 0, "f": {} })))
+}
+
+pub async fn agent_learn(kind: &str, title: &str, url: &str, approved: bool) -> laravel::Result<()> {
+    let key = if kind == "apps" || kind == "app" {
+        "agent_brain_app"
+    } else {
+        "agent_brain_music"
+    };
+    let brain = agent_load_brain(kind).await?;
+    let next = crate::services::media_meta::update_brain_model(brain, title, url, approved);
+    settings::set(key, next.to_string()).await
+}
 
 pub async fn agent_model_status() -> laravel::Result<Value> {
     let state = settings::get_or("agent_model_state", "disabled").await?;
     let model = settings::get_or("agent_model_choice", "auto").await?;
+    let endpoint = settings::get_or("agent_model_endpoint", "").await?;
+    let resources = crate::services::media_meta::host_resources_json();
+    let brain_music = agent_load_brain("music").await?;
+    let brain_app = agent_load_brain("apps").await?;
     Ok(json!({
         "state": state,
         "model": model,
-        "supported_models": ["auto", "0.6B", "1.7B", "4B", "8B"],
-        "ready": state == "installed",
+        "endpoint": endpoint,
+        "supported_models": ["auto", "qwen3-0.6b", "qwen3-1.7b", "qwen3-4b", "0.6B", "1.7B", "4B", "8B"],
+        "ready": matches!(state.as_str(), "installed" | "ready"),
+        "resources": resources,
+        "brain": {
+            "music": { "yes": brain_music["yes"], "no": brain_music["no"] },
+            "apps": { "yes": brain_app["yes"], "no": brain_app["no"] },
+        }
     }))
 }
 
-pub async fn agent_model_update(action: &str, model: &str) -> laravel::Result<Value> {
-    if !matches!(action, "install" | "disable" | "remove") {
+pub async fn agent_model_update(action: &str, model: &str, endpoint: Option<&str>) -> laravel::Result<Value> {
+    if !matches!(action, "install" | "disable" | "remove" | "ready" | "configure") {
         return Err(laravel::abort_with(422, "عملیات مدل معتبر نیست."));
     }
-    if !matches!(model, "auto" | "0.6B" | "1.7B" | "4B" | "8B") {
+    if !matches!(
+        model,
+        "auto" | "qwen3-0.6b" | "qwen3-1.7b" | "qwen3-4b" | "0.6B" | "1.7B" | "4B" | "8B"
+    ) {
         return Err(laravel::abort_with(422, "مدل انتخابی معتبر نیست."));
     }
     let next_state = match action {
         "install" => "pending",
+        "ready" => "ready",
+        "configure" => {
+            if endpoint.map(|s| !s.trim().is_empty()).unwrap_or(false) {
+                "ready"
+            } else {
+                "disabled"
+            }
+        }
         "disable" => "disabled",
         _ => "removed",
     };
     settings::set("agent_model_state", next_state).await?;
     settings::set("agent_model_choice", model).await?;
+    if let Some(ep) = endpoint {
+        settings::set("agent_model_endpoint", ep.trim()).await?;
+    }
     agent_model_status().await
+}
+
+async fn llm_enrich_candidate(kind: &str, url: &str, raw_name: &str, context_snippet: &str) -> Option<Value> {
+    let state = settings::get_or("agent_model_state", "disabled").await.ok()?;
+    if !matches!(state.as_str(), "ready" | "installed") {
+        return None;
+    }
+    let endpoint = settings::get_or("agent_model_endpoint", "").await.ok()?;
+    let trimmed = endpoint.trim();
+    if trimmed.is_empty() || !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return None;
+    }
+    let model = settings::get_or("agent_model_choice", "qwen3-1.7b").await.ok()?;
+    let prompt = format!(
+        "Extract clean JSON metadata for this {kind} link.\nURL: {url}\nRawName: {raw_name}\nContext: {}\nReturn strictly JSON object with keys: title, artist_or_pkg, version, description.",
+        context_snippet.chars().take(600).collect::<String>()
+    );
+    let resp = client::post(trimmed)
+        .json(json!({
+            "model": model,
+            "temperature": 0.1,
+            "messages": [
+                { "role": "system", "content": "You output only compact JSON without markdown fences." },
+                { "role": "user", "content": prompt }
+            ]
+        }))
+        .accept_json()
+        .await
+        .ok()?;
+    if !resp.successful() {
+        return None;
+    }
+    let body: Value = resp.json().ok()?;
+    let content = body.pointer("/choices/0/message/content").and_then(Value::as_str)?;
+    let start = content.find('{')?;
+    let end = content.rfind('}')?;
+    serde_json::from_str::<Value>(&content[start..=end]).ok()
 }
 
 pub async fn agent_test_source(kind: &str, address: &str) -> laravel::Result<Value> {
@@ -753,35 +851,83 @@ pub async fn agent_run_source(source_id: u64) -> laravel::Result<usize> {
         }
     };
     let links = extract_candidate_links(&body, &src.kind);
+    let brain = agent_load_brain(&src.kind).await?;
+    let min_score = settings::get_i64("agent_min_score", 65).await? as i32;
     let mut added = 0;
     for link in links.into_iter().take(src.per_day.max(1) as usize) {
         if AgentItem::first_where(AgentItem::url.eq(&link)).await?.is_some() {
             continue;
         }
         let filename = link.rsplit('/').next().unwrap_or("item");
-        let name = filename
-            .trim_end_matches(".mp3")
-            .trim_end_matches(".m4a")
-            .trim_end_matches(".apk")
-            .trim_end_matches(".exe")
-            .replace(['-', '_'], " ");
-        let version = extract_version_hint(filename);
-        let state = if src.auto { "accepted" } else { "waiting" };
+        let (mut name, mut artist_or_pkg) = if src.kind == "apps" {
+            let clean = filename
+                .trim_end_matches(".apk")
+                .trim_end_matches(".exe")
+                .trim_end_matches(".msi")
+                .replace(['-', '_'], " ");
+            (clean, String::new())
+        } else {
+            let (t, a) = crate::services::media_meta::parse_audio_filename(filename);
+            (t.unwrap_or_else(|| filename.to_owned()), a.unwrap_or_default())
+        };
+        let mut version = extract_version_hint(filename);
+        let mut meta = json!({});
+
+        if let Some(llm) = llm_enrich_candidate(&src.kind, &link, &name, &body).await {
+            if let Some(t) = llm
+                .get("title")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                name = t.trim().to_owned();
+            }
+            if let Some(a) = llm
+                .get("artist_or_pkg")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                artist_or_pkg = a.trim().to_owned();
+            }
+            if let Some(v) = llm
+                .get("version")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                version = v.trim().to_owned();
+            }
+            meta["llm"] = llm;
+        }
+
+        let norm_kind = if src.kind == "apps" { "app" } else { "music" };
+        let blocked = crate::services::media_meta::check_mod_block(norm_kind, &format!("{name} {link}"));
+        let (score, reasons) =
+            crate::services::media_meta::score_with_brain(norm_kind, &brain, &name, &link, !artist_or_pkg.is_empty());
+        meta["reasons"] = json!(reasons);
+
+        let should_auto = src.auto && blocked.is_none() && score >= min_score;
+        let state = if blocked.is_some() {
+            "refused"
+        } else if should_auto {
+            "accepted"
+        } else {
+            "waiting"
+        };
+        let note = blocked.unwrap_or("");
         let item = create!(AgentItem {
             source_id: src.id,
             kind: &src.kind,
             url: &link,
             name: &name.chars().take(120).collect::<String>(),
-            artist_or_pkg: "",
+            artist_or_pkg: &artist_or_pkg.chars().take(120).collect::<String>(),
             version: &version,
             state,
-            score: 75_i32,
-            note: "",
-            meta_json: "{}",
+            score,
+            note,
+            meta_json: &meta.to_string(),
             published_ref: None::<String>,
         })
         .await?;
-        if src.auto {
+        if should_auto {
             let _ = publish_agent_item(item.id, None).await;
         }
         added += 1;
@@ -901,7 +1047,8 @@ pub async fn publish_agent_item(item_id: u64, overrides: Option<&Value>) -> lara
         bump_music_rev().await?;
         format!("track:{}", track.id)
     };
-
+    let kind_owned = item.kind.clone();
+    let url_owned = item.url.clone();
     update!(item {
         name: &name,
         version: &version,
@@ -909,5 +1056,6 @@ pub async fn publish_agent_item(item_id: u64, overrides: Option<&Value>) -> lara
         published_ref: Some(published_ref.clone()),
     })
     .await?;
+    let _ = agent_learn(&kind_owned, &name, &url_owned, true).await;
     Ok(json!({ "id": item.id, "published_ref": published_ref }))
 }

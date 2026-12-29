@@ -1,11 +1,13 @@
 use crate::models::{
-    Administrator, AgentItem, AgentSource, AppBanner, AppCatalogItem, AuditLog, BotText, CardPayment, Coupon,
-    DeviceBan, Giftcard, KnowledgeArticle, LoyaltyLog, MusicSection, MusicSectionTrack, MusicTrack, Node, NodeExtra,
-    Notice, Order, OrderExtra, Payment, Plan, PlanExtra, Posting, Product, ProductDelivery, ProductItem, ReservedPlan,
-    ServerGroup, ServerRoute, Subscription, Ticket, TicketMessage, TunnelMap, User, UserGroup, UserGroupUsage,
-    UserNetwork, UserProfile,
+    Administrator, AgentItem, AgentSource, AppBanner, AppCatalogItem, AuditLog, BotChannel, BotText, CardPayment,
+    Coupon, DeviceBan, Giftcard, KnowledgeArticle, LoyaltyLog, MusicSection, MusicSectionTrack, MusicTrack, Node,
+    NodeExtra, Notice, Order, OrderExtra, Payment, Plan, PlanExtra, Posting, Product, ProductDelivery, ProductItem,
+    ReservedPlan, ServerGroup, ServerRoute, Subscription, Ticket, TicketMessage, TunnelMap, User, UserGroup,
+    UserGroupUsage, UserNetwork, UserProfile,
 };
-use crate::services::{access, auth_api, billing, commerce, content, device, platform, protocols, settings};
+use crate::services::{
+    access, auth_api, billing, commerce, content, device, media_meta, platform, protocols, settings,
+};
 use axum::{
     extract::{Path as UrlPath, Query as UrlQuery},
     http::HeaderMap,
@@ -2230,11 +2232,16 @@ pub async fn agent_item_accept(
     axum::Json(body): axum::Json<Value>,
 ) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
-    let ids: Vec<u64> = body
+    let mut ids: Vec<u64> = body
         .get("ids")
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(Value::as_u64).collect())
         .unwrap_or_default();
+    if let Some(single) = body.get("id").and_then(Value::as_u64)
+        && !ids.contains(&single)
+    {
+        ids.push(single);
+    }
     let mut published = Vec::new();
     for id in ids {
         published.push(content::publish_agent_item(id, Some(&body)).await?);
@@ -2247,13 +2254,23 @@ pub async fn agent_item_refuse(
     axum::Json(body): axum::Json<Value>,
 ) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
-    if let Some(arr) = body.get("ids").and_then(Value::as_array) {
-        for v in arr {
-            if let Some(id) = v.as_u64()
-                && let Some(mut item) = AgentItem::find(id).await?
-            {
-                update!(item { state: "refused" }).await?;
-            }
+    let mut ids: Vec<u64> = body
+        .get("ids")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_u64).collect())
+        .unwrap_or_default();
+    if let Some(single) = body.get("id").and_then(Value::as_u64)
+        && !ids.contains(&single)
+    {
+        ids.push(single);
+    }
+    for id in ids {
+        if let Some(mut item) = AgentItem::find(id).await? {
+            let k = item.kind.clone();
+            let n = item.name.clone();
+            let u = item.url.clone();
+            update!(item { state: "refused" }).await?;
+            let _ = content::agent_learn(&k, &n, &u, false).await;
         }
     }
     Ok(Json(json!({ "data": true })))
@@ -2295,8 +2312,9 @@ pub async fn agent_model_update(
     let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
     let action = body.get("action").and_then(Value::as_str).unwrap_or("");
     let model = body.get("model").and_then(Value::as_str).unwrap_or("auto");
+    let endpoint = body.get("endpoint").and_then(Value::as_str);
     Ok(Json(
-        json!({ "data": content::agent_model_update(action, model).await? }),
+        json!({ "data": content::agent_model_update(action, model, endpoint).await? }),
     ))
 }
 
@@ -2544,4 +2562,109 @@ pub async fn card_receipt_download(
         .as_ref()
         .to_vec();
     Ok(Response::new(bytes).with_header("Content-Type", "application/octet-stream"))
+}
+
+pub async fn payment_proxy_check(
+    headers: HeaderMap,
+    UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
+) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
+    Ok(Json(json!({ "data": commerce::payment_proxy_check().await? })))
+}
+
+pub async fn payment_health(
+    headers: HeaderMap,
+    UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
+) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
+    Ok(Json(json!({ "data": commerce::payment_health_check().await? })))
+}
+
+pub async fn payment_check_pending(
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<Value>,
+) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
+    Ok(Json(json!({ "data": commerce::check_pending_payments().await? })))
+}
+
+pub async fn bot_channel_fetch(
+    headers: HeaderMap,
+    UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
+) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
+    let rows = BotChannel::query().order_by(BotChannel::id.asc()).get().await?;
+    Ok(Json(json!({ "data": rows })))
+}
+
+pub async fn bot_channel_save(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
+    let chat_id = body
+        .get("chat_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| laravel::abort_with(422, "شناسه کانال الزامی است."))?;
+    let title = body.get("title").and_then(Value::as_str).unwrap_or("کانال").trim();
+    let invite_link = body.get("invite_link").and_then(Value::as_str).unwrap_or("").trim();
+    let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+    let ch = if let Some(id) = body.get("id").and_then(Value::as_u64) {
+        let mut row = BotChannel::find_or_fail(id).await?;
+        update!(row {
+            chat_id,
+            title,
+            invite_link,
+            enabled,
+        })
+        .await?;
+        row
+    } else {
+        create!(BotChannel {
+            chat_id,
+            title,
+            invite_link,
+            enabled,
+        })
+        .await?
+    };
+    Ok(Json(json!({ "data": ch })))
+}
+
+pub async fn bot_channel_drop(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
+    let id = body.get("id").and_then(Value::as_u64).unwrap_or(0);
+    BotChannel::query().filter(BotChannel::id.eq(id)).delete().await?;
+    Ok(Json(json!({ "data": true })))
+}
+
+pub async fn agent_inspect_package(
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<Value>,
+) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
+    let bytes = if let Some(b64) = body.get("data_base64").and_then(Value::as_str) {
+        BASE64_STANDARD
+            .decode(b64.trim())
+            .map_err(|_| laravel::abort_with(422, "دادهٔ base64 معتبر نیست."))?
+    } else if let Some(raw_url) = body.get("url").and_then(Value::as_str) {
+        let url = content::validate_public_https_url(raw_url, true)?;
+        let resp = laravel::http::client::get(&url)
+            .await
+            .map_err(|_| laravel::abort_with(502, "دریافت فایل نصب ممکن نشد."))?;
+        if !resp.successful() {
+            return Err(laravel::abort_with(502, "دانلود فایل ناموفق بود."));
+        }
+        resp.bytes().to_vec()
+    } else {
+        return Err(laravel::abort_with(422, "فایل یا نشانی اینترنتی الزامی است."));
+    };
+    let Some(parsed) = media_meta::parse_package_bytes(&bytes) else {
+        return Err(laravel::abort_with(422, "فرمت فایل نصب (APK/EXE/MSI) معتبر نیست."));
+    };
+    Ok(Json(json!({ "data": parsed.to_json() })))
+}
+
+pub async fn system_backup(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
+    Ok(Json(json!({ "data": platform::send_scheduled_backup().await? })))
 }

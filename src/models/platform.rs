@@ -79,3 +79,15 @@ pub struct DailyStat {
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 }
+
+#[model]
+pub struct TelegramBotState {
+    pub id: u64,
+    pub telegram_id: i64,
+    pub user_id: Option<i64>,
+    pub step: String,
+    pub data_json: String,
+    pub test_count: i32,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}

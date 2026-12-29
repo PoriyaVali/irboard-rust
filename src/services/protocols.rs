@@ -897,8 +897,98 @@ fn jalali_date(ts: i64) -> String {
     "نامعلوم".into()
 }
 
-pub fn build_uri_line(full: &FullNode, uuid: &str) -> Option<String> {
+fn effective_protocol(full: &FullNode) -> String {
     let proto = normalize_protocol(&full.node.protocol);
+    if proto == "v2node" {
+        if let Some(inner) = full
+            .protocol_settings()
+            .get("protocol")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            return normalize_protocol(inner);
+        }
+        return "vless".into();
+    }
+    proto
+}
+
+fn replace_user_placeholders(val: &Value, uuid: &str, user_id: u64) -> Value {
+    match val {
+        Value::String(s) => Value::String(s.replace("{{uuid}}", uuid).replace("{{user_id}}", &user_id.to_string())),
+        Value::Array(arr) => Value::Array(
+            arr.iter()
+                .map(|v| replace_user_placeholders(v, uuid, user_id))
+                .collect(),
+        ),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), replace_user_placeholders(v, uuid, user_id)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn build_shadowrocket_vmess(full: &FullNode, uuid: &str) -> String {
+    let host = &full.node.host;
+    let port = full.node.port;
+    let net = full.network();
+    let tls = full.tls();
+    let tls_s = full.tls_settings();
+    let net_s = full.network_settings();
+    let userinfo = BASE64_STANDARD.encode(format!("auto:{uuid}@{host}:{port}"));
+    let mut params = vec![
+        "tfo=1".to_owned(),
+        format!("remark={}", utf8_percent_encode(&full.node.name, NON_ALPHANUMERIC)),
+        "alterId=0".to_owned(),
+    ];
+    if tls > 0 {
+        params.push("tls=1".into());
+        let allow_insecure = tls_s
+            .get("allow_insecure")
+            .or_else(|| tls_s.get("allowInsecure"))
+            .and_then(|v| v.as_bool().map(i64::from).or_else(|| v.as_i64()))
+            .unwrap_or(0);
+        params.push(format!("allowInsecure={allow_insecure}"));
+        let peer = tls_s
+            .get("server_name")
+            .or_else(|| tls_s.get("serverName"))
+            .and_then(Value::as_str)
+            .unwrap_or(host);
+        params.push(format!("peer={}", utf8_percent_encode(peer, NON_ALPHANUMERIC)));
+    }
+    match net.as_str() {
+        "ws" => {
+            params.push("obfs=websocket".into());
+            if let Some(p) = net_s.get("path").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                params.push(format!("path={}", utf8_percent_encode(p, NON_ALPHANUMERIC)));
+            }
+            if let Some(h) = net_s
+                .pointer("/headers/Host")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                params.push(format!("obfsParam={}", utf8_percent_encode(h, NON_ALPHANUMERIC)));
+            }
+        }
+        "grpc" => {
+            params.push("obfs=grpc".into());
+            if let Some(sn) = net_s
+                .get("serviceName")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                params.push(format!("path={}", utf8_percent_encode(sn, NON_ALPHANUMERIC)));
+            }
+        }
+        _ => {}
+    }
+    format!("vmess://{userinfo}?{}", params.join("&"))
+}
+
+pub fn build_uri_line(full: &FullNode, uuid: &str) -> Option<String> {
+    let proto = effective_protocol(full);
     let label = utf8_percent_encode(&full.node.name, NON_ALPHANUMERIC).to_string();
     let host = &full.node.host;
     let port = full.node.port;
@@ -909,6 +999,7 @@ pub fn build_uri_line(full: &FullNode, uuid: &str) -> Option<String> {
     let ps = full.protocol_settings();
     let sni = tls_s
         .get("server_name")
+        .or_else(|| tls_s.get("serverName"))
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .unwrap_or(host);
@@ -957,21 +1048,58 @@ pub fn build_uri_line(full: &FullNode, uuid: &str) -> Option<String> {
                 params.push(format!("flow={flow}"));
             }
             if tls == 2 {
-                if let Some(pbk) = tls_s.get("public_key").and_then(Value::as_str) {
+                if let Some(pbk) = tls_s
+                    .get("public_key")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
                     params.push(format!("pbk={pbk}"));
                 }
-                if let Some(sid) = tls_s.get("short_id").and_then(Value::as_str) {
+                if let Some(sid) = tls_s.get("short_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                     params.push(format!("sid={sid}"));
                 }
-                params.push("fp=chrome".into());
+                let fp = tls_s
+                    .get("fingerprint")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("chrome");
+                params.push(format!("fp={fp}"));
             }
             if let Some(path) = net_s.get("path").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                 params.push(format!("path={}", utf8_percent_encode(path, NON_ALPHANUMERIC)));
             }
+            if let Some(h) = net_s
+                .pointer("/headers/Host")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                params.push(format!("host={}", utf8_percent_encode(h, NON_ALPHANUMERIC)));
+            }
+            if let Some(sn) = net_s
+                .get("serviceName")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                params.push(format!("serviceName={}", utf8_percent_encode(sn, NON_ALPHANUMERIC)));
+            }
+            if let Some(mode) = net_s.get("mode").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                params.push(format!("mode={mode}"));
+            }
             format!("vless://{uuid}@{host}:{port}?{}#{label}", params.join("&"))
         }
         "trojan" => {
-            format!("trojan://{uuid}@{host}:{port}?security=tls&type={net}&sni={sni}#{label}")
+            let mut params = vec!["security=tls".to_owned(), format!("type={net}"), format!("sni={sni}")];
+            if let Some(path) = net_s.get("path").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                params.push(format!("path={}", utf8_percent_encode(path, NON_ALPHANUMERIC)));
+            }
+            if let Some(sn) = net_s
+                .get("serviceName")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                params.push(format!("serviceName={}", utf8_percent_encode(sn, NON_ALPHANUMERIC)));
+            }
+            format!("trojan://{uuid}@{host}:{port}?{}#{label}", params.join("&"))
         }
         "shadowsocks" => {
             let cipher = full
@@ -983,6 +1111,27 @@ pub fn build_uri_line(full: &FullNode, uuid: &str) -> Option<String> {
             let userinfo = BASE64_STANDARD.encode(format!("{cipher}:{uuid}"));
             format!("ss://{userinfo}@{host}:{port}#{label}")
         }
+        "ssr" => {
+            let cipher = ps.get("cipher").and_then(Value::as_str).unwrap_or("aes-256-cfb");
+            let protocol = ps.get("protocol").and_then(Value::as_str).unwrap_or("origin");
+            let obfs = ps.get("obfs").and_then(Value::as_str).unwrap_or("plain");
+            let pw_b64 = BASE64_STANDARD.encode(ps.get("password").and_then(Value::as_str).unwrap_or(uuid));
+            let remark_b64 = BASE64_STANDARD.encode(&full.node.name);
+            let raw = format!("{host}:{port}:{protocol}:{cipher}:{obfs}:{pw_b64}/?remarks={remark_b64}");
+            format!("ssr://{}", BASE64_STANDARD.encode(raw))
+        }
+        "socks5" => {
+            let user = ps.get("username").and_then(Value::as_str).unwrap_or(uuid);
+            let pass = ps.get("password").and_then(Value::as_str).unwrap_or(uuid);
+            let auth = BASE64_STANDARD.encode(format!("{user}:{pass}"));
+            format!("socks://{auth}@{host}:{port}#{label}")
+        }
+        "http" => {
+            let user = ps.get("username").and_then(Value::as_str).unwrap_or(uuid);
+            let pass = ps.get("password").and_then(Value::as_str).unwrap_or(uuid);
+            let scheme = if tls > 0 { "https" } else { "http" };
+            format!("{scheme}://{user}:{pass}@{host}:{port}#{label}")
+        }
         "hysteria" | "hysteria2" => {
             let mut params = vec![format!("sni={sni}")];
             if let Some(obfs) = ps.get("obfs").and_then(Value::as_str).filter(|s| !s.is_empty()) {
@@ -991,10 +1140,18 @@ pub fn build_uri_line(full: &FullNode, uuid: &str) -> Option<String> {
                     params.push(format!("obfs-password={pw}"));
                 }
             }
+            if let Some(ports) = ps.get("ports").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                params.push(format!("mport={ports}"));
+            }
             format!("hysteria2://{uuid}@{host}:{port}?{}#{label}", params.join("&"))
         }
         "tuic" => {
-            format!("tuic://{uuid}:{uuid}@{host}:{port}?congestion_control=bbr&alpn=h3&sni={sni}#{label}")
+            let cc = ps
+                .get("congestion_control")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("bbr");
+            format!("tuic://{uuid}:{uuid}@{host}:{port}?congestion_control={cc}&alpn=h3&sni={sni}#{label}")
         }
         "anytls" => {
             let mut params = vec![format!("sni={sni}")];
@@ -1008,6 +1165,23 @@ pub fn build_uri_line(full: &FullNode, uuid: &str) -> Option<String> {
             }
             format!("anytls://{uuid}@{host}:{port}?{}#{label}", params.join("&"))
         }
+        "wireguard" => {
+            let priv_key = ps.get("private-key").and_then(Value::as_str).unwrap_or("");
+            let pub_key = ps.get("public-key").and_then(Value::as_str).unwrap_or("");
+            let ip = ps.get("ip").and_then(Value::as_str).unwrap_or("10.0.0.2/32");
+            let mut params = vec![
+                format!("publickey={}", utf8_percent_encode(pub_key, NON_ALPHANUMERIC)),
+                format!("address={}", utf8_percent_encode(ip, NON_ALPHANUMERIC)),
+            ];
+            if let Some(mtu) = ps.get("mtu").and_then(Value::as_i64) {
+                params.push(format!("mtu={mtu}"));
+            }
+            format!(
+                "wireguard://{}@{host}:{port}?{}#{label}",
+                utf8_percent_encode(priv_key, NON_ALPHANUMERIC),
+                params.join("&")
+            )
+        }
         "mdns" => {
             let domain = ps.get("domain").and_then(Value::as_str).unwrap_or(host);
             let enc = ps.get("encryption_method").and_then(Value::as_i64).unwrap_or(1);
@@ -1015,21 +1189,32 @@ pub fn build_uri_line(full: &FullNode, uuid: &str) -> Option<String> {
             format!("mdns://{key}@{host}:{port}?domain={domain}&enc={enc}#{label}")
         }
         "trusttunnel" => {
-            let proto_mode = ps.get("protocol").and_then(Value::as_str).unwrap_or("http2");
-            format!("tt://{uuid}@{host}:{port}?sni={sni}&protocol={proto_mode}#{label}")
+            let proto_mode = ps
+                .get("upstream_protocol")
+                .or_else(|| ps.get("protocol"))
+                .and_then(Value::as_str)
+                .unwrap_or("http2");
+            let custom_sni = ps
+                .get("custom_sni")
+                .or_else(|| ps.get("hostname"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(sni);
+            format!("tt://{uuid}@{host}:{port}?sni={custom_sni}&protocol={proto_mode}#{label}")
         }
         _ => return None,
     };
     Some(line)
 }
 
-fn build_clash_proxy(full: &FullNode, uuid: &str) -> Value {
-    let proto = normalize_protocol(&full.node.protocol);
+fn build_clash_proxy(full: &FullNode, uuid: &str, user_id: u64) -> Value {
+    let proto = effective_protocol(full);
     let tls_s = full.tls_settings();
     let net_s = full.network_settings();
-    let ps = full.protocol_settings();
+    let ps = replace_user_placeholders(&full.protocol_settings(), uuid, user_id);
     let sni = tls_s
         .get("server_name")
+        .or_else(|| tls_s.get("serverName"))
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .unwrap_or(&full.node.host);
@@ -1051,38 +1236,87 @@ fn build_clash_proxy(full: &FullNode, uuid: &str) -> Value {
                     "public-key": tls_s.get("public_key").and_then(Value::as_str).unwrap_or(""),
                     "short-id": tls_s.get("short_id").and_then(Value::as_str).unwrap_or(""),
                 });
-                obj["client-fingerprint"] = json!("chrome");
+                obj["client-fingerprint"] = json!(
+                    tls_s
+                        .get("fingerprint")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("chrome")
+                );
             }
             if let Some(flow) = full.extra.as_ref().map(|e| e.flow.as_str()).filter(|s| !s.is_empty()) {
                 obj["flow"] = json!(flow);
             }
-            if full.network() == "ws" {
-                obj["ws-opts"] = net_s;
+            match full.network().as_str() {
+                "ws" => obj["ws-opts"] = net_s,
+                "grpc" => {
+                    obj["grpc-opts"] = json!({
+                        "grpc-service-name": net_s.get("serviceName").and_then(Value::as_str).unwrap_or("")
+                    })
+                }
+                "xhttp" => obj["xhttp-opts"] = net_s,
+                "h2" => obj["h2-opts"] = net_s,
+                _ => {}
+            }
+            if let Some(ech_mode) = tls_s.get("ech").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                let mut ech = json!({ "enable": true });
+                if ech_mode == "custom"
+                    && let Some(cfg) = tls_s
+                        .get("ech_config")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                {
+                    ech["config"] = json!(cfg);
+                }
+                obj["ech-opts"] = ech;
             }
             obj
         }
-        "vmess" => json!({
-            "name": full.node.name,
-            "type": "vmess",
-            "server": full.node.host,
-            "port": full.node.port,
-            "uuid": uuid,
-            "alterId": 0,
-            "cipher": "auto",
-            "udp": true,
-            "tls": full.tls() > 0,
-            "servername": sni,
-            "network": full.network(),
-        }),
-        "trojan" => json!({
-            "name": full.node.name,
-            "type": "trojan",
-            "server": full.node.host,
-            "port": full.node.port,
-            "password": uuid,
-            "sni": sni,
-            "udp": true,
-        }),
+        "vmess" => {
+            let mut obj = json!({
+                "name": full.node.name,
+                "type": "vmess",
+                "server": full.node.host,
+                "port": full.node.port,
+                "uuid": uuid,
+                "alterId": 0,
+                "cipher": "auto",
+                "udp": true,
+                "tls": full.tls() > 0,
+                "servername": sni,
+                "network": full.network(),
+            });
+            match full.network().as_str() {
+                "ws" => obj["ws-opts"] = net_s,
+                "grpc" => {
+                    obj["grpc-opts"] = json!({
+                        "grpc-service-name": net_s.get("serviceName").and_then(Value::as_str).unwrap_or("")
+                    })
+                }
+                _ => {}
+            }
+            obj
+        }
+        "trojan" => {
+            let mut obj = json!({
+                "name": full.node.name,
+                "type": "trojan",
+                "server": full.node.host,
+                "port": full.node.port,
+                "password": uuid,
+                "sni": sni,
+                "udp": true,
+                "network": full.network(),
+            });
+            if full.network() == "ws" {
+                obj["ws-opts"] = net_s;
+            } else if full.network() == "grpc" {
+                obj["grpc-opts"] = json!({
+                    "grpc-service-name": net_s.get("serviceName").and_then(Value::as_str).unwrap_or("")
+                });
+            }
+            obj
+        }
         "shadowsocks" => json!({
             "name": full.node.name,
             "type": "ss",
@@ -1092,14 +1326,26 @@ fn build_clash_proxy(full: &FullNode, uuid: &str) -> Value {
             "password": uuid,
             "udp": true,
         }),
-        "hysteria" | "hysteria2" => json!({
-            "name": full.node.name,
-            "type": "hysteria2",
-            "server": full.node.host,
-            "port": full.node.port,
-            "password": uuid,
-            "sni": sni,
-        }),
+        "hysteria" | "hysteria2" => {
+            let mut obj = json!({
+                "name": full.node.name,
+                "type": "hysteria2",
+                "server": full.node.host,
+                "port": full.node.port,
+                "password": uuid,
+                "sni": sni,
+            });
+            if let Some(obfs) = ps.get("obfs").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                obj["obfs"] = json!(obfs);
+                if let Some(pw) = ps.get("obfs_password").and_then(Value::as_str) {
+                    obj["obfs-password"] = json!(pw);
+                }
+            }
+            if let Some(ports) = ps.get("ports").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                obj["ports"] = json!(ports);
+            }
+            obj
+        }
         "tuic" => json!({
             "name": full.node.name,
             "type": "tuic",
@@ -1108,7 +1354,7 @@ fn build_clash_proxy(full: &FullNode, uuid: &str) -> Value {
             "uuid": uuid,
             "password": uuid,
             "sni": sni,
-            "congestion-controller": "bbr",
+            "congestion-controller": ps.get("congestion_control").and_then(Value::as_str).unwrap_or("bbr"),
             "alpn": ["h3"],
         }),
         "anytls" => {
@@ -1129,21 +1375,84 @@ fn build_clash_proxy(full: &FullNode, uuid: &str) -> Value {
             }
             obj
         }
-        other => {
+        "trusttunnel" => {
+            let custom_sni = ps
+                .get("custom_sni")
+                .or_else(|| ps.get("hostname"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(sni);
+            json!({
+                "name": full.node.name,
+                "type": "trusttunnel",
+                "server": full.node.host,
+                "port": full.node.port,
+                "username": uuid,
+                "password": uuid,
+                "udp": true,
+                "health-check": true,
+                "sni": custom_sni,
+                "quic": ps.get("upstream_protocol").and_then(Value::as_str) == Some("http3"),
+                "skip-cert-verify": ps.get("cert_type").and_then(Value::as_str).unwrap_or("self-signed") == "self-signed",
+            })
+        }
+        "wireguard" => {
             let mut obj = Map::new();
             obj.insert("name".into(), json!(full.node.name));
-            obj.insert(
-                "type".into(),
-                json!(if other == "gostrelay" { "gost-relay" } else { other }),
-            );
-            obj.insert("server".into(), json!(full.node.host));
-            obj.insert("port".into(), json!(full.node.port));
+            obj.insert("type".into(), json!("wireguard"));
+            obj.insert("udp".into(), json!(true));
             if let Some(opts) = ps.as_object() {
                 for (k, v) in opts {
                     obj.insert(k.clone(), v.clone());
                 }
             }
-            if !obj.contains_key("password") && !obj.contains_key("uuid") {
+            if !obj.contains_key("peers") {
+                obj.entry("server").or_insert_with(|| json!(full.node.host));
+                obj.entry("port").or_insert_with(|| json!(full.node.port));
+                // Normalize single-peer allowed-ips into Mihomo `peers` form (parity with Mihomo\Outbound::adapterOptions).
+                if obj.contains_key("allowed-ips") {
+                    let mut peer = Map::new();
+                    for key in [
+                        "server",
+                        "port",
+                        "public-key",
+                        "pre-shared-key",
+                        "reserved",
+                        "allowed-ips",
+                    ] {
+                        if let Some(v) = obj.remove(key) {
+                            peer.insert(key.into(), v);
+                        }
+                    }
+                    obj.insert("peers".into(), Value::Array(vec![Value::Object(peer)]));
+                }
+            }
+            Value::Object(obj)
+        }
+        other => {
+            let mut obj = Map::new();
+            obj.insert("name".into(), json!(full.node.name));
+            let mihomo_type = match other {
+                "gostrelay" => "gost-relay",
+                _ => other,
+            };
+            obj.insert("type".into(), json!(mihomo_type));
+            if !matches!(other, "tailscale" | "zerotier" | "easytier") {
+                obj.insert("server".into(), json!(full.node.host));
+                obj.insert("port".into(), json!(full.node.port));
+            }
+            if let Some(opts) = ps.as_object() {
+                for (k, v) in opts {
+                    obj.insert(k.clone(), v.clone());
+                }
+            }
+            if !obj.contains_key("password")
+                && !obj.contains_key("uuid")
+                && !obj.contains_key("psk")
+                && !obj.contains_key("key")
+                && !obj.contains_key("private-key")
+                && !matches!(other, "tailscale" | "zerotier" | "easytier")
+            {
                 obj.insert("password".into(), json!(uuid));
             }
             Value::Object(obj)
@@ -1151,19 +1460,98 @@ fn build_clash_proxy(full: &FullNode, uuid: &str) -> Value {
     }
 }
 
+fn build_singbox_ech(tls_s: &Value, node_holds_key: bool) -> Option<Value> {
+    let mode = tls_s.get("ech").and_then(Value::as_str).unwrap_or("");
+    if mode.is_empty() {
+        return None;
+    }
+    if mode == "cloudflare" {
+        return Some(json!({
+            "enabled": true,
+            "query_server_name": "cloudflare-ech.com",
+        }));
+    }
+    if mode != "custom" || !node_holds_key {
+        return None;
+    }
+    let raw = tls_s.get("ech_config").and_then(Value::as_str)?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.contains("-----BEGIN") {
+        let lines: Vec<&str> = raw.lines().collect();
+        return Some(json!({ "enabled": true, "config": lines }));
+    }
+    let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    let mut lines = vec!["-----BEGIN ECH CONFIGS-----".to_owned()];
+    for chunk in compact.as_bytes().chunks(64) {
+        if let Ok(s) = std::str::from_utf8(chunk) {
+            lines.push(s.to_owned());
+        }
+    }
+    lines.push("-----END ECH CONFIGS-----".to_owned());
+    Some(json!({ "enabled": true, "config": lines }))
+}
+
+fn build_singbox_transport(net: &str, net_s: &Value) -> Option<Value> {
+    match net {
+        "ws" => {
+            let mut tr = json!({
+                "type": "ws",
+                "path": net_s.get("path").and_then(Value::as_str).unwrap_or("/"),
+            });
+            if let Some(h) = net_s.get("headers") {
+                tr["headers"] = h.clone();
+            }
+            Some(tr)
+        }
+        "grpc" => Some(json!({
+            "type": "grpc",
+            "service_name": net_s.get("serviceName").and_then(Value::as_str).unwrap_or(""),
+        })),
+        "http" | "h2" => Some(json!({
+            "type": "http",
+            "path": net_s.get("path").and_then(Value::as_str).unwrap_or("/"),
+        })),
+        "httpupgrade" => Some(json!({
+            "type": "httpupgrade",
+            "path": net_s.get("path").and_then(Value::as_str).unwrap_or("/"),
+        })),
+        _ => None,
+    }
+}
+
 fn build_singbox_outbound(full: &FullNode, uuid: &str) -> Option<Value> {
-    let proto = normalize_protocol(&full.node.protocol);
+    let proto = effective_protocol(full);
+    let net = full.network();
+    // Sing-box does not carry xhttp/kcp transports or VLESS custom encryption.
+    if matches!(proto.as_str(), "vless" | "vmess") && matches!(net.as_str(), "xhttp" | "kcp") {
+        return None;
+    }
+    if proto == "vless"
+        && let Some(enc) = full.extra.as_ref().map(|e| e.encryption.as_str())
+        && !enc.is_empty()
+        && enc != "none"
+    {
+        return None;
+    }
     let tls_s = full.tls_settings();
+    let net_s = full.network_settings();
+    let ps = full.protocol_settings();
     let sni = tls_s
         .get("server_name")
+        .or_else(|| tls_s.get("serverName"))
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .unwrap_or(&full.node.host);
-    let tls_block = if full.tls() == 2 {
+    let mut tls_block = if full.tls() == 2 {
         json!({
             "enabled": true,
             "server_name": sni,
-            "utls": { "enabled": true, "fingerprint": "chrome" },
+            "utls": {
+                "enabled": true,
+                "fingerprint": tls_s.get("fingerprint").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("chrome")
+            },
             "reality": {
                 "enabled": true,
                 "public_key": tls_s.get("public_key").and_then(Value::as_str).unwrap_or(""),
@@ -1175,33 +1563,62 @@ fn build_singbox_outbound(full: &FullNode, uuid: &str) -> Option<Value> {
     } else {
         json!({ "enabled": false })
     };
+    let node_holds_key = matches!(proto.as_str(), "vless" | "anytls");
+    if full.tls() == 1
+        && let Some(ech) = build_singbox_ech(&tls_s, node_holds_key)
+    {
+        tls_block["ech"] = ech;
+    }
+    let transport = build_singbox_transport(&net, &net_s);
+
     let out = match proto.as_str() {
-        "vless" => json!({
-            "type": "vless",
-            "tag": full.node.name,
-            "server": full.node.host,
-            "server_port": full.node.port,
-            "uuid": uuid,
-            "tls": tls_block,
-        }),
-        "vmess" => json!({
-            "type": "vmess",
-            "tag": full.node.name,
-            "server": full.node.host,
-            "server_port": full.node.port,
-            "uuid": uuid,
-            "security": "auto",
-            "alter_id": 0,
-            "tls": tls_block,
-        }),
-        "trojan" => json!({
-            "type": "trojan",
-            "tag": full.node.name,
-            "server": full.node.host,
-            "server_port": full.node.port,
-            "password": uuid,
-            "tls": tls_block,
-        }),
+        "vless" => {
+            let mut ob = json!({
+                "type": "vless",
+                "tag": full.node.name,
+                "server": full.node.host,
+                "server_port": full.node.port,
+                "uuid": uuid,
+                "tls": tls_block,
+            });
+            if let Some(flow) = full.extra.as_ref().map(|e| e.flow.as_str()).filter(|s| !s.is_empty()) {
+                ob["flow"] = json!(flow);
+            }
+            if let Some(tr) = transport {
+                ob["transport"] = tr;
+            }
+            ob
+        }
+        "vmess" => {
+            let mut ob = json!({
+                "type": "vmess",
+                "tag": full.node.name,
+                "server": full.node.host,
+                "server_port": full.node.port,
+                "uuid": uuid,
+                "security": "auto",
+                "alter_id": 0,
+                "tls": tls_block,
+            });
+            if let Some(tr) = transport {
+                ob["transport"] = tr;
+            }
+            ob
+        }
+        "trojan" => {
+            let mut ob = json!({
+                "type": "trojan",
+                "tag": full.node.name,
+                "server": full.node.host,
+                "server_port": full.node.port,
+                "password": uuid,
+                "tls": tls_block,
+            });
+            if let Some(tr) = transport {
+                ob["transport"] = tr;
+            }
+            ob
+        }
         "shadowsocks" => json!({
             "type": "shadowsocks",
             "tag": full.node.name,
@@ -1210,14 +1627,23 @@ fn build_singbox_outbound(full: &FullNode, uuid: &str) -> Option<Value> {
             "method": full.extra.as_ref().map(|e| e.cipher.as_str()).filter(|s| !s.is_empty()).unwrap_or("aes-256-gcm"),
             "password": uuid,
         }),
-        "hysteria" | "hysteria2" => json!({
-            "type": "hysteria2",
-            "tag": full.node.name,
-            "server": full.node.host,
-            "server_port": full.node.port,
-            "password": uuid,
-            "tls": { "enabled": true, "server_name": sni },
-        }),
+        "hysteria" | "hysteria2" => {
+            let mut ob = json!({
+                "type": "hysteria2",
+                "tag": full.node.name,
+                "server": full.node.host,
+                "server_port": full.node.port,
+                "password": uuid,
+                "tls": { "enabled": true, "server_name": sni },
+            });
+            if let Some(obfs) = ps.get("obfs").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                ob["obfs"] = json!({
+                    "type": obfs,
+                    "password": ps.get("obfs_password").and_then(Value::as_str).unwrap_or(""),
+                });
+            }
+            ob
+        }
         "tuic" => json!({
             "type": "tuic",
             "tag": full.node.name,
@@ -1225,7 +1651,7 @@ fn build_singbox_outbound(full: &FullNode, uuid: &str) -> Option<Value> {
             "server_port": full.node.port,
             "uuid": uuid,
             "password": uuid,
-            "congestion_control": "bbr",
+            "congestion_control": ps.get("congestion_control").and_then(Value::as_str).unwrap_or("bbr"),
             "tls": { "enabled": true, "server_name": sni, "alpn": ["h3"] },
         }),
         "anytls" => json!({
@@ -1235,6 +1661,32 @@ fn build_singbox_outbound(full: &FullNode, uuid: &str) -> Option<Value> {
             "server_port": full.node.port,
             "password": uuid,
             "tls": tls_block,
+        }),
+        "socks5" => json!({
+            "type": "socks",
+            "tag": full.node.name,
+            "server": full.node.host,
+            "server_port": full.node.port,
+            "username": ps.get("username").and_then(Value::as_str).unwrap_or(uuid),
+            "password": ps.get("password").and_then(Value::as_str).unwrap_or(uuid),
+        }),
+        "http" => json!({
+            "type": "http",
+            "tag": full.node.name,
+            "server": full.node.host,
+            "server_port": full.node.port,
+            "username": ps.get("username").and_then(Value::as_str).unwrap_or(uuid),
+            "password": ps.get("password").and_then(Value::as_str).unwrap_or(uuid),
+            "tls": tls_block,
+        }),
+        "wireguard" => json!({
+            "type": "wireguard",
+            "tag": full.node.name,
+            "server": full.node.host,
+            "server_port": full.node.port,
+            "local_address": [ps.get("ip").and_then(Value::as_str).unwrap_or("10.0.0.2/32")],
+            "private_key": ps.get("private-key").and_then(Value::as_str).unwrap_or(""),
+            "peer_public_key": ps.get("public-key").and_then(Value::as_str).unwrap_or(""),
         }),
         _ => return None,
     };
@@ -1260,8 +1712,19 @@ pub async fn render_subscription(token: &str, flag: Option<&str>, ua: Option<&st
     let mut nodes = available_nodes_for_user(key.user_id, &sub).await?;
     laravel::abort_if(nodes.is_empty(), 404)?;
 
+    let eff = flag
+        .filter(|s| !s.trim().is_empty())
+        .or(ua)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
     let show_info = settings::get_bool("show_info_to_server_enable", false).await?;
-    if show_info && let Some(first) = nodes.first().cloned() {
+    let skip_info_nodes =
+        eff == "raw" || eff.contains("shadowsocks") || eff.contains("sip008") || eff.contains("shadowrocket");
+    if show_info
+        && !skip_info_nodes
+        && let Some(first) = nodes.first().cloned()
+    {
         let rem_gb = ((sub.quota_bytes - sub.used_bytes).max(0) as f64) / (BYTES_PER_GB as f64);
         let mut info_exp = first.clone();
         info_exp.node.name = format!("تاریخ：{}", jalali_date(sub.expires));
@@ -1271,18 +1734,11 @@ pub async fn render_subscription(token: &str, flag: Option<&str>, ua: Option<&st
         nodes.insert(0, info_tr);
     }
 
-    let eff = flag
-        .filter(|s| !s.trim().is_empty())
-        .or(ua)
-        .unwrap_or("")
-        .to_ascii_lowercase();
     let app_name = settings::get_or("app_name", "Irboard").await?;
+    let download = (sub.used_bytes - sub.uploaded).max(0);
     let userinfo = format!(
         "upload={}; download={}; total={}; expire={}",
-        sub.uploaded,
-        (sub.used_bytes - sub.uploaded).max(0),
-        sub.quota_bytes,
-        sub.expires
+        sub.uploaded, download, sub.quota_bytes, sub.expires
     );
 
     let (body, content_type) = if eff == "raw" {
@@ -1292,11 +1748,74 @@ pub async fn render_subscription(token: &str, flag: Option<&str>, ua: Option<&st
             .collect::<Vec<_>>()
             .join("\n");
         (lines, "text/plain; charset=utf-8")
+    } else if eff.contains("shadowsocks") || eff.contains("sip008") {
+        // SIP008 Shadowsocks JSON subscription format (parity with App\Protocols\Shadowsocks).
+        let servers: Vec<Value> = nodes
+            .iter()
+            .filter(|n| effective_protocol(n) == "shadowsocks")
+            .map(|n| {
+                let cipher = n
+                    .extra
+                    .as_ref()
+                    .map(|e| e.cipher.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("aes-256-gcm");
+                json!({
+                    "id": n.node.id.to_string(),
+                    "remarks": n.node.name,
+                    "server": n.node.host,
+                    "server_port": n.node.port,
+                    "password": key.uuid,
+                    "method": cipher,
+                })
+            })
+            .collect();
+        let payload = json!({
+            "version": 1,
+            "bytes_used": sub.used_bytes,
+            "bytes_remaining": (sub.quota_bytes - sub.used_bytes).max(0),
+            "servers": servers,
+        });
+        (
+            serde_json::to_string_pretty(&payload).unwrap_or_default(),
+            "application/json",
+        )
+    } else if eff.contains("shadowrocket") {
+        // Shadowrocket STATUS header + compact VMess + standard URIs (base64).
+        let up_gb = (sub.uploaded as f64) / (BYTES_PER_GB as f64);
+        let down_gb = (download as f64) / (BYTES_PER_GB as f64);
+        let total_gb = (sub.quota_bytes as f64) / (BYTES_PER_GB as f64);
+        let exp_str = if sub.expires > 0 {
+            jalali_date(sub.expires)
+        } else {
+            "Never".into()
+        };
+        let mut raw = format!("STATUS=🚀↑:{up_gb:.2}GB,↓:{down_gb:.2}GB,TOT:{total_gb:.2}GB💡Expires:{exp_str}\r\n");
+        for n in &nodes {
+            if effective_protocol(n) == "vmess" {
+                raw.push_str(&build_shadowrocket_vmess(n, &key.uuid));
+                raw.push_str("\r\n");
+            } else if let Some(uri) = build_uri_line(n, &key.uuid) {
+                raw.push_str(&uri);
+                raw.push_str("\r\n");
+            }
+        }
+        (BASE64_STANDARD.encode(raw), "text/plain; charset=utf-8")
     } else if eff.contains("hiddify") || eff.contains("sing") {
-        let template_path = if eff.contains("hiddify") {
+        let custom_path = if eff.contains("hiddify") {
+            "resources/rules/custom.hiddify.json"
+        } else {
+            "resources/rules/custom.sing-box.json"
+        };
+        let default_path = if eff.contains("hiddify") {
             "resources/rules/default.hiddify.json"
         } else {
             "resources/rules/default.sing-box.json"
+        };
+        let template_path = if Path::new(custom_path).exists() {
+            custom_path
+        } else {
+            default_path
         };
         let mut cfg: Value = if Path::new(template_path).exists() {
             tokio::fs::read_to_string(template_path)
@@ -1332,7 +1851,10 @@ pub async fn render_subscription(token: &str, flag: Option<&str>, ua: Option<&st
         || eff.contains("nyanpasu")
         || eff.contains("stash")
     {
-        let proxies: Vec<Value> = nodes.iter().map(|n| build_clash_proxy(n, &key.uuid)).collect();
+        let proxies: Vec<Value> = nodes
+            .iter()
+            .map(|n| build_clash_proxy(n, &key.uuid, key.user_id))
+            .collect();
         let names: Vec<String> = nodes.iter().map(|n| n.node.name.clone()).collect();
         let mut yaml = String::from("mixed-port: 7890\nallow-lan: false\nmode: rule\nlog-level: info\nproxies:\n");
         for p in &proxies {
@@ -1350,48 +1872,105 @@ pub async fn render_subscription(token: &str, flag: Option<&str>, ua: Option<&st
         (yaml, "text/yaml; charset=utf-8")
     } else if eff.contains("surge") || eff.contains("surfboard") || eff.contains("loon") {
         let mut out = String::from("[Proxy]\n");
+        let mut emitted = Vec::new();
         for n in &nodes {
-            let p = normalize_protocol(&n.node.protocol);
-            match p.as_str() {
-                "trojan" => out.push_str(&format!(
-                    "{} = trojan, {}, {}, password={}, sni={}\n",
-                    n.node.name, n.node.host, n.node.port, key.uuid, n.node.host
+            let p = effective_protocol(n);
+            let tls_s = n.tls_settings();
+            let sni = tls_s
+                .get("server_name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&n.node.host);
+            let line = match p.as_str() {
+                "trojan" => Some(format!(
+                    "{} = trojan, {}, {}, password={}, sni={}",
+                    n.node.name, n.node.host, n.node.port, key.uuid, sni
                 )),
-                "vmess" => out.push_str(&format!(
-                    "{} = vmess, {}, {}, username={}, tls=true, sni={}\n",
-                    n.node.name, n.node.host, n.node.port, key.uuid, n.node.host
+                "vmess" => Some(format!(
+                    "{} = vmess, {}, {}, username={}, tls={}, sni={}",
+                    n.node.name,
+                    n.node.host,
+                    n.node.port,
+                    key.uuid,
+                    n.tls() > 0,
+                    sni
                 )),
-                "shadowsocks" => out.push_str(&format!(
-                    "{} = ss, {}, {}, encrypt-method=aes-256-gcm, password={}\n",
-                    n.node.name, n.node.host, n.node.port, key.uuid
+                "vless" if eff.contains("loon") => Some(format!(
+                    "{} = VLESS, {}, {}, \"{}\", over-tls={}, sni={}",
+                    n.node.name,
+                    n.node.host,
+                    n.node.port,
+                    key.uuid,
+                    n.tls() > 0,
+                    sni
                 )),
-                _ => {}
+                "hysteria" | "hysteria2" => Some(format!(
+                    "{} = hysteria2, {}, {}, password={}, sni={}",
+                    n.node.name, n.node.host, n.node.port, key.uuid, sni
+                )),
+                "shadowsocks" => Some(format!(
+                    "{} = ss, {}, {}, encrypt-method={}, password={}",
+                    n.node.name,
+                    n.node.host,
+                    n.node.port,
+                    n.extra
+                        .as_ref()
+                        .map(|e| e.cipher.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("aes-256-gcm"),
+                    key.uuid
+                )),
+                _ => None,
+            };
+            if let Some(l) = line {
+                out.push_str(&l);
+                out.push('\n');
+                emitted.push(n.node.name.clone());
             }
         }
         out.push_str("\n[Proxy Group]\nPROXY = select");
-        for n in &nodes {
-            out.push_str(&format!(", {}", n.node.name));
+        for name in &emitted {
+            out.push_str(&format!(", {name}"));
         }
         out.push_str("\n\n[Rule]\nFINAL,PROXY\n");
         (out, "text/plain; charset=utf-8")
     } else if eff.contains("quantumult") {
         let mut out = String::new();
         for n in &nodes {
-            let p = normalize_protocol(&n.node.protocol);
-            if p == "trojan" {
-                out.push_str(&format!(
+            let p = effective_protocol(n);
+            let tls_s = n.tls_settings();
+            let sni = tls_s
+                .get("server_name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&n.node.host);
+            match p.as_str() {
+                "trojan" => out.push_str(&format!(
                     "trojan={}:{}, password={}, over-tls=true, tls-host={}, tag={}\n",
-                    n.node.host, n.node.port, key.uuid, n.node.host, n.node.name
-                ));
-            } else if p == "vmess" {
-                out.push_str(&format!(
+                    n.node.host, n.node.port, key.uuid, sni, n.node.name
+                )),
+                "vmess" => out.push_str(&format!(
                     "vmess={}:{}, method=chacha20-poly1305, password={}, obfs=over-tls, obfs-host={}, tag={}\n",
-                    n.node.host, n.node.port, key.uuid, n.node.host, n.node.name
-                ));
+                    n.node.host, n.node.port, key.uuid, sni, n.node.name
+                )),
+                "shadowsocks" => out.push_str(&format!(
+                    "shadowsocks={}:{}, method={}, password={}, tag={}\n",
+                    n.node.host,
+                    n.node.port,
+                    n.extra
+                        .as_ref()
+                        .map(|e| e.cipher.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("aes-256-gcm"),
+                    key.uuid,
+                    n.node.name
+                )),
+                _ => {}
             }
         }
         (out, "text/plain; charset=utf-8")
     } else {
+        // Covers v2RayTun, V2rayNG, V2rayN, SagerNet, Passwall, SSRPlus, General.
         let lines = nodes
             .iter()
             .filter_map(|n| build_uri_line(n, &key.uuid))
@@ -1406,7 +1985,17 @@ pub async fn render_subscription(token: &str, flag: Option<&str>, ua: Option<&st
         .with_header("Cache-Control", "private, no-store")
         .with_header("Subscription-Userinfo", userinfo)
         .with_header("profile-update-interval", "24")
-        .with_header("Profile-Title", format!("base64:{}", BASE64_STANDARD.encode(&app_name)));
+        .with_header("Profile-Title", format!("base64:{}", BASE64_STANDARD.encode(&app_name)))
+        .with_header("Content-Disposition", format!("attachment; filename=\"{app_name}\""));
+    if eff.contains("v2raytun") {
+        let announce = settings::get_or("v2raytun_announce", "").await?;
+        if !announce.trim().is_empty() {
+            resp = resp.with_header(
+                "announce",
+                format!("base64:{}", BASE64_STANDARD.encode(announce.trim())),
+            );
+        }
+    }
     if !app_url.is_empty() {
         resp = resp.with_header(
             "dm-config-url",

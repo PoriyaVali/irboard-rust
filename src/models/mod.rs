@@ -25,6 +25,6 @@ pub use network::{
     UserGroupUsage,
 };
 pub use node::{AccessKey, Node, TrafficLog, TrafficReport};
-pub use platform::{BotChannel, BotText, DailyStat, MirrorExport, ResellerLog, TelegramLinkCode};
+pub use platform::{BotChannel, BotText, DailyStat, MirrorExport, ResellerLog, TelegramBotState, TelegramLinkCode};
 pub use support::{Administrator, Ticket, TicketMessage};
 pub use user::{User, UserFactory};
