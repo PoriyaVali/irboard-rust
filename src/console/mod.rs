@@ -1,1 +1,1 @@
-//! Application console commands and scheduled tasks.
+mod admin;

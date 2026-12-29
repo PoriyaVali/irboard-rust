@@ -1,51 +1,112 @@
-import { Head } from '@inertiajs/react';
+import { Form, Head, Link } from '@inertiajs/react';
+import { Brand } from '../Panel';
 
-import { useState } from 'react';
-
-interface Props {
-    name: string;
-    laravelVersion: string;
-}
-
-export default function Welcome({ name, laravelVersion }: Props) {
-    const [status, setStatus] = useState('');
-    async function checkHealth() {
-        setStatus('در حال بررسی…');
-        try {
-            const result = await fetch('/up', { cache: 'no-store', signal: AbortSignal.timeout(5000) });
-            setStatus(result.ok ? 'سرور در دسترس است.' : 'سرور خطا برگرداند.');
-        } catch {
-            setStatus('ارتباط با سرور برقرار نشد.');
-        }
-    }
-
+export default function Welcome({ registering }: { registering: boolean }) {
+    const title = registering ? 'ایجاد حساب' : 'ورود به حساب';
     return (
-        <>
-            <Head title={name} />
-            <main className="grid min-h-dvh place-items-center bg-[#f3f6ef] px-6 text-[#103732]">
-                <section className="w-full max-w-md">
-                    <div className="flex items-center gap-3">
-                        <img src="/favicon.svg" width="48" height="48" alt="" />
-                        <h1 className="text-3xl font-bold">ایربورد</h1>
+        <main className="gate">
+            <Head title={title} />
+            <div className="gatebox">
+                <aside>
+                    <Brand />
+                    <svg aria-hidden="true" viewBox="0 0 400 320" fill="none">
+                        <defs>
+                            <linearGradient id="glow" x2="1" y2="1">
+                                <stop stopColor="#b7facb" />
+                                <stop offset="1" stopColor="#40c098" />
+                            </linearGradient>
+                        </defs>
+                        {Array.from({ length: 14 }, (_, i) => (
+                            <rect
+                                key={i}
+                                x={65 + i * 5}
+                                y={35 + i * 2}
+                                width={226 - i * 6}
+                                height={226 - i * 6}
+                                rx={55 - i * 2}
+                                transform={`rotate(${i * 6 - 28} 200 160)`}
+                                stroke="url(#glow)"
+                                strokeWidth="1.5"
+                            />
+                        ))}
+                        <circle cx="280" cy="65" r="9" fill="#cafa90" />
+                    </svg>
+                    <div>
+                        <strong>مرکز پشتیبانی ایربورد</strong>
+                        <p>درخواست‌های خود را ثبت کنید و پاسخ‌ها را در حساب‌تان ببینید.</p>
                     </div>
-                    <p className="mt-8 text-lg leading-9">نسخهٔ جدید پنل در حال ساخت است.</p>
-                    <footer className="mt-8 flex flex-wrap items-center justify-between gap-4 border-t border-[#103732]/15 pt-5 text-sm">
-                        <button
-                            type="button"
-                            className="cursor-pointer underline underline-offset-4"
-                            onClick={() => void checkHealth()}
-                        >
-                            بررسی سلامت سرور
-                        </button>
-                        <span dir="ltr" className="font-mono text-xs">
-                            Laravel for Rust {laravelVersion}
-                        </span>
-                    </footer>
-                    <p role="status" className="mt-3 min-h-6 text-sm">
-                        {status}
+                </aside>
+                <section>
+                    <h1>{title}</h1>
+                    <p>
+                        {registering ? 'حساب دارید؟ ' : 'هنوز حساب ندارید؟ '}
+                        <Link href={registering ? '/' : '/register'}>{registering ? 'وارد شوید' : 'ثبت‌نام کنید'}</Link>
                     </p>
+                    <Form
+                        key={title}
+                        action={registering ? '/register' : '/login'}
+                        method="post"
+                        resetOnError={['password', 'password_confirmation']}
+                    >
+                        {({ processing, errors }) => (
+                            <>
+                                {registering && (
+                                    <label>
+                                        نام
+                                        <input name="name" autoComplete="name" required maxLength={80} />
+                                    </label>
+                                )}
+                                <label>
+                                    ایمیل
+                                    <input
+                                        name="email"
+                                        type="email"
+                                        dir="ltr"
+                                        placeholder="you@example.com"
+                                        autoComplete="email"
+                                        required
+                                        maxLength={254}
+                                    />
+                                </label>
+                                <label>
+                                    رمز عبور
+                                    <input
+                                        name="password"
+                                        dir="ltr"
+                                        type="password"
+                                        minLength={registering ? 8 : 1}
+                                        placeholder={registering ? 'حداقل ۸ نویسه' : ''}
+                                        autoComplete={registering ? 'new-password' : 'current-password'}
+                                        required
+                                    />
+                                </label>
+                                {registering && (
+                                    <label>
+                                        تکرار رمز عبور
+                                        <input
+                                            name="password_confirmation"
+                                            type="password"
+                                            dir="ltr"
+                                            autoComplete="new-password"
+                                            required
+                                        />
+                                    </label>
+                                )}
+                                {Object.keys(errors).length > 0 && (
+                                    <small role="alert">
+                                        {registering
+                                            ? errors.password
+                                                ? 'رمز عبور و تکرار آن را بررسی کنید.'
+                                                : 'نام و ایمیل را بررسی کنید. ممکن است ایمیل قبلاً ثبت شده باشد.'
+                                            : 'ورود انجام نشد. ایمیل و رمز عبور را بررسی کنید یا کمی بعد دوباره تلاش کنید.'}
+                                    </small>
+                                )}
+                                <button disabled={processing}>{processing ? 'لطفاً صبر کنید…' : title}</button>
+                            </>
+                        )}
+                    </Form>
                 </section>
-            </main>
-        </>
+            </div>
+        </main>
     );
 }
