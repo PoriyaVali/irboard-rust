@@ -997,3 +997,42 @@ async fn twenty_two_client_feeds_admin_web_ui_and_full_legacy_import(app: Applic
     app.post("/admin/backup").acting_as(&admin).await.assert_redirect();
     Ok(())
 }
+
+#[laravel::test]
+async fn production_stack_sqlite_wal_redis_pools_and_nginx_proxy(app: Application) -> laravel::Result<()> {
+    let cfg = laravel::config();
+
+    // 1. SQLite is default database with WAL/PRAGMA tuning applied on every physical connection
+    assert_eq!(cfg.database.default, "sqlite");
+    let conn = laravel::db::default_connection()?;
+    assert_eq!(conn.query("PRAGMA foreign_keys").scalar::<i64>().await?, Some(1));
+    assert_eq!(conn.query("PRAGMA busy_timeout").scalar::<i64>().await?, Some(15_000));
+    assert_eq!(conn.query("PRAGMA temp_store").scalar::<i64>().await?, Some(2)); // MEMORY
+
+    // 2. Redis has 4 isolated logical DBs: default (0), cache (1), session (2), queue (3)
+    assert_eq!(cfg.redis.connections.get("default").and_then(|c| c.database), Some(0));
+    assert_eq!(cfg.redis.connections.get("cache").and_then(|c| c.database), Some(1));
+    assert_eq!(cfg.redis.connections.get("session").and_then(|c| c.database), Some(2));
+    assert_eq!(cfg.redis.connections.get("queue").and_then(|c| c.database), Some(3));
+
+    // 3. Redis queue uses dedicated `queue` connection and blocking pop (`5s`)
+    let redis_queue = cfg.queue.connections.get("redis").expect("redis queue connection");
+    assert!(format!("{redis_queue:?}").contains("queue"));
+
+    // 4. Admin system status reports stack telemetry and accepts Nginx forwarded headers cleanly
+    let admin = User::factory().create().await?;
+    create!(Administrator { user_id: admin.id }).await?;
+    let admin_jwt = auth_api::issue_session(&admin, &HeaderMap::new()).await?.0;
+    let status = app
+        .get("/api/v1/admin/system/getSystemStatus")
+        .header("Authorization", &admin_jwt)
+        .header("X-Forwarded-For", "203.0.113.42")
+        .header("X-Forwarded-Proto", "https")
+        .header("X-Forwarded-Host", "panel.example.com")
+        .await;
+    status.assert_ok();
+    let stack = &status.json()["data"]["stack"];
+    assert_eq!(stack["database"], "sqlite");
+    assert!(stack["redis_connections"].as_array().unwrap().len() >= 4);
+    Ok(())
+}

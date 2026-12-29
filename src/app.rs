@@ -22,6 +22,19 @@ pub fn configure() -> ApplicationBuilder {
                 .health("/up");
         })
         .with_middleware(|middleware, _| {
+            let trusted = std::env::var("TRUSTED_PROXIES").unwrap_or_else(|_| "127.0.0.1,::1".to_owned());
+            let entries: Vec<&str> = trusted.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+            if !entries.is_empty()
+                && let Err(err) = middleware.try_trust_proxies(entries)
+            {
+                tracing::warn!("invalid TRUSTED_PROXIES entry ignored: {err}");
+            }
+            middleware.trust_forwarded_headers([
+                "X-Forwarded-For",
+                "X-Forwarded-Proto",
+                "X-Forwarded-Host",
+                "X-Forwarded-Port",
+            ]);
             middleware.prepend(SecurePathRewrite);
             middleware.web(|web| {
                 web.append(inertia::middleware(HandleInertiaRequests));

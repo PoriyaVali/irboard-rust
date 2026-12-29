@@ -24,5 +24,6 @@ Thumbs.db
 *.key
 .env.*
 !.env.example
+!.env.production.example
 
 __pycache__/

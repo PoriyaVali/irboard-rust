@@ -1,0 +1,31 @@
+[Unit]
+Description=Irboard Rust Web & API Server (Laravel Rust)
+After=network-online.target redis-server.service
+Wants=network-online.target redis-server.service
+
+[Service]
+Type=simple
+User=irboard
+Group=irboard
+WorkingDirectory=/opt/irboard
+EnvironmentFile=/opt/irboard/.env
+ExecStart=/opt/irboard/irboard-rust serve
+Restart=always
+RestartSec=3
+TimeoutStopSec=25
+KillSignal=SIGTERM
+LimitNOFILE=65535
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/irboard/database /opt/irboard/storage
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=irboard-web
+
+[Install]
+WantedBy=multi-user.target

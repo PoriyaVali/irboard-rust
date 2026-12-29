@@ -1,0 +1,30 @@
+[Unit]
+Description=Irboard Rust Redis Queue Worker
+After=network-online.target redis-server.service irboard-web.service
+Wants=network-online.target redis-server.service
+
+[Service]
+Type=simple
+User=irboard
+Group=irboard
+WorkingDirectory=/opt/irboard
+EnvironmentFile=/opt/irboard/.env
+ExecStart=/opt/irboard/irboard-rust queue:work redis --queue high,default --concurrency 4 --sleep 1
+Restart=always
+RestartSec=3
+TimeoutStopSec=30
+KillSignal=SIGTERM
+LimitNOFILE=65535
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/irboard/database /opt/irboard/storage
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=irboard-queue
+
+[Install]
+WantedBy=multi-user.target

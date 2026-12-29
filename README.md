@@ -98,9 +98,47 @@ cargo run --locked -- irboard:import irboard-export.json
 
 زمان‌بند داخلی (`src/app.rs`) تمام وظایف دوره‌ای شامل `reserved:activate`، `orders:expire`، `renewal:check`، `exchange:sync`، `payment:check-pending`، `payment:health`، `traffic:reset`، `remind:send`، `server:check`، `ticket:check`، `music:clean`، `backup:send`، `mirror:build` و `stats:aggregate` را به‌صورت خودکار اجرا می‌کند.
 
+## معماری استقرار تولیدی (Laravel Rust + SQLite + Redis + Nginx)
+
+پشتهٔ تولیدی به‌صورت پیش‌فرض و کامل برای ترکیب زیر پیکربندی شده است:
+
+| لایه | فناوری | پیکربندی |
+| --- | --- | --- |
+| **Backend** | Laravel Rust (`0.7`) | باینری بومی `irboard-rust` (پشتیبانی `database-sqlite` + `redis` در `Cargo.toml`) |
+| **Database** | SQLite (WAL) | تنظیم‌شده با `WAL`، `synchronous=NORMAL`، `busy_timeout=15000`، `foreign_keys=ON` و کش حافظهٔ ۳۲ مگابایتی در `src/config/database.rs` |
+| **Cache** | Redis (DB `1` + قفل در DB `0`) | `CACHE_STORE=redis` و `REDIS_CACHE_CONNECTION=cache` |
+| **Session** | Redis (DB `2`) | `SESSION_DRIVER=redis` و `SESSION_CONNECTION=session` (جدا از کش؛ `cache:clear` نشست کاربران را پاک نمی‌کند) |
+| **Queue** | Redis (DB `3`) | `QUEUE_CONNECTION=redis`، `REDIS_QUEUE_CONNECTION=queue` با `block_for=5s` و کارگر `queue:work redis` |
+| **Web Server** | Nginx | پروکسی معکوس HTTPS/HTTP2 (`deploy/nginx/irboard.conf`)، سرو مستقیم فایل‌های `/build/`، پشتیبانی WebSocket و اعتماد به هدرهای `X-Forwarded-*` از `TRUSTED_PROXIES` |
+
+### استقرار روی سرور لینوکس (Ubuntu / Debian با Nginx + Redis + systemd)
+
+```bash
+npm ci && npm run build
+cargo build --release --locked
+sudo DOMAIN=panel.example.com bash scripts/setup_production.sh
+```
+
+سپس گواهی TLS را صادر کرده و Nginx را بازخوانی کنید:
+
+```bash
+sudo certbot --nginx -d panel.example.com
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+فایل‌های سرویس آماده در `deploy/systemd/` (`irboard-web.service`، `irboard-queue.service` و `irboard-schedule.service`)، تنظیمات Nginx در `deploy/nginx/irboard.conf` و تنظیمات Redis در `deploy/redis/redis-irboard.conf` قرار دارند.
+
+### استقرار با Docker Compose (Nginx + Redis + App + Queue + Scheduler)
+
+```bash
+cp -n .env.production.example .env
+# APP_KEY را تولید یا تنظیم کنید (مثلاً: docker compose run --rm app key:generate)
+docker compose up -d --build
+```
+
 ## اجرای محلی
 
-به Rust نسخهٔ ۱٫۹۹ یا بالاتر و Node.js نسخهٔ ۲۲/۲۴ نیاز دارید. PHP و سرویس دیتابیس جداگانه لازم نیستند.
+به Rust نسخهٔ ۱٫۹۹ یا بالاتر، Node.js نسخهٔ ۲۲/۲۴ و یک سرویس Redis محلی نیاز دارید (یا برای تست سریع بدون Redis می‌توانید در `.env` مقادیر `CACHE_STORE=database`، `SESSION_DRIVER=database` و `QUEUE_CONNECTION=database` قرار دهید).
 
 ```bash
 cp -n .env.example .env
@@ -108,7 +146,14 @@ npm ci
 npm run build
 cargo run --locked -- key:generate
 cargo run --locked -- migrate
-cargo run --locked
+cargo run --locked -- serve
+```
+
+در پنجره‌های جداگانه برای صف و زمان‌بند Redis:
+
+```bash
+cargo run --locked -- queue:work redis --queue high,default --concurrency 4 --sleep 1
+cargo run --locked -- schedule:work
 ```
 
 صفحهٔ اصلی در [آدرس محلی](http://localhost:8000) باز می‌شود. مسیر `/up` سلامت سرویس و `/api/version` نسخهٔ فریم‌ورک را نشان می‌دهد.
@@ -117,16 +162,18 @@ cargo run --locked
 
 | مسیر | کاربرد |
 | --- | --- |
-| `src/app.rs` | راه‌اندازی لاراول، احراز هویت، مسیریابی، زمان‌بند کامل و میان‌افزارها (از جمله `SecurePathRewrite`) |
-| `src/config/` | تنظیمات برنامه و اتصال SQLite |
-| `src/routes/` | مسیرهای وب و API (بیش از ۳۶۰ مسیر V1/V2 و Inertia) |
+| `src/app.rs` | راه‌اندازی لاراول، اعتماد به پروکسی Nginx (`TRUSTED_PROXIES`)، احراز هویت، مسیریابی، زمان‌بند کامل و میان‌افزارها (`SecurePathRewrite`) |
+| `src/config/` | تنظیمات CORS، SQLite (WAL + PRAGMA)، Redis (۴ دیتابیس مجزا برای قفل/کش/نشست/صف) و صف Redis (`block_for`) |
+| `src/routes/` | مسیرهای وب و API (بیش از ۳۵۰ مسیر V1/V2 و Inertia) |
 | `src/http/handlers/` | پردازشگرهای وب (Inertia) و API (مهمان، کاربر، نماینده، آینه، نود و مدیر) |
 | `src/http/middleware/` | میان‌افزارهای سفارشی شامل `SecurePathRewrite` |
 | `src/services/` | منطق کسب‌وکار (تنظیمات، احراز هویت، دستگاه، ۲۵ پروتکل و ۲۲ فید کلاینت، تجارت و `PaymentProxy`، محتوا/AI، پارسرهای بومی `media_meta`، تلگرام/آینه/مهاجرت) |
 | `src/console/` | فرمان‌های CLI و ابزار مهاجرت از PHP |
 | `src/models/` | مدل‌های ORM |
 | `database/migrations/` | مهاجرت‌های ساختار دیتابیس (SQLite) |
-| `scripts/` | اسکریپت خروجی‌گیری از MariaDB/MySQL نسخهٔ PHP (`export_php_irboard.py`) |
+| `deploy/` | تنظیمات آمادهٔ تولید برای Nginx (`deploy/nginx/`)، Redis (`deploy/redis/`) و systemd (`deploy/systemd/`) |
+| `Dockerfile` و `docker-compose.yml` | کانتینرسازی کامل پشتهٔ Laravel Rust + SQLite + Redis + Nginx |
+| `scripts/` | اسکریپت خروجی‌گیری از MariaDB/MySQL (`export_php_irboard.py`) و نصب تولیدی (`setup_production.sh`) |
 | `resources/` | صفحات React/Inertia، CSS و قالب‌های کلاینت (`resources/rules/`) |
 | `tests/` | تست‌های یکپارچهٔ لاراول با SQLite در حافظه و HTTP Fake آفلاین |
 

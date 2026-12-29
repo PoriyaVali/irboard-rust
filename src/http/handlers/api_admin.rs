@@ -2528,6 +2528,23 @@ pub async fn system_status(
     UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
 ) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
+    let cfg = laravel::config();
+    let session_driver = format!("{:?}", cfg.session.driver).to_ascii_lowercase();
+    let uses_redis = cfg.cache.default == "redis" || session_driver == "redis" || cfg.queue.default == "redis";
+    let redis_ok = if uses_redis {
+        let ping = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let Ok(mut conn) = laravel::redis::default_connection() else {
+                return false;
+            };
+            let res: Result<String, _> = laravel::redis::client::cmd("PING").query_async(&mut conn).await;
+            res.is_ok_and(|pong| pong.eq_ignore_ascii_case("PONG"))
+        })
+        .await;
+        Some(ping.unwrap_or(false))
+    } else {
+        None
+    };
+    let redis_connections: Vec<&str> = cfg.redis.connections.keys().map(String::as_str).collect();
     Ok(Json(json!({
         "data": {
             "schedule": true,
@@ -2535,6 +2552,14 @@ pub async fn system_status(
             "engine": "laravel-rust",
             "version": laravel::VERSION,
             "time": laravel::now().timestamp().as_second(),
+            "stack": {
+                "database": cfg.database.default,
+                "cache": cfg.cache.default,
+                "session": session_driver,
+                "queue": cfg.queue.default,
+                "redis_connections": redis_connections,
+                "redis_ok": redis_ok,
+            },
         }
     })))
 }

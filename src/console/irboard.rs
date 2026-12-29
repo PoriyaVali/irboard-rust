@@ -133,9 +133,15 @@ async fn status(console: &mut Console) -> laravel::Result<()> {
     let nodes = Node::query().get().await?.len();
     let keys = AccessKey::query().get().await?.len();
     let overview = platform::stat_overview().await?;
+    let cfg = laravel::config();
     console.line(format!(
-        "users={users} plans={plans} nodes={nodes} access_keys={keys} active_subs={} open_tickets={}",
-        overview["active_subscriptions"], overview["open_tickets"]
+        "users={users} plans={plans} nodes={nodes} access_keys={keys} active_subs={} open_tickets={} db={} cache={} session={:?} queue={}",
+        overview["active_subscriptions"],
+        overview["open_tickets"],
+        cfg.database.default,
+        cfg.cache.default,
+        cfg.session.driver,
+        cfg.queue.default,
     ));
     Ok(())
 }

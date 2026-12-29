@@ -1,0 +1,117 @@
+# Full Production Stack:
+#   Backend:    Laravel Rust (`app`, `queue`, `scheduler`)
+#   Database:   SQLite (shared persistent volume `irboard_db` in WAL mode)
+#   Cache:      Redis DB 1 (`CACHE_STORE=redis`)
+#   Session:    Redis DB 2 (`SESSION_DRIVER=redis`)
+#   Queue:      Redis DB 3 (`QUEUE_CONNECTION=redis`)
+#   Web Server: Nginx reverse proxy (`nginx`) serving static `/build/` + proxying to `app:8000`
+
+x-app-common: &app-common
+    build:
+        context: .
+        dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file:
+        - .env
+    environment:
+        APP_ENV: production
+        SERVER_HOST: 0.0.0.0
+        SERVER_PORT: 8000
+        TRUSTED_PROXIES: 127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16
+        DB_CONNECTION: sqlite
+        DATABASE_URL: sqlite://database/irboard.sqlite?mode=rwc
+        REDIS_URL: redis://redis:6379
+        REDIS_DB: 0
+        REDIS_CACHE_DB: 1
+        REDIS_SESSION_DB: 2
+        REDIS_QUEUE_DB: 3
+        CACHE_STORE: redis
+        REDIS_CACHE_CONNECTION: cache
+        REDIS_CACHE_LOCK_CONNECTION: default
+        SESSION_DRIVER: redis
+        SESSION_CONNECTION: session
+        QUEUE_CONNECTION: redis
+        REDIS_QUEUE_CONNECTION: queue
+        REDIS_QUEUE: default
+    depends_on:
+        redis:
+            condition: service_healthy
+    volumes:
+        - irboard_db:/app/database
+        - irboard_storage:/app/storage
+        - irboard_public:/app/public
+
+services:
+    redis:
+        image: redis:7-alpine
+        restart: unless-stopped
+        command:
+            - redis-server
+            - /usr/local/etc/redis/redis.conf
+            - --bind
+            - 0.0.0.0
+            - --protected-mode
+            - 'no'
+        volumes:
+            - ./deploy/redis/redis-irboard.conf:/usr/local/etc/redis/redis.conf:ro
+            - irboard_redis:/data
+        healthcheck:
+            test: ['CMD', 'redis-cli', 'ping']
+            interval: 10s
+            timeout: 3s
+            retries: 5
+
+    migrate:
+        <<: *app-common
+        restart: 'no'
+        command: ['migrate']
+
+    app:
+        <<: *app-common
+        command: ['serve']
+        depends_on:
+            redis:
+                condition: service_healthy
+            migrate:
+                condition: service_completed_successfully
+        healthcheck:
+            test: ['CMD', 'curl', '-fsS', 'http://127.0.0.1:8000/up']
+            interval: 15s
+            timeout: 5s
+            retries: 5
+
+    queue:
+        <<: *app-common
+        command: ['queue:work', 'redis', '--queue', 'high,default', '--concurrency', '4', '--sleep', '1']
+        depends_on:
+            redis:
+                condition: service_healthy
+            migrate:
+                condition: service_completed_successfully
+
+    scheduler:
+        <<: *app-common
+        command: ['schedule:work']
+        depends_on:
+            redis:
+                condition: service_healthy
+            migrate:
+                condition: service_completed_successfully
+
+    nginx:
+        image: nginx:1.27-alpine
+        restart: unless-stopped
+        ports:
+            - '${NGINX_HTTP_PORT:-80}:80'
+        depends_on:
+            app:
+                condition: service_healthy
+        volumes:
+            - ./deploy/nginx/irboard-docker.conf:/etc/nginx/conf.d/default.conf:ro
+            - irboard_public:/var/www/public:ro
+
+volumes:
+    irboard_db:
+    irboard_storage:
+    irboard_redis:
+    irboard_public:
