@@ -1,4 +1,4 @@
-import { Head, Link } from '@inertiajs/react';
+import { Head, Link, usePage } from '@inertiajs/react';
 import type { ReactNode } from 'react';
 
 export interface Ticket {
@@ -10,6 +10,22 @@ export interface Ticket {
 }
 export const priority = ['کم', 'عادی', 'فوری'];
 export const number = (id: number) => id.toLocaleString('fa-IR', { useGrouping: false });
+export const money = (n: number) => n.toLocaleString('fa-IR') + ' ریال';
+export const formatBytes = (bytes: number) => {
+    if (!bytes || bytes <= 0) return '۰ بایت';
+    const gib = bytes / 1073741824;
+    if (gib >= 1) return gib.toLocaleString('fa-IR', { maximumFractionDigits: 2 }) + ' GiB';
+    const mib = bytes / 1048576;
+    if (mib >= 1) return mib.toLocaleString('fa-IR', { maximumFractionDigits: 1 }) + ' MiB';
+    return bytes.toLocaleString('fa-IR') + ' بایت';
+};
+
+interface SharedProps {
+    status?: string | null;
+    nav_admin?: boolean;
+    nav_staff?: boolean;
+    [key: string]: unknown;
+}
 
 export function Brand() {
     return (
@@ -21,6 +37,11 @@ export function Brand() {
 }
 
 export function Panel({ title, children }: { title: string; children: ReactNode }) {
+    const { props } = usePage<SharedProps>();
+    const isAdmin = Boolean(props.nav_admin);
+    const isStaff = Boolean(props.nav_staff) || isAdmin;
+    const status = typeof props.status === 'string' && props.status ? props.status : null;
+
     return (
         <>
             <Head title={title} />
@@ -31,12 +52,24 @@ export function Panel({ title, children }: { title: string; children: ReactNode 
                     </Link>
                     <Link href="/dashboard">پشتیبانی</Link>
                     <Link href="/shop">اشتراک و کیف پول</Link>
+                    <Link href="/store">فروشگاه و رسانه</Link>
+                    <Link href="/invites">دعوت و وفاداری</Link>
+                    <Link href="/account">حساب و آموزش</Link>
+                    {isStaff && <Link href="/reseller">نمایندگی</Link>}
+                    {isAdmin && <Link href="/admin">مدیریت کل</Link>}
                     <Link href="/logout" method="post" as="button" className="quiet">
                         خروج از حساب
                     </Link>
                 </nav>
             </header>
-            <main className="panel">{children}</main>
+            <main className="panel">
+                {status && (
+                    <div className="flash" role="status">
+                        {status}
+                    </div>
+                )}
+                {children}
+            </main>
         </>
     );
 }

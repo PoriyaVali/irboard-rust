@@ -1,13 +1,328 @@
-use crate::http::handlers::node;
+use crate::http::handlers::{api_admin, api_guest, api_staff_mirror, api_user, node};
+use laravel::http::middleware::LimitBody;
 use laravel::prelude::*;
 use serde_json::json;
 
 pub fn routes(route: &mut Router) {
+    route.get("/version", async || Json(json!({ "laravel": laravel::VERSION })));
+    route.get("/test", api_guest::api_test);
+    route.get("/v1/test", api_guest::api_test);
+
+    // Client & Subscription Feeds
     route.get("/v1/client/subscribe", node::subscribe);
+    route.get("/v1/client/app/getConfig", node::subscribe);
+    route.get("/v1/client/app/getVersion", node::app_version);
+
+    // Node Backend APIs (V2bX / UniProxy V1 + V2)
     for prefix in ["UniProxy", "uniProxy"] {
         route.get(&format!("/v1/server/{prefix}/config"), node::config);
         route.get(&format!("/v1/server/{prefix}/user"), node::users);
-        route.post(&format!("/v1/server/{prefix}/push"), node::push);
+        route.get(&format!("/v1/server/{prefix}/alivelist"), node::alivelist);
+        route
+            .post(&format!("/v1/server/{prefix}/push"), node::push)
+            .middleware(LimitBody::bytes(4 * 1024 * 1024));
+        route
+            .post(&format!("/v1/server/{prefix}/status"), node::status)
+            .middleware(LimitBody::bytes(1024 * 1024));
+        route
+            .post(&format!("/v1/server/{prefix}/alive"), node::alive)
+            .middleware(LimitBody::bytes(4 * 1024 * 1024));
     }
-    route.get("/version", async || Json(json!({ "laravel": laravel::VERSION })));
+    route.get("/v2/server/config", node::config);
+    route.post("/v2/server/config", node::config);
+
+    // Guest APIs
+    route.get("/v1/guest/comm/config", api_guest::guest_config);
+    route.get("/v1/guest/comm/appConfig", api_guest::app_config);
+    route.get("/v1/guest/exchange-rate", api_guest::exchange_rate);
+    route.post("/v1/guest/telegram/webhook", api_guest::telegram_webhook);
+    route.get("/v1/guest/telegram/auth", api_guest::telegram_sso_auth);
+    route.get("/v1/guest/payment/notify/{method}/{uuid}", api_guest::payment_notify);
+    route.post("/v1/guest/payment/notify/{method}/{uuid}", api_guest::payment_notify);
+
+    // Passport Auth APIs
+    route.post("/v1/passport/auth/register", api_guest::passport_register);
+    route.post("/v1/passport/auth/login", api_guest::passport_login);
+    route.get("/v1/passport/auth/token2Login", api_guest::passport_token2login);
+    route.post("/v1/passport/auth/forget", api_guest::passport_forget);
+    route.post(
+        "/v1/passport/auth/getQuickLoginUrl",
+        api_guest::passport_quick_login_url,
+    );
+    route.get("/v1/passport/auth/google/url", api_guest::google_auth_url);
+    route.get("/v1/passport/auth/google/callback", api_guest::google_auth_callback);
+    route.post("/v1/passport/auth/google/callback", api_guest::google_auth_callback);
+    route.post(
+        "/v1/passport/comm/sendEmailVerify",
+        api_guest::passport_send_email_verify,
+    );
+    route.post("/v1/passport/comm/pv", api_guest::passport_pv);
+
+    // Public User Utility Routes
+    route.post("/v1/user/email-by-token", api_guest::email_by_token);
+    route.get("/v1/user/wallet/options", api_guest::wallet_options);
+
+    // Authenticated User APIs
+    route.get("/v1/user/info", api_user::info);
+    route.get("/v1/user/checkLogin", api_user::check_login);
+    route.post("/v1/user/changePassword", api_user::change_password);
+    route.post("/v1/user/update", api_user::update_prefs);
+    route.get("/v1/user/getSubscribe", api_user::get_subscribe);
+    route.get("/v1/user/resetSecurity", api_user::reset_security);
+    route.get("/v1/user/unbindTelegram", api_user::unbind_telegram);
+    route.get("/v1/user/getStat", api_user::get_stat);
+    route.post("/v1/user/newPeriod", api_user::new_period);
+    route.post("/v1/user/getQuickLoginUrl", api_guest::passport_quick_login_url);
+    route.get("/v1/user/getActiveSession", api_user::active_sessions);
+    route.post("/v1/user/removeActiveSession", api_user::remove_active_session);
+    route.post("/v1/user/logout", api_user::user_logout);
+    route.post("/v1/user/transfer", api_user::transfer_commission);
+    route.post("/v1/user/redeemgiftcard", api_user::redeem_giftcard);
+    route.get("/v1/user/reserved", api_user::reserved_plans);
+    route.get("/v1/user/reserved-plans", api_user::reserved_plans);
+    route.get("/v1/user/wallet/history", api_user::wallet_history);
+    route.get("/v1/user/comm/config", api_user::comm_config);
+    route.get("/v1/user/stat/getTrafficLog", api_user::traffic_log);
+    route.get("/v1/user/stat/getDeviceLog", api_user::device_log);
+
+    // User Plans & Custom Plans
+    route.get("/v1/user/plan/fetch", api_user::plan_fetch);
+    route.get("/v1/user/plan/custom", api_user::plan_custom_catalogue);
+    route.post("/v1/user/plan/custom/quote", api_user::plan_custom_quote);
+
+    // User Orders & Card Payments
+    route.post("/v1/user/order/save", api_user::order_save);
+    route.post("/v1/user/order/saveGift", api_user::order_save_gift);
+    route.post("/v1/user/order/saveCustom", api_user::order_save_custom);
+    route.post("/v1/user/order/saveCustomGift", api_user::order_save_custom_gift);
+    route.post("/v1/user/order/checkout", api_user::order_checkout);
+    route.get("/v1/user/order/fetch", api_user::order_fetch);
+    route.get("/v1/user/order/detail", api_user::order_detail);
+    route.get("/v1/user/order/check", api_user::order_check);
+    route.get("/v1/user/order/getPaymentMethod", api_user::payment_methods);
+    route.post("/v1/user/order/cancel", api_user::order_cancel);
+    route.get("/v1/user/card-payment/info", api_user::card_info);
+    route.post("/v1/user/card-payment/claim", api_user::card_claim);
+    route
+        .post("/v1/user/card-payment/receipt", api_user::card_receipt)
+        .middleware(LimitBody::bytes(4 * 1024 * 1024));
+    route.post("/v1/user/card-payment/cancel", api_user::card_cancel);
+
+    // User Coupons, Invites, Loyalty, Add-ons
+    route.post("/v1/user/coupon/check", api_user::coupon_check);
+    route.get("/v1/user/invite/save", api_user::invite_save);
+    route.get("/v1/user/invite/fetch", api_user::invite_fetch);
+    route.get("/v1/user/invite/details", api_user::invite_details);
+    route.get("/v1/user/loyalty/info", api_user::loyalty_info);
+    route.get("/v1/user/loyalty/history", api_user::loyalty_history);
+    route.post("/v1/user/loyalty/redeem", api_user::loyalty_redeem);
+    route.post("/v1/user/loyalty/pay", api_user::loyalty_pay);
+    route.post("/v1/user/loyalty/unpay", api_user::loyalty_unpay);
+    route.get("/v1/user/addon/list", api_user::addon_list);
+    route.post("/v1/user/addon/enable", api_user::addon_enable);
+    route.post("/v1/user/addon/disable", api_user::addon_disable);
+    route.get("/v1/user/addon/usage", api_user::addon_usage);
+
+    // User Products, AppStore, Music, Servers, Tickets, Notices, Knowledge, Telegram
+    route.get("/v1/user/product/fetch", api_user::product_fetch);
+    route.post("/v1/user/product/order", api_user::product_order);
+    route.get("/v1/user/product/purchases", api_user::product_purchases);
+    route.get("/v1/user/product/delivery", api_user::product_delivery);
+    route.get("/v1/user/appstore/list", api_user::appstore_list);
+    route.get("/v1/user/music/fetch", api_user::music_fetch);
+    route.get("/v1/user/music/lyrics", api_user::music_lyrics);
+    route.post("/v1/user/music/download", api_user::music_download);
+    route.post("/v1/user/music/played", api_user::music_played);
+    route.post("/v1/user/music/like", api_user::music_like);
+    route.get("/v1/user/server/fetch", api_user::server_fetch);
+    route.get("/v1/user/ticket/fetch", api_user::ticket_fetch);
+    route.post("/v1/user/ticket/save", api_user::ticket_save);
+    route.post("/v1/user/ticket/reply", api_user::ticket_reply);
+    route.post("/v1/user/ticket/close", api_user::ticket_close);
+    route.post("/v1/user/ticket/withdraw", api_user::ticket_withdraw);
+    route.get("/v1/user/notice/fetch", api_user::notice_fetch);
+    route.get("/v1/user/knowledge/fetch", api_user::knowledge_fetch);
+    route.get("/v1/user/knowledge/getCategory", api_user::knowledge_categories);
+    route.get("/v1/user/telegram/getBotInfo", api_user::telegram_bot_info);
+    route.post("/v1/user/telegram/link", api_user::telegram_link);
+
+    // Staff & Reseller APIs
+    route.get("/v1/staff/ticket/fetch", api_staff_mirror::staff_ticket_fetch);
+    route.post("/v1/staff/ticket/reply", api_staff_mirror::staff_ticket_reply);
+    route.post("/v1/staff/ticket/close", api_staff_mirror::staff_ticket_close);
+    route.get("/v1/staff/plan/fetch", api_staff_mirror::staff_plan_fetch);
+    route.get("/v1/staff/notice/fetch", api_staff_mirror::staff_notice_fetch);
+    route.get("/v1/staff/user/getUserInfoById", api_staff_mirror::staff_user_info);
+    route.post("/v1/staff/user/update", api_staff_mirror::reseller_update_user);
+    route.post("/v1/staff/user/ban", api_staff_mirror::staff_user_ban);
+    route.post("/v1/staff/user/sendMail", api_staff_mirror::staff_user_send_mail);
+    route.get("/v1/staff/reseller/dashboard", api_staff_mirror::reseller_dashboard);
+    route.get("/v1/staff/reseller/user-list", api_staff_mirror::reseller_user_list);
+    route.post("/v1/staff/reseller/create-user", api_staff_mirror::reseller_create_user);
+    route.post("/v1/staff/reseller/assign-plan", api_staff_mirror::reseller_assign_plan);
+    route.get("/v1/staff/reseller/plan-list", api_staff_mirror::staff_plan_fetch);
+    route.post("/v1/staff/reseller/update-user", api_staff_mirror::reseller_update_user);
+    route.get("/v1/staff/reseller/user-detail", api_staff_mirror::staff_user_info);
+    route.get("/v1/staff/reseller/logs", api_staff_mirror::reseller_logs);
+
+    // Iran Mirror Relay APIs
+    route.get("/v1/mirror/export", api_staff_mirror::mirror_export);
+    route.post("/v1/mirror/admin-verify", api_staff_mirror::mirror_admin_verify);
+    route.get("/v1/mirror/music", api_staff_mirror::mirror_music);
+    route.get("/v1/mirror/apps", api_staff_mirror::mirror_apps);
+
+    // Admin APIs (/v1/admin/*)
+    route.get("/v1/admin/config/fetch", api_admin::config_fetch);
+    route.post("/v1/admin/config/save", api_admin::config_save);
+    route.get("/v1/admin/config/getEmailTemplate", api_admin::config_email_templates);
+    route.get("/v1/admin/config/getThemeTemplate", api_admin::config_theme_templates);
+    route.post("/v1/admin/config/testSendMail", api_admin::config_test_mail);
+    route.post(
+        "/v1/admin/config/setTelegramWebhook",
+        api_admin::config_set_telegram_webhook,
+    );
+    route.get("/v1/admin/botSetting/fetch", api_admin::config_fetch);
+    route.post("/v1/admin/botSetting/save", api_admin::config_save);
+    route.get("/v1/admin/smartbot/get", api_admin::smartbot_get);
+    route.post("/v1/admin/smartbot/save", api_admin::smartbot_save);
+    route.get("/v1/admin/exchange-rate/current", api_admin::exchange_rate_current);
+    route.post("/v1/admin/exchange-rate/refresh", api_admin::exchange_rate_refresh);
+
+    // Admin Plans & Custom Plans
+    route.get("/v1/admin/plan/fetch", api_admin::plan_fetch);
+    route.post("/v1/admin/plan/save", api_admin::plan_save);
+    route.post("/v1/admin/plan/update", api_admin::plan_update);
+    route.post("/v1/admin/plan/drop", api_admin::plan_drop);
+    route.post("/v1/admin/plan/sort", api_admin::plan_sort);
+    route.get("/v1/admin/plan/custom/fetch", api_admin::plan_custom_fetch);
+    route.post("/v1/admin/plan/custom/save", api_admin::plan_custom_save);
+    route.post("/v1/admin/plan/custom/preview", api_admin::plan_custom_preview);
+
+    // Admin Servers (all 25 protocols), Groups, Routes, Tunnels
+    route.get("/v1/admin/server/protocols", api_admin::server_protocols);
+    route.get("/v1/admin/server/manage/getNodes", api_admin::server_get_nodes);
+    route.post("/v1/admin/server/manage/sort", api_admin::server_sort);
+    route.get("/v1/admin/server/group/fetch", api_admin::server_group_fetch);
+    route.post("/v1/admin/server/group/save", api_admin::server_group_save);
+    route.post("/v1/admin/server/group/drop", api_admin::server_group_drop);
+    route.get("/v1/admin/server/route/fetch", api_admin::server_route_fetch);
+    route.post("/v1/admin/server/route/save", api_admin::server_route_save);
+    route.post("/v1/admin/server/route/drop", api_admin::server_route_drop);
+    route.post("/v1/admin/server/{proto}/{action}", api_admin::server_proto_action);
+    route.get("/v1/admin/tunnel/status", api_admin::tunnel_status);
+    route.post("/v1/admin/tunnel/register", api_admin::tunnel_register);
+    route.post("/v1/admin/tunnel/toggle", api_admin::tunnel_toggle);
+    route.post("/v1/admin/tunnel/unregister", api_admin::tunnel_unregister);
+
+    // Admin Users, Staff, Loyalty, Extra Groups, Device Identity
+    route.get("/v1/admin/user/fetch", api_admin::user_fetch);
+    route.get("/v1/admin/user/getUserInfoById", api_admin::user_by_id);
+    route.post("/v1/admin/user/update", api_admin::user_update);
+    route.post("/v1/admin/user/generate", api_admin::user_generate);
+    route.post("/v1/admin/user/ban", api_admin::user_ban);
+    route.post("/v1/admin/user/resetSecret", api_admin::user_reset_secret);
+    route.post("/v1/admin/user/dumpCSV", api_admin::user_dump_csv);
+    route.post("/v1/admin/user/sendMail", api_admin::user_send_mail);
+    route.post("/v1/admin/user/deleteReservedPlan", api_admin::user_delete_reserved);
+    route.get("/v1/admin/user/loyalty/fetch", api_admin::user_loyalty_fetch);
+    route.post("/v1/admin/user/loyalty/adjust", api_admin::user_loyalty_adjust);
+    route.get("/v1/admin/user/group/fetch", api_admin::user_group_fetch);
+    route.post("/v1/admin/user/group/save", api_admin::user_group_save);
+    route.get("/v1/admin/group-pricing/fetch", api_admin::server_group_fetch);
+    route.post("/v1/admin/group-pricing/save", api_admin::server_group_save);
+    route.get("/v1/admin/group-pricing/usage", api_admin::group_pricing_usage);
+    route.get("/v1/admin/staff/list", api_admin::staff_tree);
+    route.get("/v1/admin/staff/tree", api_admin::staff_tree);
+    route.get("/v1/admin/device-identity/shared", api_admin::device_identity_shared);
+    route.get("/v1/admin/device-identity/lookup", api_admin::device_identity_lookup);
+    route.get(
+        "/v1/admin/device-identity/networks",
+        api_admin::device_identity_networks,
+    );
+    route.get("/v1/admin/device-identity/bans", api_admin::device_identity_bans);
+    route.post("/v1/admin/device-identity/ban", api_admin::device_identity_ban);
+    route.post("/v1/admin/device-identity/revert", api_admin::device_identity_revert);
+    route.post("/v1/admin/device-identity/forget", api_admin::device_identity_forget);
+
+    // Admin Orders, Payments, Card-to-Card, Coupons, Giftcards
+    route.get("/v1/admin/order/fetch", api_admin::order_fetch);
+    route.post("/v1/admin/order/paid", api_admin::order_paid);
+    route.post("/v1/admin/order/cancel", api_admin::order_cancel);
+    route.get("/v1/admin/payment/fetch", api_admin::payment_fetch);
+    route.get("/v1/admin/payment/getPaymentMethods", api_admin::payment_methods_list);
+    route.post("/v1/admin/payment/save", api_admin::payment_save);
+    route.post("/v1/admin/payment/drop", api_admin::payment_drop);
+    route.get("/v1/admin/card-payment/list", api_admin::card_list);
+    route.get("/v1/admin/card-payment/stats", api_admin::card_stats);
+    route.get("/v1/admin/card-payment/receipt", api_admin::card_receipt_download);
+    route.post("/v1/admin/card-payment/verify-full", api_admin::card_verify_full);
+    route.post(
+        "/v1/admin/card-payment/verify-different",
+        api_admin::card_verify_different,
+    );
+    route.post("/v1/admin/card-payment/reject", api_admin::card_reject);
+    route.get("/v1/admin/coupon/fetch", api_admin::coupon_fetch);
+    route.post("/v1/admin/coupon/generate", api_admin::coupon_generate);
+    route.post("/v1/admin/coupon/drop", api_admin::coupon_drop);
+    route.get("/v1/admin/giftcard/fetch", api_admin::giftcard_fetch);
+    route.post("/v1/admin/giftcard/generate", api_admin::giftcard_generate);
+    route.post("/v1/admin/giftcard/drop", api_admin::giftcard_drop);
+
+    // Admin Digital Products, AppStore, Music, Agents, Notices, Knowledge, Tickets
+    route.get("/v1/admin/product/fetch", api_admin::product_fetch);
+    route.post("/v1/admin/product/save", api_admin::product_save);
+    route.post("/v1/admin/product/drop", api_admin::product_drop);
+    route.get("/v1/admin/product/items", api_admin::product_items);
+    route.post("/v1/admin/product/import", api_admin::product_import);
+    route.get("/v1/admin/product/deliveries", api_admin::product_deliveries);
+    route.post("/v1/admin/product/deliver", api_admin::product_deliver);
+    route.get("/v1/admin/appstore/list", api_admin::appstore_list);
+    route.post("/v1/admin/appstore/save-app", api_admin::appstore_save_app);
+    route.post("/v1/admin/appstore/delete-app", api_admin::appstore_delete_app);
+    route.post("/v1/admin/appstore/probe-url", api_admin::appstore_probe_url);
+    route.post("/v1/admin/appstore/save-banner", api_admin::appstore_save_banner);
+    route.post("/v1/admin/appstore/delete-banner", api_admin::appstore_delete_banner);
+    route.get("/v1/admin/music/fetch", api_admin::music_admin_fetch);
+    route.post("/v1/admin/music/settings", api_admin::music_admin_settings);
+    route.post("/v1/admin/music/section/save", api_admin::music_section_save);
+    route.post("/v1/admin/music/section/drop", api_admin::music_section_drop);
+    route.post("/v1/admin/music/section/tracks", api_admin::music_section_tracks);
+    route.post("/v1/admin/music/track/stream", api_admin::music_track_stream);
+    route.post("/v1/admin/music/track/drop", api_admin::music_track_drop);
+    route.post("/v1/admin/music/upload/begin", api_admin::music_upload_begin);
+    route
+        .post("/v1/admin/music/upload/piece", api_admin::music_upload_piece)
+        .middleware(LimitBody::bytes(4 * 1024 * 1024));
+    route.post("/v1/admin/music/upload/finish", api_admin::music_upload_finish);
+    route.get("/v1/admin/agent/fetch", api_admin::agent_fetch);
+    route.get("/v1/admin/agent/items", api_admin::agent_items);
+    route.get("/v1/admin/agent/model", api_admin::agent_model_status);
+    route.post("/v1/admin/agent/model", api_admin::agent_model_update);
+    route.post("/v1/admin/agent/source/save", api_admin::agent_source_save);
+    route.post("/v1/admin/agent/source/drop", api_admin::agent_source_drop);
+    route.post("/v1/admin/agent/source/test", api_admin::agent_source_test);
+    route.post("/v1/admin/agent/source/run", api_admin::agent_source_run);
+    route.post("/v1/admin/agent/item/accept", api_admin::agent_item_accept);
+    route.post("/v1/admin/agent/item/refuse", api_admin::agent_item_refuse);
+    route.post("/v1/admin/agent/item/again", api_admin::agent_item_again);
+    route.get("/v1/admin/notice/fetch", api_admin::notice_fetch);
+    route.post("/v1/admin/notice/save", api_admin::notice_save);
+    route.post("/v1/admin/notice/drop", api_admin::notice_drop);
+    route.get("/v1/admin/knowledge/fetch", api_admin::knowledge_fetch);
+    route.post("/v1/admin/knowledge/save", api_admin::knowledge_save);
+    route.post("/v1/admin/knowledge/drop", api_admin::knowledge_drop);
+    route.get("/v1/admin/ticket/fetch", api_admin::ticket_fetch);
+    route.post("/v1/admin/ticket/reply", api_admin::ticket_reply);
+    route.post("/v1/admin/ticket/close", api_admin::ticket_close);
+
+    // Admin Stats & System
+    route.get("/v1/admin/stat/getOverride", api_admin::stat_override);
+    route.get("/v1/admin/stat/getStat", api_admin::stat_override);
+    route.get("/v1/admin/stat/getServerTodayRank", api_admin::stat_server_today);
+    route.get("/v1/admin/stat/getServerLastRank", api_admin::stat_server_last);
+    route.get("/v1/admin/stat/getUserTodayRank", api_admin::stat_user_today);
+    route.get("/v1/admin/server-traffic/top15", api_admin::stat_server_today);
+    route.get("/v1/admin/server-traffic/top-users", api_admin::stat_user_today);
+    route.get("/v1/admin/system/getSystemStatus", api_admin::system_status);
+    route.get("/v1/admin/system/getSystemLog", api_admin::system_logs);
 }

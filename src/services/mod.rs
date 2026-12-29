@@ -1,2 +1,9 @@
 pub mod access;
+pub mod auth_api;
 pub mod billing;
+pub mod commerce;
+pub mod content;
+pub mod device;
+pub mod platform;
+pub mod protocols;
+pub mod settings;

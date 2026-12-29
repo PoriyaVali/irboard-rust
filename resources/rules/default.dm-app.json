@@ -1,0 +1,301 @@
+{
+    "_store": [
+        "The app's store tab. Add a \"store\" map next to \"settings\"; the tab",
+        "appears once it has something (https addresses only):",
+        "",
+        "  \"store\": {",
+        "    \"banners\": [{\"image\": \"https://panel.example.com/banner.jpg\", \"link\": \"https://panel.example.com/promo\", \"title\": \"...\"}],",
+        "    \"apps\": [{\"id\": \"telegram\", \"name\": \"Telegram\", \"description\": \"...\",",
+        "              \"icon\": \"https://panel.example.com/icon.png\", \"url\": \"https://panel.example.com/app.apk\",",
+        "              \"version\": \"11.2\", \"size\": \"68 MB\", \"platforms\": [\"android\"]}]",
+        "  }",
+        "",
+        "On Android the app downloads an APK itself (several connections, progress)",
+        "and opens the installer; on Windows it opens the link. Banners rotate and",
+        "open their link in the browser."
+    ],
+    "_operators": [
+        "Per-operator settings. The app knows which operator's network it is on:",
+        "on mobile data from the SIM (MCC+MNC), on Wi-Fi or a wired line from the",
+        "network its address belongs to. Add an \"operators\" map next to",
+        "\"settings\" and each section is laid over \"settings\" on that network:",
+        "",
+        "  \"operators\": {",
+        "    \"mci\":      { \"settings\": { \"selected_core\": \"mihomo\" }, \"force\": [\"selected_core\"] },",
+        "    \"irancell\": { \"settings\": { \"mirage-enable\": true } },",
+        "    \"wifi\":     { \"settings\": { \"mdns_racing\": true } },",
+        "    \"wifi:irancell\": { \"selected_core\": \"singbox\" }",
+        "  }",
+        "",
+        "A section is named by an operator (mci, irancell, rightel, shatel,",
+        "samantel, taliya, tci, asiatech, parsonline, respina, afranet, hiweb,",
+        "mobinnet, pishgaman, fanava, datak, sabanet, mabna), by a transport",
+        "(cellular, wifi, ethernet - a desktop counts as wifi) or by both",
+        "(wifi:irancell: an Irancell modem behind Wi-Fi). The most specific one",
+        "that matches wins, then the operator, then the transport, then",
+        "\"settings\". Settings may be grouped and commented as below; a section",
+        "without a \"settings\" key is read as the settings themselves.",
+        "",
+        "As everywhere here, these are defaults: a user's own choice wins. List a",
+        "key in the section's \"force\" (or true for all of it) to put it back",
+        "each time the phone moves onto that operator's network. selected_core is",
+        "kept as a user choice, so an operator's core reaches users who picked one",
+        "only when forced. A different core is taken up when the user is not",
+        "connected; other settings restart a running session.",
+        "",
+        "\"operator_codes\" (MCC+MNC -> operator) and \"operator_asns\" (ASN ->",
+        "operator) add to or correct the app's own tables without a new build."
+    ],
+    "_readme": [
+        "Settings the Doctor Mobile app adopts. Copy this to custom.dm-app.json and",
+        "edit that instead; the custom file wins and survives updates, exactly like",
+        "default.clash.yaml / default.sing-box.json next to it.",
+        "",
+        "These are DEFAULTS, not commands. A setting listed here applies only to",
+        "users who have never changed it themselves; anyone who has set it keeps",
+        "their own value. When a user taps reset-to-defaults they land back on",
+        "whatever this file says at that moment, not on what was compiled into the",
+        "app - so this is also how you change the app behaviour after release.",
+        "",
+        "Settings are grouped by the core they belong to, so it is clear at a",
+        "glance what a given option affects. The grouping is for you, not for the",
+        "app: it is flattened away before being sent, so moving a setting between",
+        "sections changes nothing, and a section can be left out entirely.",
+        "",
+        "Write values in the form the app stores: log-level as a name (warn),",
+        "url-test-interval in seconds, mdns_compression as its number. A value of",
+        "the wrong type is skipped rather than applied, and unknown keys are",
+        "ignored - so an older app build simply skips what it does not have yet.",
+        "Each setting carries a // comment saying what it accepts - the choices",
+        "for a fixed set, the unit for a number. // and # comments are allowed",
+        "anywhere here even though JSON has none, because the only thing that",
+        "reads this file is the panel, which strips them. So does anything whose",
+        "name starts with _. None of it reaches a device: the bytes on the wire",
+        "are the same with or without.",
+        "",
+        "Raise version whenever you edit, so it is obvious in logs which document",
+        "a device is running.",
+        "",
+        "force is the exception to the user keeping the last word. Use it when a",
+        "setting has stopped working in the field and has to be corrected even on",
+        "phones whose owners already changed it:",
+        "",
+        "  false                          off - the normal, and the default",
+        "  [\"byedpi_args\", \"mh_stack\"]     put these back on every profile update",
+        "  true                           put ALL of the settings below back",
+        "",
+        "A forced setting is put back each time the user profile updates - it is",
+        "not locked, so between updates they can still change it and see the change",
+        "take effect. Prefer the list form: true overwrites every setting anyone",
+        "has ever chosen, including their core and their DNS, on every update. Keys",
+        "listed but not defined below are ignored, so a typo cannot wipe a setting",
+        "back to something nobody chose. Names go in flat, whatever section they",
+        "sit in.",
+        "",
+        "This file is generated from the app itself, not written by hand:",
+        "  flutter test --no-pub test/core/dump_defaults.dart",
+        "Every value below is the app own default, so publishing it as-is changes",
+        "nothing until you actually edit something."
+    ],
+
+    "version": 1,
+
+    "force": false,
+
+    "settings": {
+        "app": {
+            "_": "Which core the connect button drives, where the app looks for new versions, and how automatic groups vet a node.",
+            "selected_core": "mihomo", // mihomo | singbox | mdns
+            // Where the app reads version.json (Android) or windows/version.json
+            // (Windows), tried in this order until one can deliver the release.
+            // Each entry is a base laid out like PoriyaVali/drmobile-updates.
+            // https only. The app always appends its own built-in sources after
+            // your list, so a mistake here can reorder them but never leave
+            // phones with nowhere to update from. Add a mirror of your own in
+            // custom.dm-app.json; this public file names only GitHub.
+            "update_sources": ["https://raw.githubusercontent.com/PoriyaVali/drmobile-updates/main"],
+            // Automatic groups on both cores (mihomo and sing-box) prefer a node
+            // only once it has carried a real exchange through this endpoint:
+            // 64 KiB up, its SHA-256 back, 128 KiB down. A node that answers a
+            // URL test but cannot upload is ranked last. One or two https URLs
+            // running dm-transfer-v1.php, with no credentials, query or
+            // fragment; a list the cores would refuse is ignored and the
+            // built-in endpoint used, so a typo here cannot take phones offline.
+            // Left out here, the app uses its built-in endpoint; set your own
+            // in custom.dm-app.json.
+            "transfer_check": true // true | false - false leaves the choice to URL tests alone
+            // Optional, not published by default:
+            // "transfer_check_endpoints": ["https://panel.example.com/dm-transfer-v1.php"],
+            // "profile_update_minutes": 60   // how often panel profiles refresh; minimum 5, 0 = never; absent = the subscription header
+        },
+        "sing-box": {
+            "_": "The sing-box core. Dashed names, matching sing-box own options.",
+            "allow-connection-from-lan": false, // true | false
+            "balancer-strategy": "round-robin", // round-robin | consistent-hashing | sticky-sessions
+            "clash-api-port": 16756, // number (port)
+            "connection-test-url": "http://captive.apple.com/hotspot-detect.html", // text
+            "direct-dns-address": "1.1.1.1", // local | udp://1.1.1.1 | udp://223.5.5.5 | tcp://1.1.1.1 | 8.8.8.8
+            "direct-dns-domain-strategy": "", // "" | prefer_ipv6 | prefer_ipv4 | ipv4_only | ipv6_only
+            "direct-port": 12337, // number (port)
+            "enable-fake-dns": false, // true | false - answer lookups with fake addresses and resolve on the server side
+            "enable-tls-fragment": false, // true | false
+            "enable-tls-mixed-sni-case": false, // true | false
+            "enable-tls-padding": false, // true | false
+            "fragment-packets": "tlshello", // tlshello | 1-3 | 1-2
+            "independent-dns-cache": true, // true | false - a separate DNS cache per outbound
+            "ipv6-mode": "ipv4_only", // ipv4_only | prefer_ipv4 | prefer_ipv6 | ipv6_only
+            "log-level": "warn", // trace | debug | info | warn | error | fatal | panic
+            "mixed-port": 12334, // number (port)
+            "mtu": 9000, // number (bytes)
+            "redirect-port": 12336, // number (port)
+            "region": "ir", // ir | cn | ru | af | id | tr | br | other
+            "remote-dns-address": "tcp://8.8.8.8", // local | tcp://8.8.8.8 | tcp://1.1.1.1 | https://1.1.1.1/dns-query | tcp://4.4.2.2
+            "remote-dns-domain-strategy": "", // "" | prefer_ipv6 | prefer_ipv4 | ipv4_only | ipv6_only
+            "resolve-destination": false, // true | false
+            "service-mode": "vpn", // proxy | system-proxy | vpn - Windows always uses vpn
+            "strict-route": true, // true | false
+            "tls-fragment-size": "10-30", // range "min-max", e.g. 10-30
+            "tls-fragment-sleep": "2-8", // range "min-max", e.g. 2-8
+            "tls-padding-size": "1-1500", // range "min-max", e.g. 1-1500
+            "tproxy-port": 12335, // number (port)
+            "tun-implementation": "gvisor", // mixed | system | gvisor
+            "url-test-interval": 600, // number (seconds)
+            "use-xray-core-when-possible": false // true | false
+        },
+        "evasion": {
+            "_": "Anti-censorship levers of the sing-box core. mirage-* is our own TLS-record fragmentation.",
+            "block-ads": false, // true | false
+            "block-quic": false, // true | false
+            "bypass-lan": true, // true | false - the local network (router, printer, casting) stays off the tunnel; all four cores read it
+            "enable-mux": false, // true | false
+            "mirage-coalesce": false, // true | false - true sends the records in one TCP write
+            "mirage-enable": false, // true | false - matches the app's compiled default
+            "mirage-offset": 0, // bytes kept in the small first record; 0 = the measured default (5)
+            "mirage-records": 0, // 0 = the default shape, or 2..8 records
+            "mirage-auto": true, // true | false - adaptive shape in the core: a server whose shape is reset or ignored moves to the next shape, the untouched hello last; a working shape is kept. Cores that predate it ignore it
+            // Optional, not published by default - the automatic Mirage trial:
+            // "mirage-auto-experiment": false,   // true | false
+            // "mirage-probe-host": "",   // host the trial dials; empty = the app's built-in target
+            // "mirage-probe-port": 443,   // port
+            // "mirage-probe-sni": "",   // server name presented; empty = the host
+            "mux-max-streams": 8, // number (streams)
+            "mux-padding": false, // true | false
+            "mux-protocol": "h2mux" // h2mux | smux | yamux
+        },
+        "mihomo": {
+            "_": "The mihomo core. mh_block_quic_social stops Instagram stalling on QUIC; mh_store_fake_ip keeps cached fake addresses meaningful after a reconnect.",
+            "mh_auto_interval": 120, // number (seconds)
+            "mh_auto_show": true, // true | false
+            "mh_auto_tolerance": 50, // number (ms)
+            "mh_block_ads": true, // true | false
+            "mh_block_quic_all": false, // true | false
+            "mh_block_quic_social": true, // true | false
+            "mh_block_quic_yt": true, // true | false
+            "mh_custom_rules": [], // list of "type|domain|action"
+            "mh_default_auto": true, // true | false
+            "mh_default_ns": "8.8.8.8", // plain IP (bootstrap)
+            "mh_direct_ns": "", // plain IP put first for DIRECT lookups; "" = the region's own resolvers (Iran: Shecan, Electro; none elsewhere). An IP here reaches every region
+            "mh_disable_keep_alive": false, // true | false
+            "mh_dns_cache_algo": "", // "" (core default) | lru | arc
+            "mh_dns_cache_size": 0, // records; 0 = core default
+            "mh_dns_fallback": true, // true | false
+            "mh_dns_mode": "fakeip", // fakeip | redir
+            "mh_dns_respect_rules": true, // true | false
+            "mh_dns_server": "8.8.8.8", // IP or host; tcp:// is added when bare
+            "mh_dns_server2": "1.1.1.1", // IP or host, or "" for none
+            "mh_ein": false, // true | false
+            "mh_fake_ip_filter_mode": "blacklist", // blacklist | whitelist
+            "mh_fake_ip_ttl": 0, // seconds; 0 = core default
+            "mh_fakeip_filter": true, // true | false
+            "mh_fb_disable_udp": false, // true | false
+            "mh_fb_interval": 300, // number (seconds)
+            "mh_fb_lazy": false, // true | false
+            "mh_fb_show": false, // true | false
+            "mh_fb_timeout": 5000, // number (ms)
+            "mh_find_process": "off", // off | strict | always
+            "mh_fp_random": true, // true | false
+            "mh_geo_auto_update": false, // true | false
+            "mh_geo_update_interval": 24, // number (hours)
+            "mh_geodata_mode": false, // true | false
+            "mh_global_ua": "", // free text; "" = core default
+            "mh_hash_interval": 300, // number (seconds)
+            "mh_hash_lazy": false, // true | false
+            "mh_hash_show": false, // true | false
+            "mh_hash_timeout": 5000, // number (ms)
+            "mh_health_check_lazy": true, // true | false
+            "mh_ipv6": false, // true | false
+            "mh_ipv6_timeout": 0, // ms; 0 = core default
+            "mh_iran_bypass": true, // true | false
+            "mh_keep_alive": 15, // number (seconds)
+            "mh_keep_alive_idle": 15, // number (seconds)
+            "mh_lb_interval": 300, // number (seconds)
+            "mh_lb_lazy": false, // true | false
+            "mh_lb_show": false, // true | false
+            "mh_lb_strategy": "round-robin", // round-robin | sticky-sessions
+            "mh_lb_timeout": 5000, // number (ms)
+            "mh_log_level": "warning", // silent | error | warning | info | debug
+            "mh_mode": "rule", // rule | global | direct
+            "mh_mtu": 9000, // number (bytes)
+            "mh_prefer_h3": false, // true | false
+            "mh_quic_no_ecn": false, // true | false
+            "mh_quic_no_gso": false, // true | false
+            "mh_sniffer": true, // true | false
+            "mh_social_interval": 120, // number (seconds)
+            "mh_social_show": true, // true | false
+            "mh_social_tolerance": 150, // number (ms)
+            "mh_stack": "gvisor", // gvisor | system | mixed
+            "mh_store_fake_ip": true, // true | false
+            "mh_tcp_concurrent": true, // true | false
+            "mh_tun_gso": false, // true | false
+            "mh_udp_timeout": 5, // number (seconds)
+            "mh_unified_delay": true, // true | false
+            "mh_use_system_hosts": false // true | false
+        },
+        "mdns": {
+            "_": "The MasterDnsVPN DNS-tunnel core.",
+            "mdns_adaptive": true, // true | false
+            "mdns_balancing": 3, // 1..8 (strategy id)
+            "mdns_bypass_domains": "", // names resolved and reached directly, one per line
+            "mdns_bypass_iran": true, // true | false - Iranian destinations skip the tunnel
+            "mdns_compression": 1, // 0 off | 1 zstd | 2 lz4 | 3 zlib
+            "mdns_dns_cache_persist": false, // true | false
+            "mdns_dns_cache_ttl": 60, // seconds
+            "mdns_excluded_routes": "", // CIDRs kept off the tunnel, one per line
+            "mdns_listen_port": 18000, // local SOCKS5 port
+            "mdns_load_balancer": false, // true | false - run every MDns server at once (core 20261008+)
+            "mdns_load_balancer_strategy": "least_load", // least_load | round_robin | random | failover
+            "mdns_log_level": "INFO", // INFO | DEBUG - the app reads WARN and ERROR as INFO: it needs the core's INFO lines
+            "mdns_max_down_mtu": 256, // cap on the discovered download MTU
+            "mdns_max_resolvers": 0, // how many one connect measures; 0 = all of them
+            "mdns_max_up_mtu": 100, // cap on the discovered upload MTU
+            "mdns_packet_dup": 4, // 1..10
+            "mdns_racing": 3, // 1..5
+            "mdns_resolver_mode": "recursive", // direct | recursive
+            "mdns_resolvers": [] // list of "ip" or "ip:port"
+        },
+        "trusttunnel": {
+            "_": "The TrustTunnel core (HTTP/2-3 tunnel). These are the app defaults; publishing them changes nothing until one is edited.",
+            "tt_anti_dpi": "", // empty follows the node, or on | off
+            "tt_bypass_iran": true, // true | false - Iranian destinations skip the tunnel
+            "tt_custom_sni": "", // empty follows the node, else the SNI to present
+            "tt_dns_upstreams": "", // encrypted DNS through the tunnel, one per line
+            "tt_excluded_routes": "", // CIDRs kept off the tunnel, one per line
+            "tt_exclusions": "", // domains kept off the tunnel in selective mode
+            "tt_fallback_protocol": "", // empty for none, or http2 | http3 - HTTP/3 already falls back to HTTP/2; http3 here makes HTTP/2 nodes race both
+            "tt_ipv6": false, // true | false - route IPv6 through the tunnel
+            "tt_killswitch": false, // true | false - block traffic if the tunnel drops
+            "tt_log_level": "", // empty follows the app, or error | warn | info | debug - never below info on Windows
+            "tt_mtu": 1350, // 576..9000; lower than other cores, this carries TLS inside TLS
+            "tt_post_quantum": false, // true | false - enlarges the ClientHello
+            "tt_protocol": "", // empty follows the node, or http2 | http3
+            "tt_skip_verification": "", // empty follows the node, or on | off - on accepts ANY certificate
+            "tt_vpn_mode": "general" // general | selective
+        },
+        "anti-dpi": {
+            "_": "The byedpi helper, shared by the sing-box and mihomo cores.",
+            "byedpi_args": "--dm", // ciadpi arguments; --dm = our auto chain
+            "byedpi_enabled": false, // true | false
+            "byedpi_port": 10808 // local port
+        }
+    }
+}

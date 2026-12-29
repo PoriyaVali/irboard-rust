@@ -26,6 +26,14 @@ pub fn configure() -> ApplicationBuilder {
                 web.append(inertia::middleware(HandleInertiaRequests));
             });
         })
+        .with_schedule(|schedule, _| {
+            schedule.command("reserved:activate").every_minute();
+            schedule.command("orders:expire").every_minute();
+            schedule.command("renewal:check").every_ten_minutes();
+            schedule.command("exchange:sync").every_fifteen_minutes();
+            schedule.command("mirror:build").hourly();
+            schedule.command("stats:aggregate").daily_at("00:10");
+        })
 }
 
 pub fn create() -> Application {

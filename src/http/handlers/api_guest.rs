@@ -1,0 +1,564 @@
+use crate::models::{AccessKey, InviteCode, MusicTrack, User};
+use crate::services::{auth_api, commerce, device, platform, settings};
+use axum::{
+    extract::{Path as UrlPath, Query as UrlQuery},
+    http::HeaderMap,
+};
+use laravel::{
+    hash,
+    model::{create, update},
+    prelude::*,
+    storage,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+pub async fn guest_config() -> laravel::Result<Json<Value>> {
+    Ok(Json(json!({ "data": settings::guest_config().await? })))
+}
+
+pub async fn app_config(headers: HeaderMap) -> laravel::Result<Response> {
+    let (doc, etag) = settings::build_app_config().await?;
+    let res = if headers.get("if-none-match").is_some_and(|v| v == etag.as_str()) {
+        Response::new("").with_status(304)
+    } else {
+        Response::new(Json(doc))
+    };
+    Ok(res
+        .with_header("ETag", etag)
+        .with_header("Cache-Control", "public, max-age=300"))
+}
+
+pub async fn exchange_rate() -> laravel::Result<Json<Value>> {
+    let rate = settings::current_exchange_rate().await?;
+    let updated_at = settings::get_i64("exchange_rate_updated_at", 0).await?;
+    Ok(Json(json!({
+        "data": {
+            "rate": rate,
+            "updated_at": updated_at,
+        }
+    })))
+}
+
+pub async fn api_test() -> laravel::Result<Json<Value>> {
+    Ok(Json(json!({
+        "success": true,
+        "message": "Backend API is working!",
+        "laravel": laravel::VERSION,
+        "time": laravel::now().timestamp().as_second(),
+    })))
+}
+
+pub async fn wallet_options() -> laravel::Result<Json<Value>> {
+    let amounts = [100_000_i64, 250_000, 500_000, 1_000_000, 2_000_000];
+    let mut opts = Vec::new();
+    for amount in amounts {
+        let bonus = commerce::deposit_bonus(amount).await?;
+        opts.push(json!({
+            "amount": amount,
+            "bonus": bonus,
+            "total": amount + bonus,
+        }));
+    }
+    Ok(Json(json!({ "data": opts })))
+}
+
+pub async fn email_by_token(axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
+    let token = body
+        .get("token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| laravel::abort_with(400, "توکن الزامی است."))?;
+    let key = AccessKey::first_where(AccessKey::token.eq(token))
+        .await?
+        .ok_or_else(|| laravel::abort_with(404, "کاربر یافت نشد."))?;
+    let user = User::find_or_fail(key.user_id).await?;
+    let prof = auth_api::ensure_profile(user.id).await?;
+    if prof.banned {
+        return Err(laravel::abort_with(403, "حساب کاربری مسدود شده است."));
+    }
+    let masked = mask_email(&user.email);
+    Ok(Json(json!({
+        "data": {
+            "email": user.email,
+            "masked_email": masked,
+        }
+    })))
+}
+
+fn mask_email(email: &str) -> String {
+    let Some((name, domain)) = email.split_once('@') else {
+        return email.to_owned();
+    };
+    let chars: Vec<char> = name.chars().collect();
+    if chars.len() <= 2 {
+        format!("{name}***@{domain}")
+    } else {
+        format!("{}***{}@{domain}", chars[0], chars[chars.len() - 1])
+    }
+}
+
+// ── Passport Auth Endpoints ────────────────────────────────────────────────
+
+pub async fn passport_register(
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<Value>,
+) -> laravel::Result<Json<Value>> {
+    if settings::get_bool("stop_register", false).await? {
+        return Err(laravel::abort_with(422, "ثبت‌نام در حال حاضر غیرفعال است."));
+    }
+    if device::is_device_banned(headers.get("x-device-ids").and_then(|v| v.to_str().ok())).await {
+        return Err(laravel::abort_with(403, "این دستگاه مسدود شده است."));
+    }
+    let email = body
+        .get("email")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s.contains('@') && s.len() <= 254)
+        .ok_or_else(|| laravel::abort_with(422, "ایمیل معتبر وارد کنید."))?;
+    let password = body
+        .get("password")
+        .and_then(Value::as_str)
+        .filter(|s| s.len() >= 8)
+        .ok_or_else(|| laravel::abort_with(422, "رمز عبور باید حداقل ۸ نویسه باشد."))?;
+    if User::first_where(User::email.eq(&email)).await?.is_some() {
+        return Err(laravel::abort_with(422, "این ایمیل قبلاً ثبت شده است."));
+    }
+    if settings::get_bool("email_whitelist_enable", false).await? {
+        let suffixes = settings::get_or("email_whitelist_suffix", "gmail.com,outlook.com,yahoo.com").await?;
+        let domain = email.split('@').nth(1).unwrap_or("");
+        let ok = suffixes
+            .split(',')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .any(|s| s == domain);
+        if !ok {
+            return Err(laravel::abort_with(422, "دامنهٔ ایمیل مجاز نیست."));
+        }
+    }
+    if settings::get_bool("email_verify", false).await? {
+        let code = body.get("email_code").and_then(Value::as_str).unwrap_or("");
+        if !auth_api::verify_code(&email, "register", code, 5).await? {
+            return Err(laravel::abort_with(422, "کد تأیید ایمیل نادرست یا منقضی است."));
+        }
+    }
+    let invite_code_str = body
+        .get("invite_code")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut inviter_id = None;
+    if let Some(code) = invite_code_str {
+        if let Some(mut inv) = InviteCode::first_where(InviteCode::code.eq(code)).await? {
+            inviter_id = Some(inv.user_id as i64);
+            if !settings::get_bool("invite_never_expire", false).await? {
+                update!(inv { status: 1_i32 }).await?;
+            }
+        } else if settings::get_bool("invite_force", false).await? {
+            return Err(laravel::abort_with(422, "کد دعوت معتبر نیست."));
+        }
+    } else if settings::get_bool("invite_force", false).await? {
+        return Err(laravel::abort_with(422, "ثبت‌نام فقط با کد دعوت امکان‌پذیر است."));
+    }
+
+    let name = body
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| email.split('@').next().unwrap_or("کاربر"));
+    let pw_hash = hash::make(password).await?;
+    let user = create!(User {
+        name,
+        email: &email,
+        password: pw_hash,
+    })
+    .await?;
+    if settings::get_bool("email_verify", false).await? {
+        let mut u = User::find_or_fail(user.id).await?;
+        update!(u {
+            email_verified_at: Some(laravel::now().timestamp()),
+        })
+        .await?;
+    }
+    let mut prof = auth_api::ensure_profile(user.id).await?;
+    if inviter_id.is_some() {
+        update!(prof {
+            invite_user_id: inviter_id,
+        })
+        .await?;
+    }
+    // Optional try-out trial plan
+    let try_plan_id = settings::get_i64("try_out_plan_id", 0).await?;
+    if try_plan_id > 0
+        && let Some(plan) = crate::models::Plan::find(try_plan_id as u64).await?
+    {
+        let hours = settings::get_i64("try_out_hour", 1).await?.max(1);
+        let now = laravel::now().timestamp().as_second();
+        create!(crate::models::Subscription {
+            user_id: user.id,
+            plan_id: plan.id,
+            expires: now + hours * 3600,
+            quota_bytes: plan.quota_gib * crate::services::protocols::BYTES_PER_GB,
+            used_bytes: 0_i64,
+            uploaded: 0_i64,
+        })
+        .await?;
+    }
+    let (auth_data, key, is_admin) = auth_api::issue_session(&user, &headers).await?;
+    Ok(Json(json!({
+        "data": {
+            "token": key.token,
+            "is_admin": is_admin,
+            "auth_data": auth_data,
+        }
+    })))
+}
+
+pub async fn passport_login(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
+    let email = body
+        .get("email")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .ok_or_else(|| laravel::abort_with(422, "ایمیل الزامی است."))?;
+    let password = body.get("password").and_then(Value::as_str).unwrap_or("");
+    let user = User::first_where(User::email.eq(&email))
+        .await?
+        .ok_or_else(|| laravel::abort_with(422, "ایمیل یا رمز عبور اشتباه است."))?;
+    match auth_api::check_password_with_limit(&user, password).await? {
+        Ok(()) => {}
+        Err("locked") => return Err(laravel::abort_with(429, "تعداد تلاش ناموفق زیاد است؛ کمی بعد تلاش کنید.")),
+        Err(_) => return Err(laravel::abort_with(422, "ایمیل یا رمز عبور اشتباه است.")),
+    }
+    let prof = auth_api::ensure_profile(user.id).await?;
+    if prof.banned {
+        return Err(laravel::abort_with(403, "حساب کاربری شما مسدود شده است."));
+    }
+    let is_admin = crate::models::Administrator::check(user.id).await?;
+    if !is_admin
+        && !prof.is_staff
+        && device::is_device_banned(headers.get("x-device-ids").and_then(|v| v.to_str().ok())).await
+    {
+        return Err(laravel::abort_with(
+            403,
+            "این دستگاه مسدود شده است؛ با پشتیبانی تماس بگیرید.",
+        ));
+    }
+    let (auth_data, key, _) = auth_api::issue_session(&user, &headers).await?;
+    Ok(Json(json!({
+        "data": {
+            "token": key.token,
+            "is_admin": is_admin,
+            "auth_data": auth_data,
+        }
+    })))
+}
+
+pub async fn passport_send_email_verify(axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
+    let email = body
+        .get("email")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s.contains('@') && s.len() <= 254)
+        .ok_or_else(|| laravel::abort_with(422, "ایمیل معتبر وارد کنید."))?;
+    let scope = match body.get("scope").and_then(Value::as_str) {
+        Some("forget") => "forget",
+        _ => {
+            if User::first_where(User::email.eq(&email)).await?.is_some() {
+                "forget"
+            } else {
+                "register"
+            }
+        }
+    };
+    let _ = auth_api::issue_verification_code(&email, scope).await?;
+    Ok(Json(json!({ "data": true })))
+}
+
+pub async fn passport_forget(axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
+    let email = body
+        .get("email")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .ok_or_else(|| laravel::abort_with(422, "ایمیل الزامی است."))?;
+    let code = body.get("email_code").and_then(Value::as_str).unwrap_or("");
+    let password = body
+        .get("password")
+        .and_then(Value::as_str)
+        .filter(|s| s.len() >= 8)
+        .ok_or_else(|| laravel::abort_with(422, "رمز عبور جدید باید حداقل ۸ نویسه باشد."))?;
+    if !auth_api::verify_code(&email, "forget", code, 3).await? {
+        return Err(laravel::abort_with(422, "کد تأیید نادرست یا منقضی است."));
+    }
+    let mut user = User::first_where(User::email.eq(&email))
+        .await?
+        .ok_or_else(|| laravel::abort_with(422, "این ایمیل ثبت نشده است."))?;
+    let pw = hash::make(password).await?;
+    update!(user { password: pw }).await?;
+    auth_api::revoke_all_sessions(user.id).await?;
+    let _ = laravel::cache::forget(&auth_api::password_limit_key(&email)).await;
+    Ok(Json(json!({ "data": true })))
+}
+
+pub async fn passport_token2login(
+    headers: HeaderMap,
+    UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
+) -> laravel::Result<Response> {
+    if let Some(verify) = q.get("verify") {
+        let (user, _redirect) = auth_api::consume_quick_login(verify)
+            .await?
+            .ok_or_else(|| laravel::abort_with(422, "توکن ورود سریع نامعتبر یا منقضی است."))?;
+        let prof = auth_api::ensure_profile(user.id).await?;
+        if prof.banned {
+            return Err(laravel::abort_with(403, "حساب مسدود است."));
+        }
+        let (auth_data, key, is_admin) = auth_api::issue_session(&user, &headers).await?;
+        return Ok(Response::new(Json(json!({
+            "data": {
+                "token": key.token,
+                "is_admin": is_admin,
+                "auth_data": auth_data,
+            }
+        }))));
+    }
+    if let Some(tok) = q.get("token") {
+        let redir = q.get("redirect").map(String::as_str).unwrap_or("dashboard");
+        let base = settings::get_or("app_url", &laravel::config().app.url).await?;
+        let target = format!("{}/#/login?verify={tok}&redirect={redir}", base.trim_end_matches('/'));
+        return Ok(Response::new("").with_status(302).with_header("Location", target));
+    }
+    Err(laravel::abort_with(422, "توکن ارسال نشده است."))
+}
+
+pub async fn passport_quick_login_url(
+    headers: HeaderMap,
+    body: Option<axum::Json<Value>>,
+) -> laravel::Result<Json<Value>> {
+    let auth_data = body.as_ref().and_then(|b| b.get("auth_data").and_then(Value::as_str));
+    let auth = auth_api::authenticate(&headers, auth_data).await?;
+    let redirect = body
+        .as_ref()
+        .and_then(|b| b.get("redirect").and_then(Value::as_str))
+        .unwrap_or("dashboard");
+    let code = auth_api::create_quick_login(auth.user.id, redirect).await?;
+    let base = settings::get_or("app_url", &laravel::config().app.url).await?;
+    Ok(Json(json!({
+        "data": format!("{}/#/login?verify={code}&redirect={redirect}", base.trim_end_matches('/'))
+    })))
+}
+
+pub async fn passport_pv(axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
+    if let Some(code) = body.get("invite_code").and_then(Value::as_str)
+        && let Some(mut inv) = InviteCode::first_where(InviteCode::code.eq(code.trim())).await?
+    {
+        let pv = inv.pv + 1;
+        update!(inv { pv }).await?;
+    }
+    Ok(Json(json!({ "data": true })))
+}
+
+pub async fn google_auth_url(UrlQuery(q): UrlQuery<BTreeMap<String, String>>) -> laravel::Result<Json<Value>> {
+    let client_id = settings::get_or("google_client_id", "").await?;
+    if client_id.is_empty() {
+        return Err(laravel::abort_with(503, "ورود با گوگل پیکربندی نشده است."));
+    }
+    let redirect_uri = settings::get_or(
+        "google_redirect_uri",
+        &format!(
+            "{}/api/v1/passport/auth/google/callback",
+            laravel::config().app.url.trim_end_matches('/')
+        ),
+    )
+    .await?;
+    let state = q.get("platform").map(String::as_str).unwrap_or("web");
+    let url = format!(
+        "https://accounts.google.com/o/oauth2/v2/auth?client_id={}&redirect_uri={}&response_type=code&scope=openid%20email%20profile&state={}",
+        percent_encoding::utf8_percent_encode(&client_id, percent_encoding::NON_ALPHANUMERIC),
+        percent_encoding::utf8_percent_encode(&redirect_uri, percent_encoding::NON_ALPHANUMERIC),
+        percent_encoding::utf8_percent_encode(state, percent_encoding::NON_ALPHANUMERIC),
+    );
+    Ok(Json(json!({ "data": { "url": url } })))
+}
+
+pub async fn google_auth_callback(
+    headers: HeaderMap,
+    UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
+    body: Option<axum::Json<Value>>,
+) -> laravel::Result<Json<Value>> {
+    let code = q
+        .get("code")
+        .map(String::as_str)
+        .or_else(|| body.as_ref().and_then(|b| b.get("code").and_then(Value::as_str)))
+        .ok_or_else(|| laravel::abort_with(422, "کد گوگل ارسال نشده است."))?;
+    let client_id = settings::get_or("google_client_id", "").await?;
+    let client_secret = settings::get_or("google_client_secret", "").await?;
+    let redirect_uri = settings::get_or(
+        "google_redirect_uri",
+        &format!(
+            "{}/api/v1/passport/auth/google/callback",
+            laravel::config().app.url.trim_end_matches('/')
+        ),
+    )
+    .await?;
+    if client_id.is_empty() || client_secret.is_empty() {
+        return Err(laravel::abort_with(503, "تنظیمات گوگل ناقص است."));
+    }
+    let token_resp = laravel::http::client::post("https://oauth2.googleapis.com/token")
+        .form([
+            ("code", code),
+            ("client_id", client_id.as_str()),
+            ("client_secret", client_secret.as_str()),
+            ("redirect_uri", redirect_uri.as_str()),
+            ("grant_type", "authorization_code"),
+        ])
+        .accept_json()
+        .await
+        .map_err(|_| laravel::abort_with(502, "خطا در ارتباط با گوگل"))?;
+    let token_json: Value = token_resp.json().unwrap_or_else(|_| json!({}));
+    let access_token = token_json
+        .get("access_token")
+        .and_then(Value::as_str)
+        .ok_or_else(|| laravel::abort_with(422, "توکن گوگل دریافت نشد."))?;
+    let info_resp = laravel::http::client::get("https://www.googleapis.com/oauth2/v2/userinfo")
+        .token(access_token)
+        .accept_json()
+        .await
+        .map_err(|_| laravel::abort_with(502, "دریافت پروفایل گوگل ممکن نشد."))?;
+    let info: Value = info_resp.json().unwrap_or_else(|_| json!({}));
+    if !info.get("verified_email").and_then(Value::as_bool).unwrap_or(false) {
+        return Err(laravel::abort_with(422, "ایمیل حساب گوگل تأیید نشده است."));
+    }
+    let email = info
+        .get("email")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .ok_or_else(|| laravel::abort_with(422, "ایمیل گوگل یافت نشد."))?;
+    let gid = info.get("id").and_then(Value::as_str).map(ToOwned::to_owned);
+    let user = if let Some(existing) = User::first_where(User::email.eq(&email)).await? {
+        existing
+    } else {
+        let name = info.get("name").and_then(Value::as_str).unwrap_or("کاربر گوگل");
+        let pw = hash::make(&crate::services::access::secret()).await?;
+        create!(User {
+            name,
+            email: &email,
+            password: pw,
+        })
+        .await?
+    };
+    let mut prof = auth_api::ensure_profile(user.id).await?;
+    if prof.banned {
+        return Err(laravel::abort_with(403, "حساب کاربری مسدود شده است."));
+    }
+    if gid.is_some() && prof.google_id.is_none() {
+        update!(prof { google_id: gid }).await?;
+    }
+    let (auth_data, key, is_admin) = auth_api::issue_session(&user, &headers).await?;
+    Ok(Json(json!({
+        "data": {
+            "token": key.token,
+            "is_admin": is_admin,
+            "auth_data": auth_data,
+        }
+    })))
+}
+
+// ── Telegram Webhook & SSO + Payment Notify + Music Stream Redirect ────────
+
+#[derive(Deserialize)]
+pub struct TelegramWebhookQuery {
+    access_token: Option<String>,
+}
+
+pub async fn telegram_webhook(
+    UrlQuery(q): UrlQuery<TelegramWebhookQuery>,
+    headers: HeaderMap,
+    axum::Json(payload): axum::Json<Value>,
+) -> laravel::Result<Json<Value>> {
+    let header_secret = headers
+        .get("x-telegram-bot-api-secret-token")
+        .and_then(|v| v.to_str().ok());
+    let provided = q.access_token.as_deref().or(header_secret);
+    if !platform::verify_telegram_webhook_token(provided).await? {
+        return Err(laravel::abort(403));
+    }
+    let result = platform::handle_telegram_webhook(&payload).await?;
+    Ok(Json(result))
+}
+
+#[derive(Deserialize)]
+pub struct TelegramAuthQuery {
+    uid: u64,
+    exp: i64,
+    sig: String,
+}
+
+pub async fn telegram_sso_auth(
+    headers: HeaderMap,
+    UrlQuery(q): UrlQuery<TelegramAuthQuery>,
+) -> laravel::Result<Json<Value>> {
+    if !platform::verify_telegram_sso_signature(q.uid, q.exp, &q.sig) {
+        return Err(laravel::abort_with(403, "امضای ورود تلگرام نامعتبر یا منقضی است."));
+    }
+    let user = User::find_or_fail(q.uid).await?;
+    let prof = auth_api::ensure_profile(user.id).await?;
+    if prof.banned {
+        return Err(laravel::abort_with(403, "حساب کاربری مسدود شده است."));
+    }
+    let (auth_data, key, is_admin) = auth_api::issue_session(&user, &headers).await?;
+    Ok(Json(json!({
+        "data": {
+            "token": key.token,
+            "is_admin": is_admin,
+            "auth_data": auth_data,
+        }
+    })))
+}
+
+pub async fn payment_notify(
+    UrlPath((method, uuid)): UrlPath<(String, String)>,
+    UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
+    body: Option<axum::Json<Value>>,
+) -> laravel::Result<Json<Value>> {
+    let track_id = q
+        .get("trackId")
+        .map(String::as_str)
+        .or_else(|| body.as_ref().and_then(|b| b.get("trackId").and_then(Value::as_str)))
+        .unwrap_or("");
+    let order_id = q
+        .get("orderId")
+        .map(String::as_str)
+        .or_else(|| body.as_ref().and_then(|b| b.get("orderId").and_then(Value::as_str)));
+    if method.eq_ignore_ascii_case("zibal") || method.eq_ignore_ascii_case("zibalpayment") {
+        let ok = commerce::verify_zibal_callback(&uuid, track_id, order_id).await?;
+        return Ok(Json(json!({ "success": ok })));
+    }
+    Err(laravel::abort_with(404, "درگاه پشتیبانی نمی‌شود."))
+}
+
+pub async fn music_stream_redirect(UrlPath(file): UrlPath<String>) -> laravel::Result<Response> {
+    let Some((hash, fmt)) = file.rsplit_once('.') else {
+        return Err(laravel::abort(404));
+    };
+    if hash.len() != 64 || !matches!(fmt, "mp3" | "m4a") {
+        return Err(laravel::abort(404));
+    }
+    let track = MusicTrack::first_where(MusicTrack::hash.eq(hash))
+        .await?
+        .ok_or_else(|| laravel::abort(404))?;
+    if let Some(stream) = track.stream_url.filter(|s| !s.trim().is_empty()) {
+        return Ok(Response::new("")
+            .with_status(302)
+            .with_header("Location", stream)
+            .with_header("Cache-Control", "public, max-age=300"));
+    }
+    let path = format!("music/t/{hash}.{fmt}");
+    let bytes = storage::get(&path)
+        .await
+        .map_err(|_| laravel::abort(404))?
+        .as_ref()
+        .to_vec();
+    let ct = if fmt == "m4a" { "audio/mp4" } else { "audio/mpeg" };
+    Ok(Response::new(bytes).with_header("Content-Type", ct))
+}
