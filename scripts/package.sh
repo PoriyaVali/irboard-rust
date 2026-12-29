@@ -9,7 +9,7 @@ trap 'rm -rf "$stage"' EXIT
 root="$stage/irboard-rust"
 mkdir -p "$root/legacy" "$(dirname "$out")"
 install -m755 target/release/irboard-rust "$root/"
-install -m755 scripts/panel "$root/"
+install -m755 scripts/panel scripts/inventory-key "$root/"
 cp README.md LICENSE guest.example.json "$root/"
 cp scripts/export.sql "$root/"
 rev=$(git rev-parse HEAD:legacy)

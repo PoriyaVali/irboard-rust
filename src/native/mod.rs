@@ -6,6 +6,7 @@ mod import;
 mod manage;
 mod nodes;
 mod payment;
+mod products;
 mod rewards;
 mod subscriptions;
 mod support;
@@ -216,7 +217,9 @@ fn dispatch(
     } else {
         let uid:i64=tx.query_row("SELECT user_id FROM sessions JOIN users ON users.id=user_id WHERE digest=? AND expires>unixepoch() AND banned=0",[digest(auth)],|r|r.get(0)).optional()?.ok_or(DENIED)?;
         let route = path.trim_start_matches("user/");
-        let v = if route == "appstore/list" {
+        let v = if route.starts_with("product/") {
+            products::user(&tx, uid, route, &p)?
+        } else if route == "appstore/list" {
             data(catalog::list(&tx, false, false)?)
         } else if route.starts_with("invite/") {
             rewards::invite(&tx, uid, route, &p)?
@@ -315,6 +318,9 @@ pub fn open(
         }
     }
     for name in [
+        "user/product/fetch",
+        "user/product/purchases",
+        "user/product/delivery",
         "user/appstore/list",
         "user/invite/save",
         "user/invite/fetch",
@@ -348,6 +354,7 @@ pub fn open(
         "user/changePassword",
         "user/update",
         "user/removeActiveSession",
+        "user/product/order",
         "user/redeemgiftcard",
         "user/coupon/check",
         "user/logout",

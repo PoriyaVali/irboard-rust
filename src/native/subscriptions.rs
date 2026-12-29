@@ -3,6 +3,9 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 
 pub(super) fn bind(db: &Db, p: &V) -> Result<V> {
+    if number(p, "plan_id")? <= 0 {
+        return Err(INVALID);
+    }
     let host = field(p, "host")?.trim();
     if host.len() > 253
         || !host.split('.').all(|label| {

@@ -4,5 +4,7 @@ umask 077
 cd "$(dirname "$0")"
 : "${IRBOARD_DB:=$HOME/.local/share/irboard-rust/panel.sqlite}"
 export IRBOARD_DB
+: "${IRBOARD_INVENTORY_KEY:=$HOME/.local/share/irboard-rust/inventory.key}"
+export IRBOARD_INVENTORY_KEY
 mkdir -p "$(dirname "$IRBOARD_DB")"
 exec ./irboard-rust "$@"

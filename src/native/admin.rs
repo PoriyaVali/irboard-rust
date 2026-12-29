@@ -3,6 +3,14 @@ use axum::response::Html;
 
 pub(super) fn router() -> Router<Store> {
     let mut r = Router::new()
+        .route("/store",get(|| async {
+            let policy="default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+            ([(header::CONTENT_SECURITY_POLICY,policy),(header::CACHE_CONTROL,"no-store")],
+             Html(include_str!("../../web/store.html")))
+        }))
+        .route("/store/app.js",get(|| async {
+            ([(header::CONTENT_TYPE,"text/javascript; charset=utf-8")],include_str!("../../web/store.js"))
+        }))
         .route("/admin",get(|| async {
             let policy="default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
             ([(header::CONTENT_SECURITY_POLICY,policy),(header::CACHE_CONTROL,"no-store")],
@@ -19,6 +27,9 @@ pub(super) fn router() -> Router<Store> {
     for name in [
         "server/v2node/plans",
         "server/v2node/fetch",
+        "product/fetch",
+        "product/items",
+        "product/deliveries",
         "appstore/list",
         "invite/fetch",
         "giftcard/fetch",
@@ -41,6 +52,12 @@ pub(super) fn router() -> Router<Store> {
         "server/v2node/bind",
         "server/v2node/unbind",
         "server/v2node/update",
+        "product/save",
+        "product/drop",
+        "product/import",
+        "product/item/update",
+        "product/item/drop",
+        "product/deliver",
         "appstore/save-app",
         "appstore/save-banner",
         "appstore/delete-app",
@@ -127,6 +144,9 @@ const STATS:&str="SELECT
  (SELECT coalesce(sum(total_amount),0) FROM orders WHERE status=3) sales";
 const USERS: &str = "SELECT u.id,email,banned,balance,plan_id,p.name AS plan,expired_at,u.u+u.d AS used,u.transfer_enable FROM users u LEFT JOIN plans p ON p.id=u.plan_id WHERE (?1 IS NULL OR u.id=?1) ORDER BY u.id DESC";
 pub(super) fn handle(db: &Db, route: &str, p: &V) -> Result<V> {
+    if route.starts_with("product/") {
+        return products::admin(db, route, p);
+    }
     if route.starts_with("appstore/") {
         return catalog::handle(db, route, p);
     }
@@ -195,7 +215,7 @@ pub(super) fn handle(db: &Db, route: &str, p: &V) -> Result<V> {
             )?;
             json!(true)
         }
-        "plan/fetch" => rows(db, "SELECT * FROM plans ORDER BY id DESC", [])?,
+        "plan/fetch" => rows(db, "SELECT * FROM plans WHERE id>0 ORDER BY id DESC", [])?,
         "plan/save" => changed(db.execute(
             "INSERT INTO plans(name,transfer_enable,month_price) VALUES(?,?,?)",
             params![
@@ -205,13 +225,13 @@ pub(super) fn handle(db: &Db, route: &str, p: &V) -> Result<V> {
             ],
         )?)?,
         "plan/update" => changed(db.execute(
-            "UPDATE plans SET enabled=? WHERE id=?",
+            "UPDATE plans SET enabled=? WHERE id=? AND id>0",
             [flag(p, "enabled")?, id()?],
         )?)?,
-        "plan/drop" => changed(db.execute("DELETE FROM plans WHERE id=?", [id()?])?)?,
+        "plan/drop" => changed(db.execute("DELETE FROM plans WHERE id=? AND id>0", [id()?])?)?,
         "order/fetch" => rows(
             db,
-            "SELECT o.*,u.email,p.name FROM orders o JOIN users u ON u.id=o.user_id JOIN plans p ON p.id=o.plan_id ORDER BY o.id DESC",
+            "SELECT o.*,u.email,coalesce(g.name,p.name) AS name FROM orders o JOIN users u ON u.id=o.user_id JOIN plans p ON p.id=o.plan_id LEFT JOIN purchases x ON x.trade_no=o.trade_no LEFT JOIN products g ON g.id=x.product_id ORDER BY o.id DESC",
             [],
         )?,
         "order/cancel" => changed(db.execute(

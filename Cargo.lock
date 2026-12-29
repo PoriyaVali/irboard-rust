@@ -686,6 +686,7 @@ dependencies = [
 name = "irboard-rust"
 version = "0.4.0"
 dependencies = [
+ "aws-lc-rs",
  "axum",
  "base64 0.22.1",
  "bcrypt",

@@ -119,7 +119,11 @@ pub(super) fn handle(db: &Db, id: i64, route: &str, p: &V, base: &str) -> Result
                 params![id, status],
             )?;
             for o in list.as_array_mut().unwrap() {
-                o["plan"] = plan(db, number(o, "plan_id")?)?
+                if o["plan_id"] == 0 {
+                    products::present(db, o)?
+                } else {
+                    o["plan"] = plan(db, number(o, "plan_id")?)?
+                }
             }
             list
         }
@@ -134,7 +138,11 @@ pub(super) fn handle(db: &Db, id: i64, route: &str, p: &V, base: &str) -> Result
             let pid = number(&o, "plan_id")?;
             match route {
                 "order/detail" => {
-                    o["plan"] = plan(db, pid)?;
+                    if pid == 0 {
+                        products::present(db, &mut o)?
+                    } else {
+                        o["plan"] = plan(db, pid)?;
+                    }
                     o
                 }
                 "order/check" => o["status"].clone(),
@@ -147,6 +155,9 @@ pub(super) fn handle(db: &Db, id: i64, route: &str, p: &V, base: &str) -> Result
                 }
                 "order/checkout" => {
                     let amount = number(&o, "total_amount")?;
+                    if pid == 0 {
+                        return products::pay(db, id, trade, amount);
+                    }
                     let pl = plan(db, pid)?;
                     if pl["show"] != 1 {
                         return Err(MISSING);

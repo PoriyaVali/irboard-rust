@@ -69,3 +69,9 @@ td{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;
 td:before{content:attr(data-label);color:#647089;font-size:12px;margin-left:auto}
 td button{margin:0}
 }
+#items{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(290px,100%),1fr));gap:16px;margin:22px 0}
+#items article,#pending article{margin:0;padding:22px;display:flex;flex-direction:column;gap:14px;overflow-wrap:anywhere}
+#items button,#items a{margin-top:auto}
+#pending article{margin:14px 0;border-color:#d7aa48}
+.account{display:flex;align-items:center;justify-content:space-between;background:#096f63;color:white;margin-top:22px;padding:18px 21px;flex-wrap:wrap;gap:8px;border-radius:13px;overflow-wrap:anywhere}
+#items a{color:var(--teal)}

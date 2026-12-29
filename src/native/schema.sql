@@ -123,3 +123,19 @@ CREATE TABLE IF NOT EXISTS catalog (
 CREATE TABLE IF NOT EXISTS catalog_settings(
  id INTEGER PRIMARY KEY CHECK(id=1),customized INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS products(
+ id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL, category TEXT NOT NULL, description TEXT,
+ price INTEGER NOT NULL CHECK(price BETWEEN 0 AND 1000000000000),
+ delivery TEXT NOT NULL CHECK(delivery IN('auto','manual')), enabled INTEGER DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS purchases(
+ trade_no TEXT PRIMARY KEY REFERENCES orders(trade_no),product_id INTEGER NOT NULL REFERENCES products,
+ delivered_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS inventory(
+ id INTEGER PRIMARY KEY AUTOINCREMENT, product_id INTEGER NOT NULL REFERENCES products,
+ payload BLOB NOT NULL,trade_no TEXT UNIQUE REFERENCES purchases(trade_no)
+);
+CREATE INDEX IF NOT EXISTS stock_available ON inventory(product_id,trade_no);
+CREATE TRIGGER IF NOT EXISTS release_product AFTER UPDATE OF status ON orders
+WHEN NEW.status=2 BEGIN UPDATE inventory SET trade_no=NULL WHERE trade_no=NEW.trade_no; END;

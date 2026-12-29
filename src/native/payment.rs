@@ -57,7 +57,7 @@ fn checkout_info(db: &Db, auth: &str, trade: &str) -> Result<i64> {
     let amount:i64=db.query_row("SELECT o.total_amount FROM orders o JOIN sessions s ON s.user_id=o.user_id
  JOIN users u ON u.id=o.user_id JOIN plans p ON p.id=o.plan_id
  WHERE s.digest=? AND s.expires>unixepoch() AND u.banned=0 AND o.trade_no=?
- AND o.status=0 AND p.enabled=1 AND (u.expired_at IS NULL OR u.expired_at<=unixepoch() OR u.plan_id=o.plan_id)",
+ AND o.status=0 AND (o.plan_id=0 OR (p.enabled=1 AND (u.expired_at IS NULL OR u.expired_at<=unixepoch() OR u.plan_id=o.plan_id)))",
  params![digest(auth),trade],|r|r.get(0)).optional()?.ok_or(DENIED)?;
     if amount <= 0 {
         return Err(INVALID);

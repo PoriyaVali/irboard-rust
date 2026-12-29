@@ -17,6 +17,8 @@ const pages = {
   ledger:['تراکنش‌ها','⇄',{email:'کاربر',amount:['مبلغ',amount],reference:'مرجع',created_at:['تاریخ',date]}],
   invite:['دعوت‌ها','↗',{code:'کد',email:'دعوت‌کننده',registrations:['ثبت‌نام',fmt],rate:['درصد پاداش',fmt]},['تنظیم پاداش','rate',{rate:'درصد پاداش از خریدهای بعدی (۰ تا ۵۰)'}]],
   giftcard:['کارت هدیه','☆',{code:'کد هدیه',type:['نوع',n=>['','اعتبار','روز','حجم','بازنشانی','پلن'][n]],value:['مقدار',fmt],remaining:['باقی‌مانده',fmt]},['ساخت کارت','generate',{type:'نوع (۱ اعتبار، ۲ روز، ۳ حجم، ۴ بازنشانی، ۵ پلن)',value:'مقدار (ریال، روز، GiB، صفر یا تعداد روز پلن)',plan_id:'شناسه پلن فقط برای نوع ۵',limit_use:'تعداد استفاده'}]],
+  product:['کالاها','▣',{name:'نام',category:'دسته',price:['قیمت',amount],delivery:'تحویل',stock:['موجودی',fmt],enabled:['وضعیت',state]},['ساخت محصول','save',{name:'نام محصول',category:'دسته',price:'قیمت (ریال)',delivery:'تحویل خودکار (auto) یا دستی (manual)'}]],
+  deliveries:['تحویل کالا','✓',{name:'محصول',user_id:['شناسه کاربر',fmt],trade_no:'شماره سفارش',delivered_at:['تاریخ تحویل',date]}],
   coupon:['تخفیف‌ها','%',{code:'کد',percent:['درصد',fmt],uses:['رزرو یا مصرف',fmt],enabled:['وضعیت',state]},['ساخت کد','generate',{code:'کد تخفیف',percent:'درصد تخفیف'}]],
   ticket:['تیکت‌ها','◌',{email:'کاربر',subject:'موضوع',updated_at:['آخرین تغییر',date],status:['وضعیت',n=>n?'بسته':'باز']}],
   notice:['اطلاعیه‌ها','◈',{title:'عنوان',content:'متن',created_at:['تاریخ',date]},['انتشار اطلاعیه','save',{title:'عنوان',content:'متن اطلاعیه'}]],
@@ -58,7 +60,7 @@ function edit(title,route,fields={},defaults={},comments=[]){
   $('#editor small').textContent='';
   for(const text of comments) $('#fields').append(el('p',text));
   for(const [name,label] of Object.entries(fields)){
-    const input=document.createElement(['body','content','message','feed'].includes(name)?'textarea':'input');
+    const input=document.createElement(['body','content','message','feed','text','value'].includes(name)?'textarea':'input');
     if(['password','email'].includes(name)){input.type=name; input.autocomplete=name==='password'?'new-password':'off';}
     input.name=name; input.required=!(page==='giftcard'&&name==='plan_id'); input.maxLength=2000;
     if(['amount','transfer_enable','month_price','percent','plan_id'].includes(name)){
@@ -115,6 +117,11 @@ function actions(row){
     });
     button('حذف',()=>edit('حذف','appstore/delete-'+kind,{},{id},[row.title||row.name]),true);
   }
+  if(page==='product'&&row.enabled){
+    if(row.delivery==='auto')button('افزودن موجودی',()=>edit('ثبت موجودی','product/import',{text:'هر سطر یک مورد برای تحویل'},{product_id:id},[row.name]));
+    change('توقف فروش','drop',{},true);
+  }
+  if(page==='deliveries'&&!row.delivered_at)button('تحویل',()=>edit('ثبت تحویل','product/deliver',{value:'محتوای تحویل'},{trade_no:row.trade_no},[row.name,row.trade_no]));
   if(page==='ticket'){
     button('گفت‌وگو',async()=>{
       const ticket=await api('ticket/fetch?id='+id);
@@ -153,7 +160,7 @@ function draw(){
 }
 async function load(){
   const seq=++sequence;
-  const [stats,list]=await Promise.all([api('stat/getStat'),api(['apps','banners'].includes(page)?'appstore/list':page+'/fetch')]);
+  const [stats,list]=await Promise.all([api('stat/getStat'),api(page==='deliveries'?'product/deliveries':['apps','banners'].includes(page)?'appstore/list':page+'/fetch')]);
   if(seq!==sequence)return;
   records=page==='apps'?list.categories.flatMap(c=>c.apps):page==='banners'?list.banners:list;
   $('#login').hidden=true; $('#app').hidden=false; $('#auth').reset();

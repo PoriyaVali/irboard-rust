@@ -29,6 +29,9 @@ pub(super) fn admin(db: &Db, route: &str, p: &V) -> Result<V> {
             };
             let count = optional(p, "limit_use")?.unwrap_or(1);
             let plan = optional(p, "plan_id")?;
+            if plan.is_some_and(|v| v <= 0) {
+                return Err(INVALID);
+            }
             let start = optional(p, "started_at")?;
             let end = optional(p, "ended_at")?;
             if !(1..=1000000).contains(&count)
