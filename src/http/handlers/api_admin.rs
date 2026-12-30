@@ -1,9 +1,9 @@
 use crate::models::{
     Administrator, AgentItem, AgentSource, AppBanner, AppCatalogItem, BotChannel, BotText, CardPayment, Coupon,
-    DeviceBan, Giftcard, KnowledgeArticle, LoyaltyLog, MusicSection, MusicSectionTrack, MusicTrack, Node, NodeExtra,
-    Notice, Order, OrderExtra, Payment, Plan, PlanExtra, Posting, Product, ProductDelivery, ProductItem, ReservedPlan,
-    ServerGroup, ServerRoute, Subscription, Ticket, TicketMessage, TunnelMap, User, UserGroup, UserGroupUsage,
-    UserNetwork, UserProfile,
+    DailyStat, DeviceBan, Giftcard, KnowledgeArticle, LoyaltyLog, MusicSection, MusicSectionTrack, MusicTrack, Node,
+    NodeExtra, Notice, Order, OrderExtra, Payment, Plan, PlanExtra, Posting, Product, ProductDelivery, ProductItem,
+    ReservedPlan, ServerGroup, ServerRoute, Subscription, Ticket, TicketMessage, TunnelMap, User, UserGroup,
+    UserGroupUsage, UserNetwork, UserProfile,
 };
 use crate::services::{
     access, auth_api, billing, commerce, content, device, logging, media_meta, platform, protocols, settings,
@@ -3934,4 +3934,395 @@ pub async fn agent_inspect_package(
 pub async fn system_backup(headers: HeaderMap, body: Option<axum::Json<Value>>) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, body.as_ref().and_then(|b| b_auth(b))).await?;
     Ok(Json(json!({ "data": platform::send_scheduled_backup().await? })))
+}
+
+pub async fn music_track_probe(
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<Value>,
+) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
+    let raw_url = body.get("url").and_then(Value::as_str).unwrap_or("");
+    let url = content::validate_public_https_url(raw_url, true)?;
+    Ok(Json(json!({ "data": content::probe_external_url(&url).await? })))
+}
+
+pub async fn music_track_change(
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<Value>,
+) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
+    let ids: Vec<u64> = body
+        .get("ids")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_u64).filter(|&id| id > 0).collect())
+        .unwrap_or_default();
+    if ids.is_empty() {
+        return Err(laravel::abort_with(422, "لیست شناسه‌های ترک الزامی است."));
+    }
+    let show = body.get("show").and_then(Value::as_bool);
+    let add_section = body.get("add_section").and_then(Value::as_u64).filter(|&s| s > 0);
+    let remove_section = body.get("remove_section").and_then(Value::as_u64).filter(|&s| s > 0);
+    let mut updated = 0usize;
+    for id in ids {
+        let Some(mut track) = MusicTrack::find(id).await? else {
+            continue;
+        };
+        if let Some(vis) = show {
+            update!(track { show: vis }).await?;
+        }
+        if let Some(sid) = add_section
+            && MusicSection::find(sid).await?.is_some()
+            && MusicSectionTrack::query()
+                .filter(MusicSectionTrack::section_id.eq(sid) & MusicSectionTrack::track_id.eq(track.id))
+                .first()
+                .await?
+                .is_none()
+        {
+            let _ = create!(MusicSectionTrack {
+                section_id: sid,
+                track_id: track.id,
+                sort: 0_i32,
+            })
+            .await?;
+        }
+        if let Some(sid) = remove_section {
+            let _ = MusicSectionTrack::query()
+                .filter(MusicSectionTrack::section_id.eq(sid) & MusicSectionTrack::track_id.eq(track.id))
+                .delete()
+                .await?;
+        }
+        updated += 1;
+    }
+    if updated > 0 {
+        content::bump_music_rev().await?;
+    }
+    Ok(Json(json!({ "data": { "updated": updated } })))
+}
+
+pub async fn stat_ranking(
+    headers: HeaderMap,
+    UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
+) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
+    let now = laravel::now().timestamp().as_second();
+    let today = now - now % 86400;
+    let start_at = q
+        .get("start_at")
+        .and_then(|s| s.parse::<i64>().ok())
+        .map(|ts| ts - ts.rem_euclid(86400))
+        .unwrap_or(today);
+    let kind = q.get("type").map(|s| s.trim().to_ascii_lowercase()).unwrap_or_default();
+    let data = match kind.as_str() {
+        "user" | "users" | "user_today" | "user_last" => platform::stat_user_rank(start_at).await?,
+        _ => platform::stat_server_rank_since(start_at).await?,
+    };
+    Ok(Json(json!({ "data": data })))
+}
+
+pub async fn stat_record(
+    headers: HeaderMap,
+    UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
+) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
+    let now = laravel::now().timestamp().as_second();
+    let today = now - now % 86400;
+    let start_at = q
+        .get("start_at")
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(today - 29 * 86400);
+    let end_at = q.get("end_at").and_then(|s| s.parse::<i64>().ok()).unwrap_or(now);
+    let kind = q.get("type").map(|s| s.trim().to_ascii_lowercase()).unwrap_or_default();
+    let rows = DailyStat::query()
+        .filter(DailyStat::day.ge(start_at) & DailyStat::day.le(end_at))
+        .order_by(DailyStat::day.asc())
+        .get()
+        .await?;
+    let mut out = Vec::new();
+    for r in rows {
+        match kind.as_str() {
+            "paid_total" => out.push(json!({ "type": "مبلغ پرداختی", "date": r.day, "value": r.paid_total })),
+            "paid_count" => out.push(json!({ "type": "تعداد پرداخت", "date": r.day, "value": r.paid_count })),
+            "order_total" => out.push(json!({ "type": "مبلغ سفارش", "date": r.day, "value": r.order_total })),
+            "order_count" => out.push(json!({ "type": "تعداد سفارش", "date": r.day, "value": r.order_count })),
+            "commission_total" => {
+                out.push(json!({ "type": "مبلغ کمیسیون", "date": r.day, "value": r.commission_total }))
+            }
+            "commission_count" => {
+                out.push(json!({ "type": "تعداد کمیسیون", "date": r.day, "value": r.commission_count }))
+            }
+            "register_count" => out.push(json!({ "type": "ثبت‌نام", "date": r.day, "value": r.register_count })),
+            "invite_count" => out.push(json!({ "type": "دعوت", "date": r.day, "value": r.invite_count })),
+            "transfer_used_total" => {
+                out.push(json!({ "type": "ترافیک مصرفی", "date": r.day, "value": r.transfer_used_total }))
+            }
+            _ => out.push(json!({
+                "id": r.id,
+                "day": r.day,
+                "order_count": r.order_count,
+                "order_total": r.order_total,
+                "commission_count": r.commission_count,
+                "commission_total": r.commission_total,
+                "paid_count": r.paid_count,
+                "paid_total": r.paid_total,
+                "register_count": r.register_count,
+                "invite_count": r.invite_count,
+                "transfer_used_total": r.transfer_used_total,
+            })),
+        }
+    }
+    Ok(Json(json!({ "data": out })))
+}
+
+fn known_themes() -> BTreeMap<&'static str, Value> {
+    let mut map = BTreeMap::new();
+    map.insert(
+        "irboard",
+        json!({
+            "name": "Irboard React",
+            "description": "پوسته اصلی مدرن و راست‌چین آیاربرد",
+            "version": "2.0.0",
+            "configs": [
+                { "field_name": "theme_sidebar", "field_type": "select", "label": "حالت منو", "default_value": "light" },
+                { "field_name": "theme_header", "field_type": "select", "label": "حالت هدر", "default_value": "light" },
+                { "field_name": "theme_color", "field_type": "select", "label": "رنگ قالب", "default_value": "default" },
+                { "field_name": "background_url", "field_type": "input", "label": "نشانی پس‌زمینه", "default_value": "" },
+                { "field_name": "custom_html", "field_type": "textarea", "label": "HTML سفارشی", "default_value": "" }
+            ]
+        }),
+    );
+    map.insert(
+        "v2board",
+        json!({
+            "name": "V2Board Classic",
+            "description": "پوسته سازگار با تنظیمات کلاسیک V2Board",
+            "version": "1.7.4",
+            "configs": [
+                { "field_name": "theme_sidebar", "field_type": "select", "label": "حالت منو", "default_value": "light" },
+                { "field_name": "theme_header", "field_type": "select", "label": "حالت هدر", "default_value": "light" },
+                { "field_name": "theme_color", "field_type": "select", "label": "رنگ قالب", "default_value": "default" },
+                { "field_name": "background_url", "field_type": "input", "label": "نشانی پس‌زمینه", "default_value": "" }
+            ]
+        }),
+    );
+    map
+}
+
+fn validate_theme_name(name: &str) -> laravel::Result<&'static str> {
+    match name.trim() {
+        "irboard" => Ok("irboard"),
+        "v2board" => Ok("v2board"),
+        _ => Err(laravel::abort_with(422, "نام قالب معتبر نیست.")),
+    }
+}
+
+pub async fn theme_get_themes(
+    headers: HeaderMap,
+    UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
+) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
+    let active = settings::get_or("frontend_theme", "irboard").await?;
+    let themes = known_themes();
+    Ok(Json(json!({
+        "data": {
+            "themes": themes,
+            "active": active,
+        }
+    })))
+}
+
+pub async fn theme_get_config(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
+    let name = validate_theme_name(body.get("name").and_then(Value::as_str).unwrap_or(""))?;
+    let raw = settings::get_or(&format!("theme_config:{name}"), "{}").await?;
+    let parsed: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
+    Ok(Json(json!({ "data": parsed })))
+}
+
+pub async fn theme_save_config(
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<Value>,
+) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
+    let name = validate_theme_name(body.get("name").and_then(Value::as_str).unwrap_or(""))?;
+    let cfg_val = match body.get("config") {
+        Some(Value::Object(obj)) => Value::Object(obj.clone()),
+        Some(Value::String(s)) => {
+            let decoded = BASE64_STANDARD
+                .decode(s.trim())
+                .map_err(|_| laravel::abort_with(422, "پیکربندی base64 قالب نامعتبر است."))?;
+            let val: Value = serde_json::from_slice(&decoded)
+                .map_err(|_| laravel::abort_with(422, "ساختار JSON قالب نامعتبر است."))?;
+            if !val.is_object() {
+                return Err(laravel::abort_with(422, "پیکربندی قالب باید یک آبجکت باشد."));
+            }
+            val
+        }
+        _ => return Err(laravel::abort_with(422, "پیکربندی قالب الزامی است.")),
+    };
+    let serialized = serde_json::to_string(&cfg_val).unwrap_or_else(|_| "{}".to_owned());
+    settings::set(&format!("theme_config:{name}"), serialized).await?;
+    Ok(Json(json!({ "data": cfg_val })))
+}
+
+pub async fn user_bulk_delete(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
+    let admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
+    let Some(filters) = body.get("filter").and_then(Value::as_array).filter(|a| !a.is_empty()) else {
+        return Err(laravel::abort_with(
+            422,
+            "برای حذف گروهی، حداقل یک فیلتر معتبر الزامی است.",
+        ));
+    };
+    let admins: BTreeSet<u64> = Administrator::query()
+        .get()
+        .await?
+        .into_iter()
+        .map(|a| a.user_id)
+        .collect();
+    let users = User::query().get().await?;
+    let profiles: BTreeMap<u64, UserProfile> = UserProfile::query()
+        .get()
+        .await?
+        .into_iter()
+        .map(|p| (p.user_id, p))
+        .collect();
+    let subs: BTreeMap<u64, Subscription> = Subscription::query()
+        .get()
+        .await?
+        .into_iter()
+        .map(|s| (s.user_id, s))
+        .collect();
+    let balances = load_balance_map().await?;
+    let now = laravel::now().timestamp().as_second();
+
+    let mut matched_ids = Vec::new();
+    for u in users {
+        if u.id == admin.user.id || admins.contains(&u.id) {
+            continue;
+        }
+        let prof = profiles.get(&u.id);
+        let sub = subs.get(&u.id);
+        let bal = *balances.get(&u.id).unwrap_or(&0);
+        let mut matches_all = true;
+        for f in filters {
+            let key = f.get("key").and_then(Value::as_str).unwrap_or("").trim();
+            let cond = f.get("condition").and_then(Value::as_str).unwrap_or("=").trim();
+            let raw_val = f.get("value");
+            let val_str = raw_val
+                .map(|v| match v {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                })
+                .unwrap_or_default();
+            let val_i64 = raw_val.and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())));
+            let ok = match key {
+                "id" => val_i64.is_some_and(|n| cmp_i64(u.id as i64, cond, n)),
+                "email" => cmp_str(&u.email, cond, &val_str),
+                "banned" => {
+                    let b = prof.is_some_and(|p| p.banned) as i64;
+                    val_i64.is_some_and(|n| cmp_i64(b, cond, n))
+                }
+                "expired_at" => {
+                    let exp = sub.map(|s| s.expires).unwrap_or(0);
+                    val_i64.is_some_and(|n| cmp_i64(exp, cond, n))
+                }
+                "expired" => {
+                    let is_exp = sub.is_some_and(|s| s.expires > 0 && s.expires < now);
+                    is_exp == (val_str == "1" || val_str.eq_ignore_ascii_case("true"))
+                }
+                "plan_id" => {
+                    let pid = sub.map(|s| s.plan_id as i64).unwrap_or(0);
+                    val_i64.is_some_and(|n| cmp_i64(pid, cond, n))
+                }
+                "balance" => val_i64.is_some_and(|n| cmp_i64(bal, cond, n)),
+                "invite_user_id" => {
+                    let inv = prof.and_then(|p| p.invite_user_id).unwrap_or(0);
+                    val_i64.is_some_and(|n| cmp_i64(inv, cond, n))
+                }
+                _ => return Err(laravel::abort_with(422, "فیلتر حذف گروهی نامعتبر است.")),
+            };
+            if !ok {
+                matches_all = false;
+                break;
+            }
+        }
+        if matches_all {
+            matched_ids.push(u.id);
+        }
+    }
+
+    let mut deleted = 0usize;
+    for uid in matched_ids {
+        if platform::drop_user(admin.user.id, uid).await.is_ok() {
+            deleted += 1;
+        }
+    }
+    Ok(Json(json!({ "data": deleted })))
+}
+
+fn cmp_i64(lhs: i64, cond: &str, rhs: i64) -> bool {
+    match cond {
+        "=" | "==" => lhs == rhs,
+        "!=" | "<>" => lhs != rhs,
+        ">" => lhs > rhs,
+        ">=" => lhs >= rhs,
+        "<" => lhs < rhs,
+        "<=" => lhs <= rhs,
+        _ => false,
+    }
+}
+
+fn cmp_str(lhs: &str, cond: &str, rhs: &str) -> bool {
+    let l = lhs.to_ascii_lowercase();
+    let r = rhs.to_ascii_lowercase();
+    match cond {
+        "=" | "==" => l == r,
+        "!=" | "<>" => l != r,
+        "~" | "like" | "LIKE" => l.contains(&r),
+        _ => false,
+    }
+}
+
+pub async fn user_set_invite(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
+    let user_id = body
+        .get("user_id")
+        .or_else(|| body.get("id"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if user_id == 0 {
+        return Err(laravel::abort_with(422, "شناسه کاربر الزامی است."));
+    }
+    let _user = User::find_or_fail(user_id).await?;
+    let inviter_id = if let Some(raw_id) = body.get("invite_user_id") {
+        if raw_id.is_null() {
+            None
+        } else {
+            let id = raw_id.as_u64().unwrap_or(0);
+            if id == 0 { None } else { Some(id) }
+        }
+    } else if let Some(email) = body.get("invite_email").and_then(Value::as_str) {
+        let email = email.trim().to_ascii_lowercase();
+        if email.is_empty() {
+            None
+        } else {
+            let inviter = User::first_where(User::email.eq(&email))
+                .await?
+                .ok_or_else(|| laravel::abort_with(404, "کاربر دعوت‌کننده یافت نشد."))?;
+            Some(inviter.id)
+        }
+    } else {
+        return Err(laravel::abort_with(422, "شناسه یا ایمیل معرف الزامی است."));
+    };
+    if let Some(inv_id) = inviter_id {
+        if inv_id == user_id {
+            return Err(laravel::abort_with(422, "کاربر نمی‌تواند معرف خودش باشد."));
+        }
+        let _inviter = User::find_or_fail(inv_id).await?;
+    }
+    let mut prof = auth_api::ensure_profile(user_id).await?;
+    update!(prof {
+        invite_user_id: inviter_id.map(|id| id as i64),
+    })
+    .await?;
+    Ok(Json(json!({ "data": true })))
 }

@@ -337,13 +337,40 @@ impl Mailable for VerificationMail {
 }
 
 pub async fn send_plain_mail(email: &str, subject: &str, body: &str, template: &str) -> laravel::Result<()> {
-    let res = mail::to(email)
-        .send(VerificationMail {
-            subject: subject.to_owned(),
-            body: body.to_owned(),
-        })
-        .await;
-    let err = res.as_ref().err().map(ToString::to_string);
+    let smtp_host = settings::get_or("email_host", "").await?;
+    let res: Result<(), String> = if !smtp_host.trim().is_empty() {
+        let port = settings::get_i64("email_port", 587).await?.clamp(1, 65535) as u16;
+        let username = settings::get_or("email_username", "").await?;
+        let password = settings::get_or("email_password", "").await?;
+        let encryption = settings::get_or("email_encryption", "tls").await?;
+        let from_address = settings::get_or("email_from_address", "").await?;
+        let from_address = if from_address.trim().is_empty() {
+            username.clone()
+        } else {
+            from_address
+        };
+        let from_name = settings::get_or("app_name", "Irboard").await?;
+        let cfg = crate::services::smtp::SmtpConfig {
+            host: smtp_host,
+            port,
+            username,
+            password,
+            encryption,
+            from_address,
+            from_name,
+        };
+        crate::services::smtp::send_mail(&cfg, email, subject, body).await
+    } else {
+        mail::to(email)
+            .send(VerificationMail {
+                subject: subject.to_owned(),
+                body: body.to_owned(),
+            })
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    };
+    let err = res.as_ref().err().cloned();
     if let Some(ref e) = err {
         tracing::error!(target: "irboard::mail", email = %email, template, error = %e, "mail delivery failed");
     } else {
@@ -356,7 +383,7 @@ pub async fn send_plain_mail(email: &str, subject: &str, body: &str, template: &
         error: err.as_deref(),
     })
     .await;
-    res.map(|_| ())
+    res.map_err(|e| laravel::abort_with(502, e))
 }
 
 /// Queue an email via `SendMailJob` (Redis DB 3 in production, inline when `QUEUE_CONNECTION=sync`).

@@ -254,10 +254,11 @@ async fn telegram_plans_menu() -> laravel::Result<(String, Option<Value>)> {
     if plans.is_empty() {
         return Ok(("فعلاً پلن فعالی ثبت نشده است.".into(), None));
     }
+    let currency = tg_currency().await;
     let mut lines = vec!["پلن‌های فعال اشتراک (برای خرید روی پلن بزنید):".to_owned()];
     let mut rows = Vec::new();
     for p in plans {
-        lines.push(format!("• {} — {} GiB — {} ریال", p.name, p.quota_gib, p.price));
+        lines.push(format!("• {} — {} GiB — {} {currency}", p.name, p.quota_gib, p.price));
         rows.push(json!([{
             "text": format!("خرید {} ({} GiB)", p.name, p.quota_gib),
             "callback_data": format!("tg_plan_{}", p.id)
@@ -266,10 +267,17 @@ async fn telegram_plans_menu() -> laravel::Result<(String, Option<Value>)> {
     Ok((lines.join("\n"), Some(json!({ "inline_keyboard": rows }))))
 }
 
+async fn tg_currency() -> String {
+    settings::get_or("currency_symbol", "تومان")
+        .await
+        .unwrap_or_else(|_| "تومان".to_owned())
+}
+
 async fn telegram_plan_periods(plan_id: u64) -> laravel::Result<(String, Option<Value>)> {
     let Some(plan) = Plan::find(plan_id).await? else {
         return Ok(("پلن یافت نشد.".into(), None));
     };
+    let currency = tg_currency().await;
     let pe = PlanExtra::first_where(PlanExtra::plan_id.eq(plan.id)).await?;
     let mut rows = Vec::new();
     let periods: Vec<(&str, &str, Option<i64>)> = vec![
@@ -288,7 +296,7 @@ async fn telegram_plan_periods(plan_id: u64) -> laravel::Result<(String, Option<
             && val >= 0
         {
             rows.push(json!([{
-                "text": format!("{label} — {val} ریال"),
+                "text": format!("{label} — {val} {currency}"),
                 "callback_data": format!("tg_order_{}_{}", plan.id, key)
             }]));
         }
@@ -337,13 +345,14 @@ async fn telegram_create_order(from_id: i64, plan_id: u64, period: &str) -> lara
             None,
         ));
     }
+    let currency = tg_currency().await;
     let rows = vec![
         json!([{ "text": "💳 پرداخت آنلاین (زیبال)", "callback_data": format!("tg_pay_zibal_{}", extra.trade_no) }]),
         json!([{ "text": "🏦 پرداخت کارت‌به‌کارت", "callback_data": format!("tg_pay_card_{}", extra.trade_no) }]),
     ];
     Ok((
         format!(
-            "سفارش {} ثبت شد.\nمبلغ قابل پرداخت: {} ریال\nموجودی کیف پول شما: {} ریال\nروش پرداخت را انتخاب کنید:",
+            "سفارش {} ثبت شد.\nمبلغ قابل پرداخت: {} {currency}\nموجودی کیف پول شما: {} {currency}\nروش پرداخت را انتخاب کنید:",
             extra.trade_no, order.amount, bal
         ),
         Some(json!({ "inline_keyboard": rows })),
@@ -405,7 +414,7 @@ pub async fn handle_telegram_webhook(payload: &Value) -> laravel::Result<Value> 
     let rest: String = text.strip_prefix(raw_cmd).unwrap_or("").trim().to_owned();
 
     // Force-join channel verification before non-bind commands
-    if !matches!(cmd.as_str(), "/bind" | "/unbind")
+    if !matches!(cmd.as_str(), "/bind" | "/rebind" | "/unbind")
         && !(cmd == "/start" && arg.starts_with("bind_"))
         && let Some((prompt, kb)) = check_bot_channels(from_id).await?
     {
@@ -427,6 +436,7 @@ pub async fn handle_telegram_webhook(payload: &Value) -> laravel::Result<Value> 
         {
             let _ = commerce::card_payment_info(prof.user_id, &trade).await;
         }
+        let currency = tg_currency().await;
         let reply = match commerce::card_payment_claim(prof.user_id, &trade, Some(text), None).await {
             Ok(cp) => {
                 update!(st {
@@ -435,7 +445,7 @@ pub async fn handle_telegram_webhook(payload: &Value) -> laravel::Result<Value> 
                 })
                 .await?;
                 let admin_msg = format!(
-                    "درخواست کارت‌به‌کارت جدید #{}\nسفارش: {}\nکد پیگیری: {}\nمبلغ: {} ریال",
+                    "درخواست کارت‌به‌کارت جدید #{}\nسفارش: {}\nکد پیگیری: {}\nمبلغ: {} {currency}",
                     cp.id, trade, text, cp.expected_amount
                 );
                 let _ = notify_admins_telegram(&admin_msg).await;
@@ -450,6 +460,7 @@ pub async fn handle_telegram_webhook(payload: &Value) -> laravel::Result<Value> 
     let (reply, markup): (String, Option<Value>) = match cmd.as_str() {
         "/start" if arg.starts_with("bind_") => (bind_telegram_code(from_id, arg.trim_start_matches("bind_")).await?, None),
         "/bind" => (bind_telegram_code(from_id, arg).await?, None),
+        "/rebind" => (rebind_telegram_account(from_id, arg).await?, None),
         "/unbind" => {
             if let Some(mut prof) = UserProfile::first_where(UserProfile::telegram_id.eq(Some(from_id))).await? {
                 update!(prof {
@@ -462,7 +473,7 @@ pub async fn handle_telegram_webhook(payload: &Value) -> laravel::Result<Value> 
             }
         }
         "/start" | "/menu" => (
-            "به ربات ایربورد خوش آمدید.\nدستورات: /bind <کد> | /buy | /trial | /traffic | /plans | /getlatesturl | /ticket موضوع|پیام | /unbind".into(),
+            "به ربات ایربورد خوش آمدید.\nدستورات: /bind <کد> | /rebind <کد یا توکن> | /buy | /trial | /traffic | /plans | /getlatesturl | /ticket موضوع|پیام | /unbind".into(),
             Some(json!({
                 "inline_keyboard": [
                     [{ "text": "🛒 خرید اشتراک", "callback_data": "tg_buy" }, { "text": "🎁 اکانت تست", "callback_data": "tg_trial" }],
@@ -482,18 +493,19 @@ pub async fn handle_telegram_webhook(payload: &Value) -> laravel::Result<Value> 
         "/traffic" | "/services" | "/account" => {
             if let Some(prof) = UserProfile::first_where(UserProfile::telegram_id.eq(Some(from_id))).await? {
                 let bal = billing::balance(prof.user_id).await?;
+                let currency = tg_currency().await;
                 if let Some(sub) = Subscription::first_where(Subscription::user_id.eq(prof.user_id)).await? {
                     let used_gb = sub.used_bytes as f64 / protocols::BYTES_PER_GB as f64;
                     let total_gb = sub.quota_bytes as f64 / protocols::BYTES_PER_GB as f64;
                     (
                         format!(
-                            "مصرف: {used_gb:.2} از {total_gb:.2} GiB\nاعتبار کیف پول: {bal} ریال\nامتیاز وفاداری: {}",
+                            "مصرف: {used_gb:.2} از {total_gb:.2} GiB\nاعتبار کیف پول: {bal} {currency}\nامتیاز وفاداری: {}",
                             prof.loyalty_points
                         ),
                         None,
                     )
                 } else {
-                    (format!("اشتراک فعالی ندارید.\nاعتبار کیف پول: {bal} ریال"), None)
+                    (format!("اشتراک فعالی ندارید.\nاعتبار کیف پول: {bal} {currency}"), None)
                 }
             } else {
                 ("ابتدا حساب خود را با دستور /bind <کد> متصل کنید.".into(), None)
@@ -540,27 +552,18 @@ pub async fn handle_telegram_webhook(payload: &Value) -> laravel::Result<Value> 
                 ("ابتدا حساب خود را متصل کنید.".into(), None)
             }
         }
-        "/admin" | "/search" => {
+        "/admin" | "/search" | "/edit" | "/backup" => {
             if let Some(prof) = UserProfile::first_where(UserProfile::telegram_id.eq(Some(from_id))).await?
                 && Administrator::check(prof.user_id).await?
             {
-                if cmd == "/search" && !arg.is_empty() {
-                    if let Some(u) = User::first_where(User::email.eq(arg.to_ascii_lowercase())).await? {
-                        let bal = billing::balance(u.id).await?;
-                        (format!("کاربر #{}: {} | اعتبار: {bal}", u.id, u.email), None)
-                    } else {
-                        ("کاربری با این ایمیل پیدا نشد.".into(), None)
-                    }
-                } else {
-                    let stats = stat_overview().await?;
-                    (
-                        format!(
-                            "پنل مدیریت\nکل کاربران: {}\nسفارش‌های پرداخت‌شده: {}\nتیکت‌های باز: {}",
-                            stats["total_users"], stats["paid_orders"], stats["open_tickets"]
-                        ),
-                        None,
-                    )
-                }
+                let reply = match cmd.as_str() {
+                    "/backup" => tg_cmd_backup(from_id, &rest).await?,
+                    "/search" => tg_cmd_search(&rest).await?,
+                    "/admin" => tg_cmd_admin(prof.user_id, &rest).await?,
+                    "/edit" => tg_cmd_edit(&rest).await?,
+                    _ => unreachable!(),
+                };
+                (reply, None)
             } else {
                 ("این دستور مخصوص مدیران است.".into(), None)
             }
@@ -598,12 +601,16 @@ async fn handle_telegram_callback(from_id: i64, data: &str) -> laravel::Result<(
     if data == "tg_status" {
         if let Some(prof) = UserProfile::first_where(UserProfile::telegram_id.eq(Some(from_id))).await? {
             let bal = billing::balance(prof.user_id).await?;
+            let currency = tg_currency().await;
             if let Some(sub) = Subscription::first_where(Subscription::user_id.eq(prof.user_id)).await? {
                 let used = sub.used_bytes as f64 / protocols::BYTES_PER_GB as f64;
                 let total = sub.quota_bytes as f64 / protocols::BYTES_PER_GB as f64;
-                return Ok((format!("مصرف: {used:.2} / {total:.2} GiB | کیف پول: {bal} ریال"), None));
+                return Ok((
+                    format!("مصرف: {used:.2} / {total:.2} GiB | کیف پول: {bal} {currency}"),
+                    None,
+                ));
             }
-            return Ok((format!("اشتراک فعالی ندارید. کیف پول: {bal} ریال"), None));
+            return Ok((format!("اشتراک فعالی ندارید. کیف پول: {bal} {currency}"), None));
         }
         return Ok(("ابتدا حساب خود را با دستور /bind <کد> متصل کنید.".into(), None));
     }
@@ -644,13 +651,14 @@ async fn handle_telegram_callback(from_id: i64, data: &str) -> laravel::Result<(
     if let Some(trade_no) = data.strip_prefix("tg_pay_card_")
         && let Some(prof) = UserProfile::first_where(UserProfile::telegram_id.eq(Some(from_id))).await?
     {
+        let currency = tg_currency().await;
         let info = commerce::card_payment_info(prof.user_id, trade_no).await?;
         let mut st = ensure_bot_state(from_id, Some(prof.user_id)).await?;
         let next_step = format!("card_tracking:{trade_no}");
         update!(st { step: &next_step }).await?;
         return Ok((
             format!(
-                "پرداخت کارت‌به‌کارت سفارش {trade_no}\nشماره کارت: {}\nبه نام: {}\nمبلغ: {} ریال\nپس از واریز، شماره پیگیری را همین‌جا ارسال کنید.",
+                "پرداخت کارت‌به‌کارت سفارش {trade_no}\nشماره کارت: {}\nبه نام: {}\nمبلغ: {} {currency}\nپس از واریز، شماره پیگیری را همین‌جا ارسال کنید.",
                 info["card_number"].as_str().unwrap_or("—"),
                 info["card_holder"].as_str().unwrap_or("—"),
                 info["expected_amount"].as_i64().unwrap_or(0)
@@ -706,6 +714,586 @@ async fn bind_telegram_code(telegram_id: i64, raw_code: &str) -> laravel::Result
     .await?;
     update!(entry { used_at: Some(now) }).await?;
     Ok("حساب شما با موفقیت به تلگرام متصل شد.".into())
+}
+
+async fn rebind_telegram_account(telegram_id: i64, raw: &str) -> laravel::Result<String> {
+    let token_or_code = raw.trim();
+    if token_or_code.is_empty() {
+        return Ok("استفاده: /rebind <کد اتصال یا توکن اشتراک>".into());
+    }
+    let now = laravel::now().timestamp().as_second();
+    // 1. Try one-time link code first
+    let code_upper = token_or_code.to_uppercase();
+    let code_hash = access::hash(&code_upper);
+    let mut target_user_id: Option<u64> = None;
+    if let Some(mut entry) = TelegramLinkCode::query()
+        .filter(TelegramLinkCode::code_hash.eq(&code_hash) & TelegramLinkCode::used_at.is_null())
+        .first()
+        .await?
+        && entry.expires_at >= now
+    {
+        target_user_id = Some(entry.user_id);
+        update!(entry { used_at: Some(now) }).await?;
+    }
+    // 2. Fallback to permanent AccessKey token
+    if target_user_id.is_none()
+        && let Some(key) = AccessKey::first_where(AccessKey::token.eq(token_or_code)).await?
+    {
+        target_user_id = Some(key.user_id);
+    }
+    let Some(uid) = target_user_id else {
+        return Ok("کد یا توکن اشتراک نامعتبر است.".into());
+    };
+    // Unbind any prior profile attached to this telegram_id
+    if let Some(mut prev) = UserProfile::first_where(UserProfile::telegram_id.eq(Some(telegram_id))).await?
+        && prev.user_id != uid
+    {
+        update!(prev {
+            telegram_id: None::<i64>
+        })
+        .await?;
+    }
+    let mut prof = auth_api::ensure_profile(uid).await?;
+    update!(prof {
+        telegram_id: Some(telegram_id)
+    })
+    .await?;
+    let email = User::find(uid).await?.map(|u| u.email).unwrap_or_default();
+    Ok(format!("حساب {email} (#{uid}) با موفقیت به این تلگرام بازمتصل شد."))
+}
+
+async fn tg_cmd_backup(admin_tg_id: i64, rest: &str) -> laravel::Result<String> {
+    let sub = rest.trim().to_ascii_lowercase();
+    if sub.is_empty() || sub == "status" {
+        let interval = settings::get_or("backup_interval", "0").await?;
+        let chat = settings::get_or("backup_admin_chat", "تنظیم‌نشده").await?;
+        return Ok(format!(
+            "وضعیت بکاپ خودکار:\nبازه (دقیقه): {interval}\nچت مقصد: {chat}\nدستورات: /backup now | /backup 0 | /backup <دقیقه>"
+        ));
+    }
+    if sub == "now" {
+        let res = send_scheduled_backup().await?;
+        let bytes = res["bytes"].as_u64().unwrap_or(0);
+        let sent = res["sent"].as_bool().unwrap_or(false);
+        return Ok(format!("بکاپ اجرا شد.\nحجم: {bytes} بایت\nارسال به تلگرام: {sent}"));
+    }
+    let Ok(mins) = sub.parse::<i64>() else {
+        return Ok("مقدار نامعتبر است. مثال: /backup 60 یا /backup now یا /backup 0".into());
+    };
+    if mins <= 0 {
+        settings::set("backup_interval", "0").await?;
+        return Ok("بکاپ زمان‌بندی‌شده غیرفعال شد.".into());
+    }
+    let clamped = mins.clamp(5, 10080);
+    settings::set("backup_interval", clamped.to_string()).await?;
+    settings::set("backup_admin_chat", admin_tg_id.to_string()).await?;
+    Ok(format!(
+        "بکاپ خودکار هر {clamped} دقیقه به این چت ({admin_tg_id}) ارسال خواهد شد."
+    ))
+}
+
+async fn format_tg_user_detail(u: &User) -> laravel::Result<String> {
+    let prof = auth_api::ensure_profile(u.id).await?;
+    let bal = billing::balance(u.id).await?;
+    let currency = tg_currency().await;
+    let is_admin = Administrator::check(u.id).await?;
+    let key = AccessKey::first_where(AccessKey::user_id.eq(u.id)).await?;
+    let sub = Subscription::first_where(Subscription::user_id.eq(u.id)).await?;
+    let sub_info = match sub {
+        Some(s) => {
+            let used = s.used_bytes as f64 / protocols::BYTES_PER_GB as f64;
+            let total = s.quota_bytes as f64 / protocols::BYTES_PER_GB as f64;
+            format!(
+                "پلن #{} | مصرف: {used:.2}/{total:.2} GiB | انقضا: {}",
+                s.plan_id, s.expires
+            )
+        }
+        None => "بدون اشتراک فعال".to_owned(),
+    };
+    Ok(format!(
+        "کاربر #{} ({})\nنقش: {} | وضعیت: {}\nکیف پول: {bal} {currency} | دستگاه: {}\nتلگرام: {}\nUUID: {}\nتوکن: {}\n{sub_info}",
+        u.id,
+        u.email,
+        if is_admin { "مدیر" } else { "کاربر" },
+        if prof.banned { "مسدود" } else { "فعال" },
+        prof.device_limit,
+        prof.telegram_id.map(|t| t.to_string()).unwrap_or_else(|| "—".into()),
+        key.as_ref().map(|k| k.uuid.as_str()).unwrap_or("—"),
+        key.as_ref().map(|k| k.token.as_str()).unwrap_or("—"),
+    ))
+}
+
+async fn tg_cmd_search(rest: &str) -> laravel::Result<String> {
+    let mut parts = rest.split_whitespace();
+    let Some(first) = parts.next() else {
+        return Ok("استفاده: /search [email|uuid|token|info] <عبارت>".into());
+    };
+    let (mode, query) = match first.to_ascii_lowercase().as_str() {
+        "email" | "uuid" | "token" | "info" => {
+            let q = parts.next().unwrap_or("");
+            if q.is_empty() {
+                return Ok("عبارت جستجو را وارد کنید.".into());
+            }
+            (first.to_ascii_lowercase(), q.to_owned())
+        }
+        _ => ("auto".to_owned(), first.to_owned()),
+    };
+    let user = match mode.as_str() {
+        "uuid" => {
+            if let Some(k) = AccessKey::first_where(AccessKey::uuid.eq(&query)).await? {
+                User::find(k.user_id).await?
+            } else {
+                None
+            }
+        }
+        "token" => {
+            if let Some(k) = AccessKey::first_where(AccessKey::token.eq(&query)).await? {
+                User::find(k.user_id).await?
+            } else {
+                None
+            }
+        }
+        "email" => User::first_where(User::email.eq(query.to_ascii_lowercase())).await?,
+        _ => {
+            if let Ok(id) = query.parse::<u64>() {
+                User::find(id).await?
+            } else if let Some(u) = User::first_where(User::email.eq(query.to_ascii_lowercase())).await? {
+                Some(u)
+            } else if let Some(k) = AccessKey::first_where(AccessKey::uuid.eq(&query)).await? {
+                User::find(k.user_id).await?
+            } else if let Some(k) = AccessKey::first_where(AccessKey::token.eq(&query)).await? {
+                User::find(k.user_id).await?
+            } else {
+                None
+            }
+        }
+    };
+    let Some(u) = user else {
+        return Ok("کاربری با این مشخصات پیدا نشد.".into());
+    };
+    format_tg_user_detail(&u).await
+}
+
+async fn resolve_tg_user(target: &str) -> laravel::Result<Option<User>> {
+    let t = target.trim();
+    if t.is_empty() {
+        return Ok(None);
+    }
+    if let Ok(id) = t.parse::<u64>() {
+        return User::find(id).await;
+    }
+    if let Some(u) = User::first_where(User::email.eq(t.to_ascii_lowercase())).await? {
+        return Ok(Some(u));
+    }
+    if let Some(k) = AccessKey::first_where(AccessKey::uuid.eq(t)).await? {
+        return User::find(k.user_id).await;
+    }
+    if let Some(k) = AccessKey::first_where(AccessKey::token.eq(t)).await? {
+        return User::find(k.user_id).await;
+    }
+    Ok(None)
+}
+
+async fn tg_cmd_admin(admin_user_id: u64, rest: &str) -> laravel::Result<String> {
+    let mut parts = rest.split_whitespace();
+    let sub = parts.next().unwrap_or("stats").to_ascii_lowercase();
+    let arg = parts.next().unwrap_or("");
+    match sub.as_str() {
+        "menu" | "help" => Ok(
+            "دستورات /admin:\nstats | users | admins | search <q> | profile <user>\nban <user> | unban <user> | delete <user>\nmakeadmin <user> | removeadmin <user>\ntelegram <user> | uuid <user> | resetuuid <user> | token <user> | resettoken <user>\nهمچنین: /edit | /search | /backup".into(),
+        ),
+        "stats" => {
+            let stats = stat_overview().await?;
+            Ok(format!(
+                "پنل مدیریت\nکل کاربران: {}\nسفارش‌های پرداخت‌شده: {}\nتیکت‌های باز: {}",
+                stats["total_users"], stats["paid_orders"], stats["open_tickets"]
+            ))
+        }
+        "users" => {
+            let users = User::query().order_by(User::id.desc()).limit(20).get().await?;
+            let lines: Vec<String> = users
+                .into_iter()
+                .map(|u| format!("#{} — {}", u.id, u.email))
+                .collect();
+            Ok(if lines.is_empty() {
+                "کاربری ثبت نشده است.".into()
+            } else {
+                format!("آخرین کاربران:\n{}", lines.join("\n"))
+            })
+        }
+        "admins" => {
+            let admins = Administrator::query().get().await?;
+            let mut lines = Vec::new();
+            for a in admins {
+                let email = User::find(a.user_id).await?.map(|u| u.email).unwrap_or_default();
+                lines.push(format!("#{} — {email}", a.user_id));
+            }
+            Ok(format!("مدیران سیستم:\n{}", lines.join("\n")))
+        }
+        "search" => {
+            let tail = parts.collect::<Vec<_>>().join(" ");
+            let q = if tail.is_empty() {
+                arg.to_owned()
+            } else {
+                format!("{arg} {tail}")
+            };
+            tg_cmd_search(&q).await
+        }
+        "profile" => {
+            let Some(u) = resolve_tg_user(arg).await? else {
+                return Ok("کاربر یافت نشد.".into());
+            };
+            format_tg_user_detail(&u).await
+        }
+        "ban" => {
+            let Some(u) = resolve_tg_user(arg).await? else {
+                return Ok("کاربر یافت نشد.".into());
+            };
+            if u.id == admin_user_id || Administrator::check(u.id).await? {
+                return Ok("امکان مسدود کردن خودتان یا سایر مدیران وجود ندارد.".into());
+            }
+            let mut prof = auth_api::ensure_profile(u.id).await?;
+            update!(prof { banned: true }).await?;
+            auth_api::revoke_all_sessions(u.id).await?;
+            Ok(format!("کاربر #{} ({}) مسدود شد.", u.id, u.email))
+        }
+        "unban" => {
+            let Some(u) = resolve_tg_user(arg).await? else {
+                return Ok("کاربر یافت نشد.".into());
+            };
+            let mut prof = auth_api::ensure_profile(u.id).await?;
+            update!(prof { banned: false }).await?;
+            Ok(format!("رفع مسدودیت کاربر #{} ({}) انجام شد.", u.id, u.email))
+        }
+        "delete" => {
+            let Some(u) = resolve_tg_user(arg).await? else {
+                return Ok("کاربر یافت نشد.".into());
+            };
+            if u.id == admin_user_id || Administrator::check(u.id).await? {
+                return Ok("امکان حذف خودتان یا سایر مدیران وجود ندارد.".into());
+            }
+            drop_user(admin_user_id, u.id).await?;
+            Ok(format!("کاربر #{} ({}) حذف شد.", u.id, u.email))
+        }
+        "makeadmin" => {
+            let Some(u) = resolve_tg_user(arg).await? else {
+                return Ok("کاربر یافت نشد.".into());
+            };
+            if !Administrator::check(u.id).await? {
+                create!(Administrator { user_id: u.id }).await?;
+            }
+            Ok(format!("کاربر #{} ({}) به مدیر ارتقا یافت.", u.id, u.email))
+        }
+        "removeadmin" => {
+            let Some(u) = resolve_tg_user(arg).await? else {
+                return Ok("کاربر یافت نشد.".into());
+            };
+            if u.id == admin_user_id {
+                return Ok("نمی‌توانید دسترسی مدیریت خودتان را حذف کنید.".into());
+            }
+            Administrator::query()
+                .filter(Administrator::user_id.eq(u.id))
+                .delete()
+                .await?;
+            Ok(format!("دسترسی مدیریت کاربر #{} ({}) حذف شد.", u.id, u.email))
+        }
+        "telegram" => {
+            let Some(u) = resolve_tg_user(arg).await? else {
+                return Ok("کاربر یافت نشد.".into());
+            };
+            let prof = auth_api::ensure_profile(u.id).await?;
+            Ok(format!(
+                "تلگرام کاربر #{}: {}",
+                u.id,
+                prof.telegram_id.map(|t| t.to_string()).unwrap_or_else(|| "متصل نیست".into())
+            ))
+        }
+        "uuid" => {
+            let Some(u) = resolve_tg_user(arg).await? else {
+                return Ok("کاربر یافت نشد.".into());
+            };
+            let key = auth_api::ensure_access_key(u.id).await?;
+            Ok(format!("UUID کاربر #{}: {}", u.id, key.uuid))
+        }
+        "resetuuid" | "resettoken" => {
+            let Some(u) = resolve_tg_user(arg).await? else {
+                return Ok("کاربر یافت نشد.".into());
+            };
+            access::issue(u.id, true).await?;
+            let key = auth_api::ensure_access_key(u.id).await?;
+            Ok(format!(
+                "اعتبارنامه کاربر #{} بازنشانی شد.\nUUID: {}\nToken: {}",
+                u.id, key.uuid, key.token
+            ))
+        }
+        "token" => {
+            let Some(u) = resolve_tg_user(arg).await? else {
+                return Ok("کاربر یافت نشد.".into());
+            };
+            let key = auth_api::ensure_access_key(u.id).await?;
+            Ok(format!("Token کاربر #{}: {}", u.id, key.token))
+        }
+        _ => Ok("زیر‌دستور ناشناخته. /admin menu را ارسال کنید.".into()),
+    }
+}
+
+/// Parse human time delta such as `30`, `30d`, `6m`, `2y`, `1y6m15d`, or `-30d` into seconds.
+pub fn parse_time_delta_seconds(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (sign, s) = if let Some(r) = trimmed.strip_prefix('-') {
+        (-1i64, r)
+    } else if let Some(r) = trimmed.strip_prefix('+') {
+        (1i64, r)
+    } else {
+        (1i64, trimmed.as_str())
+    };
+    if s.is_empty() {
+        return None;
+    }
+    if s.bytes().all(|b| b.is_ascii_digit()) {
+        return s.parse::<i64>().ok().map(|d| sign * d * 86_400);
+    }
+    let mut total_days = 0i64;
+    let mut num = String::new();
+    let mut matched = false;
+    for ch in s.chars() {
+        if ch.is_ascii_digit() {
+            num.push(ch);
+        } else {
+            let n = num.parse::<i64>().ok()?;
+            num.clear();
+            let mult = match ch {
+                'd' => 1,
+                'm' => 30,
+                'y' => 365,
+                _ => return None,
+            };
+            total_days += n * mult;
+            matched = true;
+        }
+    }
+    if !num.is_empty() || !matched {
+        return None;
+    }
+    Some(sign * total_days * 86_400)
+}
+
+async fn filter_users_for_tg(filter: &str) -> laravel::Result<Vec<User>> {
+    let f = filter.trim().to_ascii_lowercase();
+    if f == "all" {
+        return User::query().get().await;
+    }
+    let now = laravel::now().timestamp().as_second();
+    if let Some(pid_s) = f.strip_prefix("plan:")
+        && let Ok(pid) = pid_s.parse::<u64>()
+    {
+        let subs = Subscription::query()
+            .filter(Subscription::plan_id.eq(pid))
+            .get()
+            .await?;
+        let mut out = Vec::new();
+        for s in subs {
+            if let Some(u) = User::find(s.user_id).await? {
+                out.push(u);
+            }
+        }
+        return Ok(out);
+    }
+    if matches!(f.as_str(), "active" | "expired" | "banned") {
+        let users = User::query().get().await?;
+        let mut out = Vec::new();
+        for u in users {
+            match f.as_str() {
+                "banned" => {
+                    if let Some(p) = UserProfile::first_where(UserProfile::user_id.eq(u.id)).await?
+                        && p.banned
+                    {
+                        out.push(u);
+                    }
+                }
+                "active" => {
+                    if let Some(s) = Subscription::first_where(Subscription::user_id.eq(u.id)).await?
+                        && s.expires > now
+                    {
+                        out.push(u);
+                    }
+                }
+                "expired" => {
+                    if let Some(s) = Subscription::first_where(Subscription::user_id.eq(u.id)).await?
+                        && s.expires > 0
+                        && s.expires <= now
+                    {
+                        out.push(u);
+                    }
+                }
+                _ => {}
+            }
+        }
+        return Ok(out);
+    }
+    if let Some(u) = resolve_tg_user(&f).await? {
+        return Ok(vec![u]);
+    }
+    // Unknown filter must return empty vector (never silently match all users)
+    Ok(Vec::new())
+}
+
+async fn tg_cmd_edit(rest: &str) -> laravel::Result<String> {
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    if parts.is_empty() {
+        return Ok(
+            "استفاده:\n/edit count <all|active|expired|banned|plan:ID>\n/edit expire <target> <30d|-7d|1y2m>\n/edit traffic <target> <+GB|-GB|GB>\n/edit reset <target>\n/edit plan <target> <plan_id>\n/edit balance <target> <+amount|-amount>\n/edit device <target> <limit>\n/edit status <target> <ban|unban>".into(),
+        );
+    }
+    let action = parts[0].to_ascii_lowercase();
+    if action == "count" {
+        let filter = parts.get(1).copied().unwrap_or("");
+        let users = filter_users_for_tg(filter).await?;
+        return Ok(format!("تعداد کاربران منطبق با «{filter}»: {}", users.len()));
+    }
+    let Some(target) = parts.get(1).copied() else {
+        return Ok("هدف را مشخص کنید (شناسه، ایمیل، all، active، expired، banned، یا plan:ID).".into());
+    };
+    let users = filter_users_for_tg(target).await?;
+    if users.is_empty() {
+        return Ok(format!("هیچ کاربری برای فیلتر «{target}» یافت نشد."));
+    }
+    let val = parts.get(2).copied().unwrap_or("");
+    let mut updated = 0usize;
+    match action.as_str() {
+        "expire" => {
+            let Some(delta) = parse_time_delta_seconds(val) else {
+                return Ok("فرمت زمان نامعتبر است. مثال: 30d یا -15d یا 1y6m".into());
+            };
+            let now = laravel::now().timestamp().as_second();
+            for u in users {
+                if let Some(mut sub) = Subscription::first_where(Subscription::user_id.eq(u.id)).await? {
+                    let base = sub.expires.max(now);
+                    let next = (base + delta).max(now);
+                    update!(sub { expires: next }).await?;
+                    updated += 1;
+                }
+            }
+            Ok(format!("تاریخ انقضای {updated} کاربر به‌روزرسانی شد."))
+        }
+        "traffic" => {
+            let is_delta = val.starts_with('+') || val.starts_with('-');
+            let Ok(gb) = val.parse::<i64>() else {
+                return Ok("مقدار ترافیک (GB) نامعتبر است.".into());
+            };
+            let bytes = gb.saturating_mul(protocols::BYTES_PER_GB);
+            for u in users {
+                if let Some(mut sub) = Subscription::first_where(Subscription::user_id.eq(u.id)).await? {
+                    let next = if is_delta {
+                        (sub.quota_bytes + bytes).max(0)
+                    } else {
+                        bytes.max(0)
+                    };
+                    update!(sub { quota_bytes: next }).await?;
+                    updated += 1;
+                }
+            }
+            Ok(format!("حجم ترافیک {updated} کاربر به‌روزرسانی شد."))
+        }
+        "reset" => {
+            for u in users {
+                if let Some(mut sub) = Subscription::first_where(Subscription::user_id.eq(u.id)).await? {
+                    update!(sub {
+                        used_bytes: 0_i64,
+                        uploaded: 0_i64,
+                    })
+                    .await?;
+                    updated += 1;
+                }
+            }
+            Ok(format!("مصرف {updated} کاربر صفر شد."))
+        }
+        "plan" => {
+            let Ok(plan_id) = val.parse::<u64>() else {
+                return Ok("شناسه پلن نامعتبر است.".into());
+            };
+            let Some(plan) = Plan::find(plan_id).await? else {
+                return Ok("پلن یافت نشد.".into());
+            };
+            let now = laravel::now().timestamp().as_second();
+            for u in users {
+                if let Some(mut sub) = Subscription::first_where(Subscription::user_id.eq(u.id)).await? {
+                    update!(sub { plan_id: plan.id }).await?;
+                } else {
+                    create!(Subscription {
+                        user_id: u.id,
+                        plan_id: plan.id,
+                        expires: now + (plan.months as i64 * 30 * 86_400),
+                        quota_bytes: plan.quota_gib.saturating_mul(protocols::BYTES_PER_GB),
+                        used_bytes: 0_i64,
+                        uploaded: 0_i64,
+                    })
+                    .await?;
+                }
+                updated += 1;
+            }
+            Ok(format!("پلن {updated} کاربر به «{}» تغییر یافت.", plan.name))
+        }
+        "balance" => {
+            let Ok(amount) = val.parse::<i64>() else {
+                return Ok("مبلغ نامعتبر است.".into());
+            };
+            if amount == 0 {
+                return Ok("مبلغ نباید صفر باشد.".into());
+            }
+            let reference = format!("tg-edit-{}", Uuid::new_v4().simple());
+            for u in users {
+                let _ = create!(Posting {
+                    user_id: u.id,
+                    amount,
+                    reference: &reference,
+                })
+                .await?;
+                updated += 1;
+            }
+            Ok(format!("موجودی کیف پول {updated} کاربر به مقدار {amount} تغییر یافت."))
+        }
+        "device" => {
+            let Ok(limit) = val.parse::<i32>() else {
+                return Ok("تعداد دستگاه نامعتبر است.".into());
+            };
+            for u in users {
+                let mut prof = auth_api::ensure_profile(u.id).await?;
+                update!(prof {
+                    device_limit: limit.max(0),
+                })
+                .await?;
+                updated += 1;
+            }
+            Ok(format!("محدودیت دستگاه {updated} کاربر روی {limit} تنظیم شد."))
+        }
+        "status" => {
+            let ban = match val.to_ascii_lowercase().as_str() {
+                "ban" | "1" | "true" => true,
+                "unban" | "0" | "false" => false,
+                _ => return Ok("وضعیت باید ban یا unban باشد.".into()),
+            };
+            for u in users {
+                if ban && Administrator::check(u.id).await? {
+                    continue;
+                }
+                let mut prof = auth_api::ensure_profile(u.id).await?;
+                update!(prof { banned: ban }).await?;
+                if ban {
+                    auth_api::revoke_all_sessions(u.id).await?;
+                }
+                updated += 1;
+            }
+            Ok(format!(
+                "وضعیت {updated} کاربر به «{}» تغییر یافت.",
+                if ban { "مسدود" } else { "فعال" }
+            ))
+        }
+        _ => Ok("عملیات /edit ناشناخته است.".into()),
+    }
 }
 
 fn extract_ticket_id(text: &str) -> Option<u64> {

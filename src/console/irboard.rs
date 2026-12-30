@@ -264,3 +264,39 @@ async fn reset_log_alias(console: &mut Console) -> laravel::Result<()> {
     console.line(serde_json::to_string_pretty(&report).unwrap_or_default());
     Ok(())
 }
+
+/// Settle pending affiliate commissions on paid orders (PHP `check:commission` parity).
+#[command("check:commission")]
+async fn check_commission(console: &mut Console) -> laravel::Result<()> {
+    let report = commerce::check_commissions().await?;
+    console.line(serde_json::to_string_pretty(&report).unwrap_or_default());
+    Ok(())
+}
+
+/// Backfill missing loyalty points for historical paid orders (dry-run unless `--apply`).
+#[command("loyalty:backfill")]
+async fn loyalty_backfill(
+    #[arg(long)] apply: bool,
+    #[arg(long)] user: Option<u64>,
+    console: &mut Console,
+) -> laravel::Result<()> {
+    let report = commerce::loyalty_backfill(apply, user).await?;
+    console.line(serde_json::to_string_pretty(&report).unwrap_or_default());
+    Ok(())
+}
+
+/// Audit recent paid orders and card-to-card claims for anomalies.
+#[command("payment:audit")]
+async fn payment_audit(#[arg(long, default_value_t = 48)] hours: i64, console: &mut Console) -> laravel::Result<()> {
+    let report = commerce::audit_payments(hours).await?;
+    console.line(serde_json::to_string_pretty(&report).unwrap_or_default());
+    Ok(())
+}
+
+/// Summarize yesterday's auto-renewal count and revenue and notify admins on Telegram.
+#[command("renewal:daily-report")]
+async fn renewal_daily_report(console: &mut Console) -> laravel::Result<()> {
+    let report = commerce::renewal_daily_report().await?;
+    console.line(serde_json::to_string_pretty(&report).unwrap_or_default());
+    Ok(())
+}

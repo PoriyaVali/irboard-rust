@@ -2340,6 +2340,13 @@ pub async fn run_auto_renewals() -> laravel::Result<usize> {
             && open_order(order.id, Some("auto_renewal"), true).await.is_ok()
         {
             renewed += 1;
+            let day_key = utc_ymd(now);
+            let cnt_key = format!("renewal_daily:{day_key}:count");
+            let rev_key = format!("renewal_daily:{day_key}:revenue");
+            let prev_cnt = laravel::cache::get::<i64>(&cnt_key).await.ok().flatten().unwrap_or(0);
+            let prev_rev = laravel::cache::get::<i64>(&rev_key).await.ok().flatten().unwrap_or(0);
+            let _ = laravel::cache::put(&cnt_key, &(prev_cnt + 1), 72.hours()).await;
+            let _ = laravel::cache::put(&rev_key, &(prev_rev + order.amount), 72.hours()).await;
             if let Ok(Some(u)) = User::find(prof.user_id).await {
                 let _ = auth_api::send_plain_mail(
                     &u.email,
@@ -2728,4 +2735,236 @@ pub async fn send_remind_notifications() -> laravel::Result<Value> {
         }
     }
     Ok(json!({ "expire_sent": expire_sent, "traffic_sent": traffic_sent }))
+}
+
+fn utc_ymd(epoch_secs: i64) -> String {
+    // Howard Hinnant's civil-from-days algorithm (UTC, zero external deps).
+    let z = epoch_secs.div_euclid(86_400) + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+/// Settle pending affiliate commissions for paid orders whose `commission_status` is still 0/1.
+pub async fn check_commissions() -> laravel::Result<Value> {
+    let extras = OrderExtra::query()
+        .filter(OrderExtra::commission_status.eq(0_i32) | OrderExtra::commission_status.eq(1_i32))
+        .get()
+        .await?;
+    let mut checked = 0usize;
+    let mut settled = 0usize;
+    let mut total_reward = 0i64;
+    for mut extra in extras {
+        let Some(order) = Order::find(extra.order_id).await? else {
+            continue;
+        };
+        if order.status != "paid" {
+            continue;
+        }
+        checked += 1;
+        // Skip orders already recorded in CommissionLog to stay idempotent.
+        if CommissionLog::first_where(CommissionLog::trade_no.eq(&extra.trade_no))
+            .await?
+            .is_some()
+        {
+            update!(extra {
+                commission_status: 2_i32
+            })
+            .await?;
+            continue;
+        }
+        let buyer_prof = auth_api::ensure_profile(order.user_id).await?;
+        let Some(inviter_id) = extra.invite_user_id.or(buyer_prof.invite_user_id) else {
+            update!(extra {
+                commission_status: 3_i32
+            })
+            .await?;
+            continue;
+        };
+        if inviter_id <= 0 || inviter_id as u64 == order.user_id {
+            update!(extra {
+                commission_status: 3_i32
+            })
+            .await?;
+            continue;
+        }
+        let net_amount = if extra.commission_balance > 0 {
+            extra.commission_balance
+        } else {
+            order.amount
+        };
+        if net_amount <= 0 {
+            update!(extra {
+                commission_status: 3_i32
+            })
+            .await?;
+            continue;
+        }
+        let default_rate = settings::get_i64("invite_commission", 10).await?;
+        let mut inviter_prof = auth_api::ensure_profile(inviter_id as u64).await?;
+        let eff_rate = inviter_prof.commission_rate.map(i64::from).unwrap_or(default_rate);
+        let reward = ((net_amount as f64) * (eff_rate.clamp(0, 100) as f64) / 100.0).round() as i64;
+        if reward > 0 {
+            let next_bal = inviter_prof.commission_balance.saturating_add(reward);
+            update!(inviter_prof {
+                commission_balance: next_bal,
+            })
+            .await?;
+            create!(CommissionLog {
+                invite_user_id: inviter_id as u64,
+                user_id: order.user_id,
+                trade_no: &extra.trade_no,
+                order_amount: net_amount,
+                get_amount: reward,
+                level: 1_i32,
+            })
+            .await?;
+            total_reward = total_reward.saturating_add(reward);
+        }
+        update!(extra {
+            commission_status: 2_i32
+        })
+        .await?;
+        settled += 1;
+    }
+    Ok(json!({
+        "checked": checked,
+        "settled": settled,
+        "total_reward": total_reward,
+    }))
+}
+
+/// Backfill missing loyalty points for paid orders. Runs as a dry-run unless `apply` is true.
+pub async fn loyalty_backfill(apply: bool, only_user: Option<u64>) -> laravel::Result<Value> {
+    let rate = settings::get_i64("loyalty_earn_rate", 1000).await?.max(1);
+    let orders = Order::query().filter(Order::status.eq("paid")).get().await?;
+    let mut scanned = 0usize;
+    let mut would_award = 0usize;
+    let mut awarded = 0usize;
+    let mut total_points = 0i64;
+    for order in orders {
+        if let Some(uid) = only_user
+            && order.user_id != uid
+        {
+            continue;
+        }
+        scanned += 1;
+        let Some(extra) = OrderExtra::first_where(OrderExtra::order_id.eq(order.id)).await? else {
+            continue;
+        };
+        if order.amount <= 0 {
+            continue;
+        }
+        let existing = LoyaltyLog::query()
+            .filter(
+                LoyaltyLog::user_id.eq(order.user_id)
+                    & LoyaltyLog::reason.eq("order")
+                    & LoyaltyLog::reference.eq(&extra.trade_no),
+            )
+            .first()
+            .await?;
+        if existing.is_some() {
+            continue;
+        }
+        let pts = order.amount / rate;
+        if pts <= 0 {
+            continue;
+        }
+        would_award += 1;
+        total_points = total_points.saturating_add(pts);
+        if apply {
+            adjust_loyalty_points(order.user_id, pts, "order", &extra.trade_no, Some(order.id as i64)).await?;
+            awarded += 1;
+        }
+    }
+    Ok(json!({
+        "apply": apply,
+        "user": only_user,
+        "scanned": scanned,
+        "eligible_orders": would_award,
+        "awarded_orders": awarded,
+        "total_points": total_points,
+    }))
+}
+
+/// Audit recent paid orders and card-to-card payment claims for common anomalies.
+pub async fn audit_payments(hours: i64) -> laravel::Result<Value> {
+    let window = hours.clamp(1, 24 * 90);
+    let now = laravel::now().timestamp().as_second();
+    let since = now - window * 3600;
+    let orders = Order::query().filter(Order::status.eq("paid")).get().await?;
+    let mut paid_checked = 0usize;
+    let mut anomalies = Vec::new();
+    for o in orders {
+        let Some(extra) = OrderExtra::first_where(OrderExtra::order_id.eq(o.id)).await? else {
+            anomalies.push(json!({ "kind": "missing_order_extra", "order_id": o.id }));
+            continue;
+        };
+        let ts = extra.paid_at.unwrap_or_else(|| o.updated_at.as_second());
+        if ts < since {
+            continue;
+        }
+        paid_checked += 1;
+        if o.amount < 0 {
+            anomalies.push(json!({ "kind": "negative_amount", "order_id": o.id, "trade_no": extra.trade_no }));
+        }
+        if o.amount > 0 && extra.balance_amount == 0 && extra.payment_id.is_none() && extra.callback_no.is_none() {
+            anomalies.push(json!({
+                "kind": "paid_without_settlement_ref",
+                "order_id": o.id,
+                "trade_no": extra.trade_no,
+                "amount": o.amount,
+            }));
+        }
+    }
+    let cards = CardPayment::query().get().await?;
+    let mut stale_cards = 0usize;
+    for cp in cards {
+        if cp.status == "pending" && cp.expires_at > 0 && cp.expires_at < now {
+            stale_cards += 1;
+            anomalies.push(json!({
+                "kind": "expired_pending_card_payment",
+                "card_payment_id": cp.id,
+                "trade_no": cp.trade_no,
+            }));
+        }
+    }
+    Ok(json!({
+        "hours": window,
+        "paid_checked": paid_checked,
+        "stale_card_payments": stale_cards,
+        "anomaly_count": anomalies.len(),
+        "anomalies": anomalies,
+    }))
+}
+
+/// Build and send the daily auto-renewal report from cache counters.
+pub async fn renewal_daily_report() -> laravel::Result<Value> {
+    let now = laravel::now().timestamp().as_second();
+    let day_key = utc_ymd(now - 86_400);
+    let cnt_key = format!("renewal_daily:{day_key}:count");
+    let rev_key = format!("renewal_daily:{day_key}:revenue");
+    let count = laravel::cache::get::<i64>(&cnt_key).await.ok().flatten().unwrap_or(0);
+    let revenue = laravel::cache::get::<i64>(&rev_key).await.ok().flatten().unwrap_or(0);
+    let currency = settings::get_or("currency_symbol", "تومان").await?;
+    let report = json!({
+        "day": day_key,
+        "count": count,
+        "revenue": revenue,
+        "currency": currency,
+    });
+    if count > 0 {
+        let msg = format!(
+            "گزارش روزانه تمدید خودکار ({day_key})\nتعداد تمدید موفق: {count}\nمجموع درآمد: {revenue} {currency}"
+        );
+        let _ = crate::services::platform::notify_admins_telegram(&msg).await;
+    }
+    Ok(report)
 }

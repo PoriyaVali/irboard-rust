@@ -9,3 +9,4 @@ pub mod media_meta;
 pub mod platform;
 pub mod protocols;
 pub mod settings;
+pub mod smtp;

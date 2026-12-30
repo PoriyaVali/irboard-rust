@@ -221,6 +221,8 @@ pub fn routes(route: &mut Router) {
     route.post("/v1/admin/user/generate", api_admin::user_generate);
     route.post("/v1/admin/user/ban", api_admin::user_ban);
     route.post("/v1/admin/user/delUser", api_admin::user_delete);
+    route.post("/v1/admin/user/allDel", api_admin::user_bulk_delete);
+    route.post("/v1/admin/user/setInviteUser", api_admin::user_set_invite);
     route.post("/v1/admin/user/resetSecret", api_admin::user_reset_secret);
     route.post("/v1/admin/user/dumpCSV", api_admin::user_dump_csv);
     route.post("/v1/admin/user/sendMail", api_admin::user_send_mail);
@@ -310,6 +312,8 @@ pub fn routes(route: &mut Router) {
     route.post("/v1/admin/music/section/tracks", api_admin::music_section_tracks);
     route.post("/v1/admin/music/track/save", api_admin::music_track_save);
     route.post("/v1/admin/music/track/stream", api_admin::music_track_stream);
+    route.post("/v1/admin/music/track/probe", api_admin::music_track_probe);
+    route.post("/v1/admin/music/track/change", api_admin::music_track_change);
     route.post("/v1/admin/music/track/drop", api_admin::music_track_drop);
     route.post("/v1/admin/music/upload/begin", api_admin::music_upload_begin);
     route
@@ -335,6 +339,7 @@ pub fn routes(route: &mut Router) {
     route.get("/v1/admin/notice/fetch", api_admin::notice_fetch);
     route.post("/v1/admin/notice/show", api_admin::notice_show);
     route.post("/v1/admin/notice/save", api_admin::notice_save);
+    route.post("/v1/admin/notice/update", api_admin::notice_save);
     route.post("/v1/admin/notice/drop", api_admin::notice_drop);
     route.get("/v1/admin/knowledge/fetch", api_admin::knowledge_fetch);
     route.get("/v1/admin/knowledge/getCategory", api_admin::knowledge_categories);
@@ -346,6 +351,11 @@ pub fn routes(route: &mut Router) {
     route.post("/v1/admin/ticket/reply", api_admin::ticket_reply);
     route.post("/v1/admin/ticket/close", api_admin::ticket_close);
 
+    // Admin Themes
+    route.get("/v1/admin/theme/getThemes", api_admin::theme_get_themes);
+    route.post("/v1/admin/theme/getThemeConfig", api_admin::theme_get_config);
+    route.post("/v1/admin/theme/saveThemeConfig", api_admin::theme_save_config);
+
     // Admin Stats, Logs, Queues & System
     route.get("/v1/admin/stat/getOverride", api_admin::stat_override);
     route.get("/v1/admin/stat/getStat", api_admin::stat_override);
@@ -355,6 +365,8 @@ pub fn routes(route: &mut Router) {
     route.get("/v1/admin/stat/getUserTodayRank", api_admin::stat_user_today);
     route.get("/v1/admin/stat/getUserLastRank", api_admin::stat_user_last);
     route.get("/v1/admin/stat/getStatUser", api_admin::stat_user_history);
+    route.get("/v1/admin/stat/getRanking", api_admin::stat_ranking);
+    route.get("/v1/admin/stat/getStatRecord", api_admin::stat_record);
     route.get("/v1/admin/server-traffic/top15", api_admin::server_traffic_top15);
     route.get("/v1/admin/server-traffic/top-users", api_admin::stat_user_today);
     route.get("/v1/admin/system/getSystemStatus", api_admin::system_status);

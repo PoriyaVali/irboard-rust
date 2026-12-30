@@ -80,6 +80,7 @@ pub fn configure() -> ApplicationBuilder {
                 .every_fifteen_minutes()
                 .without_overlapping();
             schedule.command("mirror:build").hourly().without_overlapping();
+            schedule.command("check:commission").hourly().without_overlapping();
             schedule.command("remind:send").hourly().without_overlapping();
             schedule.command("ticket:check").hourly().without_overlapping();
             schedule
@@ -88,6 +89,10 @@ pub fn configure() -> ApplicationBuilder {
                 .without_overlapping();
             schedule
                 .command("stats:aggregate")
+                .daily_at("00:10")
+                .without_overlapping();
+            schedule
+                .command("renewal:daily-report")
                 .daily_at("00:10")
                 .without_overlapping();
             schedule.command("music:clean").daily_at("03:00").without_overlapping();

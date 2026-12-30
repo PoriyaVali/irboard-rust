@@ -7,9 +7,10 @@
 ### ۱. احراز هویت، مسیر امن ادمین و هویت دستگاه
 - احراز هویت سشن وب (`/register`، `/login`، `/logout`) و API کامل Passport (`/api/v1/passport/auth/*`) با توکن JWT امضاشده (HS256) و مدیریت چنددستگاهی نشست‌ها (`getActiveSession`، `removeActiveSession`، `logout`).
 - **مسیر امن پویا و یکپارچه (`secure_path`)**: میان‌افزار سراسری `SecurePathRewrite` امکان تغییر هم‌زمان مسیر API ادمین (`/api/v1/{secure_path}/*`) و پنل وب مدیریت (`/{secure_path}[/*]`) در زمان اجرا با کش ۵دقیقه‌ای (باطل‌سازی آنی هنگام ذخیره) و مخفی‌سازی خودکار `/admin` و `/api/v1/admin/*` با پاسخ `404` را فراهم می‌کند.
-- تأیید ایمیل و بازیابی رمز عبور ۶رقمی (`sendEmailVerify`، `forget`) با محدودسازی نرخ خطا، ارسال صف‌شده در Redis (`SendMailJob`) و ثبت `mail_logs`.
+- تأیید ایمیل و بازیابی رمز عبور ۶رقمی (`sendEmailVerify`، `forget`) با محدودسازی نرخ خطا، ارسال مستقیم بومی SMTP/TLS (`src/services/smtp.rs` با پشتیبانی implicit TLS، `STARTTLS`، `AUTH PLAIN`/`LOGIN` و هدر/بدنهٔ UTF-8 Base64) و صف Redis (`SendMailJob`) به‌همراه ثبت `mail_logs`.
 - ورود سریع (`getQuickLoginUrl` / `token2Login`)، ورود با Google OAuth، ورود یکپارچه با تلگرام (HMAC SSO) و بازیابی ایمیل از توکن (`email-by-token`).
 - سرویس تشخیص هویت دستگاه (`X-Device-Ids` با فرمت `kind:sha256` و `X-Network`)، کشف دستگاه‌های مشترک میان چند حساب، مسدودسازی دسته‌ای و بازگردانی (`device-identity/shared|ban|revert|forget`).
+- پوشش کامل **۲۱۹/۲۱۹ مسیر API مدیریت** (`/v1/admin/*` از جمله `user/allDel`، `user/setInviteUser`، `music/track/probe|change`، `notice/update`، `stat/getRanking|getStatRecord` و `theme/getThemes|getThemeConfig|saveThemeConfig`).
 
 ### ۲. ۲۶ پروتکل سرور، UniProxy، ۲۲ فرمت اشتراک کلاینت و تانل Hedioum
 - پشتیبانی کامل از ۱۱ پروتکل هسته (`shadowsocks`, `vmess`, `vless`, `trojan`, `hysteria`, `hysteria2`, `tuic`, `anytls`, `v2node`, `mdns`, `trusttunnel`) و ۱۵ پروتکل بومی Mihomo (`ssr`, `socks5`, `http`, `snell`, `wireguard` شامل `amnezia-wg-option`, `shadowquic`, `gostrelay`, `ssh`, `mieru`, `sudoku`, `masque`, `openvpn`, `tailscale`, `zerotier`, `easytier`).
@@ -34,7 +35,7 @@
 - اطلاعیه‌ها (`Notice`) و پایگاه دانش (`KnowledgeArticle`).
 
 ### ۵. ربات تلگرام، پنل نمایندگی، رلهٔ آینهٔ ایران و لاگینگ جامع
-- ربات تلگرام (وب‌هوک محافظت‌شده، فقط چت خصوصی) با **عضویت اجباری کانال‌ها (`bot_channels` + `getChatMember`)**، **سرویس تست رایگان یک‌بارمصرف (`/trial`)**، **فرایند تعاملی خرید داخل چت (`/buy`)**، پاسخ به تیکت کاربران و تأیید/رد کارت‌به‌کارت با دکمه‌های شیشه‌ای.
+- ربات تلگرام (وب‌هوک محافظت‌شده، فقط چت خصوصی) با **عضویت اجباری کانال‌ها (`bot_channels` + `getChatMember`)**، **سرویس تست رایگان یک‌بارمصرف (`/trial`)**، **فرایند تعاملی خرید داخل چت (`/buy`)**، اتصال و بازاتصال (`/bind`، `/rebind` با کد یک‌بارمصرف یا توکن اشتراک)، واحد پول پویا (`currency_symbol`)، پاسخ به تیکت کاربران، تأیید/رد کارت‌به‌کارت و دستورات کامل مدیریت: `/admin` (`stats`، `users`، `admins`، `search`، `profile`، `ban`/`unban`، `delete`، `makeadmin`/`removeadmin`، `telegram`، `uuid`/`resetuuid`، `token`/`resettoken`)، `/search`، `/edit` (`count`، `expire` با فرمت `30d`/`1y6m`/`-7d`، `traffic`، `reset`، `plan`، `balance`، `device`، `status`) و `/backup` (`status`/`now`/`0`/`<دقیقه>`).
 - پنل نمایندگی (`/reseller` و `/api/v1/staff/reseller/*`) با کنترل سخت‌گیرانهٔ مالکیت زیرمجموعه‌ها (رفع کامل IDOR و جلوگیری از ارتقای دسترسی).
 - API رلهٔ آینهٔ ایران (`/api/v1/mirror/*`) با ساخت اسنپ‌شات (`mirror:build`) و خروجی صفحه‌بندی‌شده با کرسر (`X-Mirror-Secret`).
 - **سیستم لاگینگ و ممیزی یکپارچه**: کانال دوگانهٔ `stderr,daily` (JSON چرخان ۱۴روزه در `storage/logs/laravel.YYYY-MM-DD.log`)، میان‌افزار `AuditLogMiddleware` با پنهان‌سازی کلیدهای حساس (Redaction) و محدودیت ۶۴ کیلوبایت، لاگ ایمیل (`mail_logs`)، ضربان قلب زمان‌بند (`schedule:heartbeat`) و پاکسازی خودکار (`log:prune` / `reset:log`).
@@ -65,10 +66,14 @@ cargo run --locked -- setting:set secure_path my-admin-path        # تغییر 
 cargo run --locked -- reserved:activate                            # فعال‌سازی اشتراک‌های رزروشده
 cargo run --locked -- orders:expire                                # لغو سفارش‌های منقضی‌شده
 cargo run --locked -- renewal:check                                # بررسی تمدید خودکار از کیف پول
+cargo run --locked -- renewal:daily-report                         # گزارش روزانه تمدید خودکار به مدیران
+cargo run --locked -- check:commission                             # تسویه پورسانت‌های معوق سفارش‌های پرداخت‌شده
+cargo run --locked -- loyalty:backfill --user 1                    # پیش‌نمایش امتیاز وفاداری معوق (با --apply اعمال می‌شود)
 cargo run --locked -- exchange:sync                                # همگام‌سازی نرخ دلار و قیمت پلن‌ها
 cargo run --locked -- payment:proxy-check                          # بررسی سلامت پروکسی پرداخت ایران
 cargo run --locked -- payment:check-pending                        # استعلام و تسویه تراکنش‌های معلق زیبال
 cargo run --locked -- payment:health                               # گزارش سلامت درگاه و تراکنش‌ها
+cargo run --locked -- payment:audit --hours 48                     # ممیزی سفارش‌های پرداخت‌شده و کارت‌به‌کارت‌های منقضی
 cargo run --locked -- traffic:reset                                # ریست ماهانه ترافیک (تقویم شمسی)
 cargo run --locked -- remind:send                                  # ارسال یادآور انقضا و ۸۰٪ حجم (ایمیل + تلگرام)
 cargo run --locked -- server:check                                 # پایش نودهای آفلاین و هشدار به مدیران
@@ -98,19 +103,34 @@ cargo run --locked -- irboard:import irboard-export.json --dry-run
 cargo run --locked -- irboard:import irboard-export.json
 ```
 
-زمان‌بند داخلی (`src/app.rs`) تمام ۱۶ وظیفهٔ دوره‌ای شامل `schedule:heartbeat`، `log:prune`، `reserved:activate`، `orders:expire`، `renewal:check`، `exchange:sync`، `payment:check-pending`، `payment:health`، `traffic:reset`، `remind:send`، `server:check`، `ticket:check`، `music:clean`، `backup:send`، `mirror:build` و `stats:aggregate` را با `.without_overlapping()` به‌صورت خودکار اجرا می‌کند.
+زمان‌بند داخلی (`src/app.rs`) تمام **۱۸ وظیفهٔ دوره‌ای** شامل `schedule:heartbeat`، `reserved:activate`، `orders:expire`، `payment:proxy-check`، `payment:check-pending`، `server:check`، `renewal:check`، `exchange:sync`، `mirror:build`، `check:commission`، `remind:send`، `ticket:check`، `traffic:reset`، `stats:aggregate`، `renewal:daily-report`، `music:clean`، `log:prune` و `backup:send` را با `.without_overlapping()` به‌صورت خودکار اجرا می‌کند.
 
 ## معماری استقرار تولیدی (Laravel Rust + SQLite + Redis + Nginx)
 
 | لایه | فناوری | پیکربندی |
 | --- | --- | --- |
-| **Backend** | Laravel Rust (`0.7`) | باینری بومی `irboard-rust` (پشتیبانی `database-sqlite` + `redis` در `Cargo.toml`) |
+| **Backend** | Laravel Rust (`0.7`) | باینری بومی `irboard-rust` (پشتیبانی `database-sqlite` + `redis` + SMTP/TLS بومی) |
 | **Database** | SQLite (WAL) | تنظیم‌شده با `WAL`، `synchronous=NORMAL`، `busy_timeout=15000`، `foreign_keys=ON` و `statement_cache_capacity(256)` در `src/config/database.rs` |
 | **Cache** | Redis (DB `1` + قفل در DB `0`) | `CACHE_STORE=redis` و `REDIS_CACHE_CONNECTION=cache` |
 | **Session** | Redis (DB `2`) | `SESSION_DRIVER=redis`، `SESSION_CONNECTION=session` و `SESSION_SECURE_COOKIE=true` در تولید (روی HTTPS) |
 | **Queue** | Redis (DB `3`) | `QUEUE_CONNECTION=redis`، `REDIS_QUEUE_CONNECTION=queue` با `block_for=5s` و کارگر `queue:work redis` (از جمله `SendMailJob`) |
 | **Logging** | `stderr,daily` (JSON) | `LOG_CHANNEL=stderr,daily`، `LOG_LEVEL=info,laravel::request=debug`، `LOG_FORMAT=json`، `LOG_DAILY_DAYS=14` و ممیزی SQLite در `audit_logs` |
-| **Web Server** | Nginx | پروکسی معکوس HTTPS/HTTP2 (`deploy/nginx/irboard.conf` و `deploy/nginx/irboard-docker.conf`) با `keepalive 64`، هدر `X-Request-Id`، سرو مستقیم `/build/` و عدم بافرینگ اشتراک/موسیقی |
+| **Web Server** | Nginx | پروکسی معکوس HTTPS/HTTP2 (`deploy/nginx/irboard.conf`، `deploy/nginx/irboard-docker.conf` و `deploy/nginx/aapanel.conf`) با `keepalive 64`، هدر `X-Request-Id`، سرو مستقیم `/build/` و عدم بافرینگ اشتراک/موسیقی |
+
+### نصب و به‌روزرسانی آسان روی aaPanel
+
+- نصب تازه روی aaPanel با Nginx، Redis و systemd: راهنمای کامل در [deploy/aapanel.md](deploy/aapanel.md) و اسکریپت `scripts/setup_aapanel.sh`.
+- به‌روزرسانی خودکار با بکاپ SQLite/WAL، بازگردانی خودکار پیش از شروع سرویس و تایمر اختیاری `systemd` (سازگار با نصب آرتیفکتی `.irboard-revision` و Git-checkout): راهنمای کامل در [deploy/update-aapanel.md](deploy/update-aapanel.md) و اسکریپت `scripts/update_aapanel.sh`.
+
+```bash
+# نصب تازه روی aaPanel
+bash scripts/setup_aapanel.sh --install panel.example.com
+
+# بررسی و به‌روزرسانی
+install -o root -g root -m 0755 scripts/update_aapanel.sh /usr/local/sbin/irboard-update
+irboard-update --check panel.example.com
+irboard-update --apply panel.example.com
+```
 
 ### استقرار روی سرور لینوکس (Ubuntu / Debian با Nginx + Redis + systemd)
 
@@ -162,21 +182,21 @@ cargo run --locked -- schedule:work
 
 | مسیر | کاربرد |
 | --- | --- |
-| `src/app.rs` | راه‌اندازی لاراول، اعتماد به پروکسی Nginx (`TRUSTED_PROXIES`)، احراز هویت، مسیریابی، ۱۶ وظیفهٔ زمان‌بندی‌شده و میان‌افزارها (`SecurePathRewrite` + `AuditLogMiddleware`) |
+| `src/app.rs` | راه‌اندازی لاراول، اعتماد به پروکسی Nginx (`TRUSTED_PROXIES`)، احراز هویت، مسیریابی، ۱۸ وظیفهٔ زمان‌بندی‌شده و میان‌افزارها (`SecurePathRewrite` + `AuditLogMiddleware`) |
 | `src/config/` | تنظیمات CORS، SQLite (WAL + statement cache)، Redis (۴ دیتابیس مجزا)، صف Redis و لاگینگ (`logging.rs`) |
 | `src/jobs/` | کارهای پس‌زمینهٔ صف Redis (`SendMailJob`) |
-| `src/routes/` | مسیرهای وب (شامل ۱۰ تب ادمین و `POST /invites/custom-order`) و API (V1/V2) |
+| `src/routes/` | مسیرهای وب (شامل ۱۰ تب ادمین و `POST /invites/custom-order`) و API (V1/V2 — پوشش ۲۱۹/۲۱۹ مسیر مدیریت) |
 | `src/http/handlers/` | پردازشگرهای وب (Inertia) و API (مهمان، کاربر، نماینده، آینه، نود و مدیر) |
 | `src/http/middleware/` | میان‌افزارهای سفارشی (`SecurePathRewrite` و `AuditLogMiddleware`) |
-| `src/services/` | منطق کسب‌وکار (تنظیمات، احراز هویت، لاگینگ، دستگاه، ۲۶ پروتکل و ۲۲ فید کلاینت، تجارت و `PaymentProxy`، محتوا/AI، پارسرهای بومی `media_meta`، تلگرام/آینه/مهاجرت) |
-| `src/console/` | فرمان‌های CLI (شامل `log:prune`، `reset:log` و `schedule:heartbeat`) و ابزار مهاجرت از PHP |
+| `src/services/` | منطق کسب‌وکار (تنظیمات، احراز هویت، SMTP/TLS بومی `smtp.rs`، لاگینگ، دستگاه، ۲۶ پروتکل و ۲۲ فید کلاینت، تجارت و `PaymentProxy`، محتوا/AI، پارسرهای بومی `media_meta`، تلگرام/آینه/مهاجرت) |
+| `src/console/` | فرمان‌های CLI (شامل `check:commission`، `loyalty:backfill`، `payment:audit`، `renewal:daily-report`، `log:prune`، `reset:log` و `schedule:heartbeat`) و ابزار مهاجرت از PHP |
 | `src/models/` | مدل‌های ORM |
 | `database/migrations/` | مهاجرت‌های ساختار دیتابیس (SQLite) شامل ارتقای `audit_logs` و ایندکس‌ها |
-| `deploy/` | تنظیمات آمادهٔ تولید برای Nginx (`deploy/nginx/`)، Redis (`deploy/redis/`) و systemd (`deploy/systemd/`) |
+| `deploy/` | تنظیمات آمادهٔ تولید برای Nginx (`deploy/nginx/` شامل `aapanel.conf`)، Redis (`deploy/redis/`)، systemd (`deploy/systemd/` شامل `irboard-update@.service|timer`) و راهنماهای aaPanel |
 | `Dockerfile` و `docker-compose.yml` | کانتینرسازی کامل پشتهٔ Laravel Rust + SQLite + Redis + Nginx (شامل stage اختصاصی `nginx`) |
-| `scripts/` | اسکریپت خروجی‌گیری از MariaDB/MySQL (`export_php_irboard.py`) و نصب تولیدی (`setup_production.sh`) |
+| `scripts/` | اسکریپت خروجی‌گیری از MariaDB/MySQL (`export_php_irboard.py`)، نصب تولیدی (`setup_production.sh`) و نصب/آپدیت/تست aaPanel (`setup_aapanel.sh`، `update_aapanel.sh`، `test_aapanel.sh`، `test_update_aapanel.sh`) |
 | `resources/` | صفحات React/Inertia، ۱۰ تب ماژولار مدیریت (`resources/js/components/admin/`)، CSS و قالب‌های کلاینت (`resources/rules/`) |
-| `tests/` | تست‌های یکپارچهٔ لاراول با SQLite در حافظه و HTTP Fake آفلاین |
+| `tests/` | تست‌های یکپارچهٔ لاراول با SQLite در حافظه، mock SMTP و HTTP Fake آفلاین |
 
 ## بررسی تغییرات
 
