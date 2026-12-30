@@ -1,5 +1,7 @@
 # Irboard Rust
 
+[راهنمای نصب خودکار روی aaPanel](deploy/aapanel.md) · برای نصب تازه از `--install` و برای بررسی نصب موجود از `--check` استفاده کنید.
+
 بازسازی کامل پنل **Irboard** بر پایهٔ [Laravel for Rust نسخهٔ ۰٫۷٫۰](https://github.com/laravel/rust/tree/v0.7.0)، SQLite، React 19 و Inertia (رابط فارسی راست‌به‌چپ). این نسخه تمام قابلیت‌های نسخهٔ PHP را به‌صورت بومی، بدون وابستگی به PHP یا MySQL/Redis خارجی و با سازگاری کامل API نسخه‌های V1/V2 برای اپلیکیشن موبایل (`drmobile`)، نودهای `V2bX` و رلهٔ آینهٔ ایران (`drmobjay`) پیاده‌سازی می‌کند.
 
 ## قابلیت‌های پیاده‌سازی‌شده
