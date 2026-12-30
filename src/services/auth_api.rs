@@ -1,7 +1,7 @@
 use crate::models::{
-    AccessKey, Administrator, ApiSession, AuditLog, MailLog, QuickLoginToken, User, UserProfile, VerificationCode,
+    AccessKey, Administrator, ApiSession, MailLog, QuickLoginToken, User, UserProfile, VerificationCode,
 };
-use crate::services::{access, device, settings};
+use crate::services::{access, device, logging, settings};
 use axum::http::HeaderMap;
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
 use laravel::{
@@ -97,6 +97,27 @@ fn decode_jwt(token: &str) -> Option<JwtClaims> {
     }
     let payload_bytes = BASE64_URL_SAFE_NO_PAD.decode(payload).ok()?;
     serde_json::from_slice(&payload_bytes).ok()
+}
+
+/// Best-effort signature-verified JWT user ID extraction without hitting the database.
+pub fn peek_jwt_user_id(auth_header: Option<&str>, query: Option<&str>) -> Option<u64> {
+    if let Some(raw) = auth_header.map(str::trim).filter(|s| !s.is_empty()) {
+        let token = raw.strip_prefix("Bearer ").unwrap_or(raw).trim();
+        if let Some(claims) = decode_jwt(token) {
+            return Some(claims.id);
+        }
+    }
+    if let Some(qs) = query {
+        for pair in qs.split('&') {
+            if let Some(val) = pair.strip_prefix("auth_data=") {
+                let decoded = percent_encoding::percent_decode_str(val).decode_utf8_lossy();
+                if let Some(claims) = decode_jwt(decoded.trim()) {
+                    return Some(claims.id);
+                }
+            }
+        }
+    }
+    None
 }
 
 pub async fn ensure_profile(user_id: u64) -> laravel::Result<UserProfile> {
@@ -291,6 +312,7 @@ pub async fn check_password_with_limit(user: &User, password: &str) -> laravel::
     let key = password_limit_key(&user.email);
     let errors = cache::get::<i64>(&key).await.ok().flatten().unwrap_or(0);
     if limit_enabled && errors >= max_count {
+        tracing::warn!(target: "irboard::security", email = %user.email, errors, "login locked due to repeated failed passwords");
         return Ok(Err("locked"));
     }
     if password.is_empty() || !hash::check(password, &user.password).await {
@@ -322,6 +344,11 @@ pub async fn send_plain_mail(email: &str, subject: &str, body: &str, template: &
         })
         .await;
     let err = res.as_ref().err().map(ToString::to_string);
+    if let Some(ref e) = err {
+        tracing::error!(target: "irboard::mail", email = %email, template, error = %e, "mail delivery failed");
+    } else {
+        tracing::info!(target: "irboard::mail", email = %email, template, "mail delivered");
+    }
     let _ = create!(MailLog {
         email,
         subject,
@@ -330,6 +357,21 @@ pub async fn send_plain_mail(email: &str, subject: &str, body: &str, template: &
     })
     .await;
     res.map(|_| ())
+}
+
+/// Queue an email via `SendMailJob` (Redis DB 3 in production, inline when `QUEUE_CONNECTION=sync`).
+pub async fn queue_plain_mail(email: &str, subject: &str, body: &str, template: &str) -> laravel::Result<()> {
+    let job = crate::jobs::SendMailJob {
+        email: email.to_owned(),
+        subject: subject.to_owned(),
+        body: body.to_owned(),
+        template: template.to_owned(),
+    };
+    if let Err(err) = job.clone().dispatch().await {
+        tracing::warn!(target: "irboard::mail", error = %err, "queue dispatch failed; falling back to inline send");
+        return send_plain_mail(&job.email, &job.subject, &job.body, &job.template).await;
+    }
+    Ok(())
 }
 
 pub async fn issue_verification_code(email: &str, scope: &str) -> laravel::Result<String> {
@@ -426,13 +468,26 @@ pub async fn consume_quick_login(raw: &str) -> laravel::Result<Option<(User, Str
 }
 
 pub async fn record_audit(user_id: Option<u64>, method: &str, uri: &str, ip: &str, status: i32, detail: &str) {
-    let _ = create!(AuditLog {
-        user_id: user_id.map(|id| id as i64),
+    let title = format!("{method} {uri}");
+    logging::record_log(logging::LogEntry {
+        user_id,
+        level: if status >= 500 {
+            "ERROR"
+        } else if status >= 400 {
+            "WARN"
+        } else {
+            "INFO"
+        },
+        channel: "audit",
+        title: &title,
+        host: "",
         method,
         uri,
         ip,
         status,
-        detail: &detail.chars().take(500).collect::<String>(),
+        detail,
+        data: None,
+        context: None,
     })
     .await;
 }

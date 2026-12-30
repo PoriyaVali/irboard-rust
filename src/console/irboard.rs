@@ -234,3 +234,33 @@ async fn send_backup(console: &mut Console) -> laravel::Result<()> {
     console.line(serde_json::to_string_pretty(&report).unwrap_or_default());
     Ok(())
 }
+
+/// Update scheduler liveness heartbeat timestamp in cache (Redis DB 1 in production).
+#[command("schedule:heartbeat")]
+async fn schedule_heartbeat(console: &mut Console) -> laravel::Result<()> {
+    use laravel::time::ToSpan;
+    let now = laravel::now().timestamp().as_second();
+    laravel::cache::put(crate::services::logging::SCHEDULE_HEARTBEAT_KEY, &now, 10.minutes()).await?;
+    console.line(format!("heartbeat={now}"));
+    Ok(())
+}
+
+/// Prune old system/audit/mail logs and historical traffic stats (PHP `reset:log` parity).
+#[command("log:prune")]
+async fn prune_logs(
+    #[arg(long, default_value_t = 30)] log_days: i64,
+    #[arg(long, default_value_t = 60)] stat_days: i64,
+    console: &mut Console,
+) -> laravel::Result<()> {
+    let report = crate::services::logging::prune_old_logs(log_days, stat_days).await?;
+    console.line(serde_json::to_string_pretty(&report).unwrap_or_default());
+    Ok(())
+}
+
+/// Alias for `log:prune` matching PHP Irboard's `reset:log` command.
+#[command("reset:log")]
+async fn reset_log_alias(console: &mut Console) -> laravel::Result<()> {
+    let report = crate::services::logging::prune_old_logs(30, 60).await?;
+    console.line(serde_json::to_string_pretty(&report).unwrap_or_default());
+    Ok(())
+}

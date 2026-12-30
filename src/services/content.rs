@@ -4,7 +4,7 @@ use crate::models::{
 };
 use crate::services::{access, settings};
 use laravel::{
-    crypt,
+    crypt, db,
     http::client,
     model::{create, update},
     storage,
@@ -1058,4 +1058,31 @@ pub async fn publish_agent_item(item_id: u64, overrides: Option<&Value>) -> lara
     .await?;
     let _ = agent_learn(&kind_owned, &name, &url_owned, true).await;
     Ok(json!({ "id": item.id, "published_ref": published_ref }))
+}
+
+/// Foreign-key safe deletion of a music track plus its section links, downloads, likes, and local file.
+pub async fn drop_music_track(id: u64) -> laravel::Result<()> {
+    let track = MusicTrack::find(id).await?;
+    if let Some(t) = track {
+        if t.stream_url.is_none() {
+            let local_path = format!("music/t/{}.{}", t.hash, t.format);
+            let _ = storage::delete(&local_path).await;
+        }
+        db::transaction(async |_| {
+            let _ = MusicSectionTrack::query()
+                .filter(MusicSectionTrack::track_id.eq(id))
+                .delete()
+                .await;
+            let _ = MusicDownload::query()
+                .filter(MusicDownload::track_id.eq(id))
+                .delete()
+                .await;
+            let _ = MusicLike::query().filter(MusicLike::track_id.eq(id)).delete().await;
+            MusicTrack::query().filter(MusicTrack::id.eq(id)).delete().await?;
+            Ok(())
+        })
+        .await?;
+        bump_music_rev().await?;
+    }
+    Ok(())
 }

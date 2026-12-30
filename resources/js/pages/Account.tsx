@@ -5,17 +5,23 @@ interface ApiSession {
     id: number;
     guid: string;
     ip: string;
-    user_agent: string;
+    ua: string;
     last_used_at: number;
 }
 
 interface ReservedPlan {
     id: number;
+    order_id: number;
     plan_id: number;
     period: string;
-    status: string;
-    trade_no: string;
+    status: number;
 }
+
+const reservedStatusLabel: Record<number, string> = {
+    0: 'رزرو شده',
+    1: 'فعال شده',
+    2: 'لغو/منقضی',
+};
 
 interface Notice {
     id: number;
@@ -127,7 +133,7 @@ export default function Account({ account, sessions, reserved, notices, articles
                             <div className="row" key={s.id}>
                                 <div>
                                     <strong dir="ltr">{s.ip || 'نامشخص'}</strong>
-                                    <p dir="ltr">{s.user_agent || s.guid}</p>
+                                    <p dir="ltr">{s.ua || s.guid}</p>
                                 </div>
                                 <Link
                                     as="button"
@@ -150,9 +156,11 @@ export default function Account({ account, sessions, reserved, notices, articles
                                     <strong>
                                         پلن #{number(r.plan_id)} · {r.period}
                                     </strong>
-                                    <p dir="ltr">{r.trade_no}</p>
+                                    <p dir="ltr">سفارش #{number(r.order_id)}</p>
                                 </div>
-                                <span className="badge">{r.status}</span>
+                                <span className={r.status === 2 ? 'badge muted' : 'badge'}>
+                                    {reservedStatusLabel[r.status] ?? String(r.status)}
+                                </span>
                             </div>
                         ))}
                     </section>

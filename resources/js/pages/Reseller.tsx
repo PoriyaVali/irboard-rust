@@ -21,8 +21,10 @@ interface PlanOption {
 interface ResellerLog {
     id: number;
     action: string;
-    target_user_id: number | null;
-    amount: number;
+    user_id: number;
+    paid_price: number;
+    original_price: number;
+    discount_percent: number;
     note: string;
 }
 
@@ -155,10 +157,19 @@ export default function Reseller({ summary, users, plans, logs }: Props) {
                     {logs.map((l) => (
                         <div className="row" key={l.id}>
                             <div>
-                                <strong>{l.action}</strong>
-                                <p>{l.note}</p>
+                                <strong>
+                                    {l.action} — کاربر #{number(l.user_id)}
+                                </strong>
+                                <p>
+                                    {l.note}
+                                    {l.discount_percent > 0 ? ` · تخفیف ${number(l.discount_percent)}٪` : ''}
+                                </p>
                             </div>
-                            {l.amount > 0 && <span className="badge">{money(l.amount)}</span>}
+                            {l.paid_price > 0 && (
+                                <span className="badge" title={`قیمت اصلی: ${money(l.original_price)}`}>
+                                    {money(l.paid_price)}
+                                </span>
+                            )}
                         </div>
                     ))}
                 </section>

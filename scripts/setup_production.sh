@@ -33,7 +33,9 @@ fi
 install -m 0755 -o irboard -g irboard "${SRC_DIR}/target/release/irboard-rust" "${APP_DIR}/irboard-rust"
 rm -rf "${APP_DIR}/public" "${APP_DIR}/resources" "${APP_DIR}/database/schema"
 cp -a "${SRC_DIR}/public" "${APP_DIR}/public"
-cp -a "${SRC_DIR}/resources" "${APP_DIR}/resources"
+install -d -o irboard -g irboard "${APP_DIR}/resources"
+cp -a "${SRC_DIR}/resources/rules" "${APP_DIR}/resources/rules"
+cp -a "${SRC_DIR}/resources/views" "${APP_DIR}/resources/views"
 cp -a "${SRC_DIR}/database/schema" "${APP_DIR}/database/schema"
 
 if [[ ! -f "${APP_DIR}/.env" ]]; then
@@ -47,7 +49,7 @@ echo "==> [4/7] Generating APP_KEY (if empty) & running SQLite migrations"
 if grep -q '^APP_KEY=$' "${APP_DIR}/.env"; then
     su -s /bin/sh irboard -c "cd '${APP_DIR}' && ./irboard-rust key:generate"
 fi
-su -s /bin/sh irboard -c "cd '${APP_DIR}' && ./irboard-rust migrate"
+su -s /bin/sh irboard -c "cd '${APP_DIR}' && ./irboard-rust migrate --force"
 
 echo "==> [5/7] Configuring Redis (AOF persistence + noeviction for Queue/Session safety)"
 install -d /etc/redis/redis.conf.d
@@ -55,18 +57,21 @@ cp "${SRC_DIR}/deploy/redis/redis-irboard.conf" /etc/redis/redis.conf.d/irboard.
 if ! grep -q 'include /etc/redis/redis.conf.d/\*.conf' /etc/redis/redis.conf 2>/dev/null; then
     echo 'include /etc/redis/redis.conf.d/*.conf' >> /etc/redis/redis.conf
 fi
-systemctl enable --now redis-server
+systemctl enable redis-server
+systemctl restart redis-server
 redis-cli ping
 
 echo "==> [6/7] Installing systemd units (web, Redis queue worker, scheduler)"
-cp "${SRC_DIR}/deploy/systemd/irboard-web.service" /etc/systemd/system/
-cp "${SRC_DIR}/deploy/systemd/irboard-queue.service" /etc/systemd/system/
-cp "${SRC_DIR}/deploy/systemd/irboard-schedule.service" /etc/systemd/system/
+for unit in irboard-web.service irboard-queue.service irboard-schedule.service; do
+    sed "s|/opt/irboard|${APP_DIR}|g" "${SRC_DIR}/deploy/systemd/${unit}" > "/etc/systemd/system/${unit}"
+done
 systemctl daemon-reload
-systemctl enable --now irboard-web irboard-queue irboard-schedule
+systemctl enable irboard-web irboard-queue irboard-schedule
+systemctl restart irboard-web irboard-queue irboard-schedule
 
 echo "==> [7/7] Installing Nginx site config for ${DOMAIN}"
-sed "s|panel.example.com|${DOMAIN}|g" "${SRC_DIR}/deploy/nginx/irboard.conf" > /etc/nginx/sites-available/irboard
+sed -e "s|panel.example.com|${DOMAIN}|g" -e "s|/opt/irboard|${APP_DIR}|g" \
+    "${SRC_DIR}/deploy/nginx/irboard.conf" > /etc/nginx/sites-available/irboard
 ln -sf /etc/nginx/sites-available/irboard /etc/nginx/sites-enabled/irboard
 rm -f /etc/nginx/sites-enabled/default
 echo "Note: ensure TLS certs exist at /etc/letsencrypt/live/${DOMAIN}/ (e.g. via certbot --nginx -d ${DOMAIN}) before reloading Nginx."

@@ -1805,8 +1805,8 @@ pub async fn addon_usage(user_id: u64) -> laravel::Result<Vec<UserGroupUsage>> {
 const PAYMENT_PROXY_DEFAULT_URL: &str = "https://127.0.0.1:19443/payment_proxy.php";
 const PAYMENT_PROXY_DERIVE_LABEL: &str = "drmobjay-payment-proxy-v1";
 const PAYMENT_PROXY_LEGACY_SECRET: &str = "DrMobj_Proxy_Secret_2026_XyZ";
-const PAYMENT_PROXY_KEY_CACHE: &str = "payment_proxy_working_key";
-const PAYMENT_PROXY_HEALTH_CACHE: &str = "payment_proxy_health";
+pub const PAYMENT_PROXY_KEY_CACHE: &str = "payment_proxy_working_key";
+pub const PAYMENT_PROXY_HEALTH_CACHE: &str = "payment_proxy_health";
 
 async fn payment_proxy_credentials() -> laravel::Result<Vec<(String, &'static str)>> {
     let mut keys: Vec<(String, &'static str)> = Vec::new();
@@ -2180,40 +2180,54 @@ pub async fn card_verify_different(admin_id: u64, card_payment_id: u64, actual_a
         return Err(laravel::abort_with(422, "مبلغ واقعی باید مثبت باشد."));
     }
     let now = laravel::now().timestamp().as_second();
-    let mut cp = CardPayment::find_or_fail(card_payment_id).await?;
-    if cp.status != "claimed" && cp.status != "pending" {
-        return Err(laravel::abort_with(422, "این درخواست قبلاً تعیین تکلیف شده است."));
-    }
-    let diff = actual_amount - cp.expected_amount;
-    if diff != 0 {
-        let ref_id = format!("card_diff:{}", cp.id);
-        create!(Posting {
-            user_id: cp.user_id,
-            amount: diff,
-            reference: &ref_id,
+    let order_id = db::transaction(async |_| {
+        let mut cp = CardPayment::find_or_fail(card_payment_id).await?;
+        if cp.status != "claimed" && cp.status != "pending" {
+            return Err(laravel::abort_with(422, "این درخواست قبلاً تعیین تکلیف شده است."));
+        }
+        let diff = actual_amount - cp.expected_amount;
+        if diff != 0 {
+            let ref_id = format!("card_diff:{}", cp.id);
+            create!(Posting {
+                user_id: cp.user_id,
+                amount: diff,
+                reference: &ref_id,
+            })
+            .await?;
+        }
+        let oid = cp.order_id as u64;
+        if actual_amount < cp.expected_amount {
+            let ref_id = format!("card_partial_credit:{}", cp.id);
+            create!(Posting {
+                user_id: cp.user_id,
+                amount: cp.expected_amount, // net with `diff` = actual_amount
+                reference: &ref_id,
+            })
+            .await?;
+        }
+        update!(cp {
+            paid_amount: Some(actual_amount),
+            status: "verified",
+            verified_at: Some(now),
+            verified_by: Some(admin_id as i64),
         })
         .await?;
-    }
-    if actual_amount >= cp.expected_amount {
-        open_order(cp.order_id as u64, Some(&format!("card_diff:{}", cp.id)), false).await?;
-    } else {
-        // Underpayment credited directly to wallet; cancel pending order
-        let ref_id = format!("card_partial_credit:{}", cp.id);
-        create!(Posting {
-            user_id: cp.user_id,
-            amount: cp.expected_amount, // net with `diff` = actual_amount
-            reference: &ref_id,
-        })
-        .await?;
-        let _ = cancel_order_by_id(cp.user_id, cp.order_id as u64, true).await;
-    }
-    update!(cp {
-        paid_amount: Some(actual_amount),
-        status: "verified",
-        verified_at: Some(now),
-        verified_by: Some(admin_id as i64),
+        Ok((oid, cp.user_id, actual_amount >= cp.expected_amount))
     })
     .await?;
+
+    if order_id.2 {
+        open_order(order_id.0, Some(&format!("card_diff:{card_payment_id}")), false).await?;
+    } else {
+        let _ = cancel_order_by_id(order_id.1, order_id.0, true).await;
+    }
+    tracing::info!(
+        target: "irboard::payment",
+        admin_id,
+        card_payment_id,
+        actual_amount,
+        "card payment verified with different amount"
+    );
     Ok(())
 }
 
@@ -2230,7 +2244,39 @@ pub async fn card_reject(admin_id: u64, card_payment_id: u64, reason: &str) -> l
         verified_by: Some(admin_id as i64),
     })
     .await?;
+    tracing::info!(
+        target: "irboard::payment",
+        admin_id,
+        card_payment_id,
+        "card payment rejected"
+    );
     Ok(())
+}
+
+/// Foreign-key safe deletion of a coupon and its usage history.
+pub async fn drop_coupon(id: u64) -> laravel::Result<()> {
+    db::transaction(async |_| {
+        CouponUsage::query()
+            .filter(CouponUsage::coupon_id.eq(id))
+            .delete()
+            .await?;
+        Coupon::query().filter(Coupon::id.eq(id)).delete().await?;
+        Ok(())
+    })
+    .await
+}
+
+/// Foreign-key safe deletion of a giftcard and its usage history.
+pub async fn drop_giftcard(id: u64) -> laravel::Result<()> {
+    db::transaction(async |_| {
+        GiftcardUsage::query()
+            .filter(GiftcardUsage::giftcard_id.eq(id))
+            .delete()
+            .await?;
+        Giftcard::query().filter(Giftcard::id.eq(id)).delete().await?;
+        Ok(())
+    })
+    .await
 }
 
 pub async fn expire_pending_orders_and_cards() -> laravel::Result<(usize, usize)> {
@@ -2482,6 +2528,42 @@ pub async fn check_pending_payments() -> laravel::Result<Value> {
         }
     }
     Ok(json!({ "checked": checked, "settled": settled, "expired": expired }))
+}
+
+pub async fn local_payment_health() -> laravel::Result<Value> {
+    let now = laravel::now().timestamp().as_second();
+    let cached_proxy = laravel::cache::get::<String>(PAYMENT_PROXY_HEALTH_CACHE)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .unwrap_or_else(|| json!({ "state": "unknown" }));
+    let gateways = Payment::query().filter(Payment::enable.eq(true)).get().await?;
+    let pending_rows = PaymentTrack::query()
+        .filter(PaymentTrack::status.eq("pending"))
+        .get()
+        .await?;
+    let pending_tracks = pending_rows.len();
+    let stale_tracks = pending_rows
+        .iter()
+        .filter(|t| now - t.created_at.as_second() > 1800)
+        .count();
+    let pending_cards = CardPayment::query()
+        .filter(CardPayment::status.eq("claimed"))
+        .get()
+        .await?
+        .len();
+    let proxy_state = cached_proxy.get("state").and_then(Value::as_str).unwrap_or("unknown");
+    let healthy = proxy_state != "down" && stale_tracks == 0;
+    Ok(json!({
+        "enabled_gateways": gateways.len(),
+        "proxy": cached_proxy,
+        "pending_tracks": pending_tracks,
+        "stale_tracks": stale_tracks,
+        "pending_cards": pending_cards,
+        "pending_card_claims": pending_cards,
+        "healthy": healthy,
+    }))
 }
 
 pub async fn payment_health_check() -> laravel::Result<Value> {

@@ -1,6 +1,1 @@
-use laravel::event::Event;
-
-#[derive(Event)]
-pub struct ExampleEvent {
-    pub id: u64,
-}
+// Application domain events can be registered here.

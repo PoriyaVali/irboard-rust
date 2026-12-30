@@ -15,7 +15,6 @@ use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::ToSocketAddrs;
-use std::path::Path;
 use std::time::Duration;
 
 pub const CORE_PROTOCOLS: &[&str] = &[
@@ -1802,23 +1801,23 @@ pub async fn render_subscription(token: &str, flag: Option<&str>, ua: Option<&st
         }
         (BASE64_STANDARD.encode(raw), "text/plain; charset=utf-8")
     } else if eff.contains("hiddify") || eff.contains("sing") {
-        let custom_path = if eff.contains("hiddify") {
-            "resources/rules/custom.hiddify.json"
+        let custom_path = crate::services::settings::rule_file_path(if eff.contains("hiddify") {
+            "custom.hiddify.json"
         } else {
-            "resources/rules/custom.sing-box.json"
-        };
-        let default_path = if eff.contains("hiddify") {
-            "resources/rules/default.hiddify.json"
+            "custom.sing-box.json"
+        });
+        let default_path = crate::services::settings::rule_file_path(if eff.contains("hiddify") {
+            "default.hiddify.json"
         } else {
-            "resources/rules/default.sing-box.json"
-        };
-        let template_path = if Path::new(custom_path).exists() {
+            "default.sing-box.json"
+        });
+        let template_path = if custom_path.exists() {
             custom_path
         } else {
             default_path
         };
-        let mut cfg: Value = if Path::new(template_path).exists() {
-            tokio::fs::read_to_string(template_path)
+        let mut cfg: Value = if template_path.exists() {
+            tokio::fs::read_to_string(&template_path)
                 .await
                 .ok()
                 .and_then(|s| serde_json::from_str(&s).ok())
@@ -2325,4 +2324,46 @@ pub async fn toggle_tunnel(node_id: u64, enable: Option<bool>) -> laravel::Resul
     };
     update!(node { host: &next_host }).await?;
     Ok(target_on)
+}
+
+/// Foreign-key safe deletion of a node and all dependent telemetry/tunnel rows.
+pub async fn drop_node(id: u64) -> laravel::Result<()> {
+    laravel::db::transaction(async |_| {
+        let _ = laravel::db::query!("DELETE FROM traffic_reports WHERE node_id = {id}")
+            .statement()
+            .await;
+        let _ = laravel::db::query!("DELETE FROM traffic_logs WHERE node_id = {id}")
+            .statement()
+            .await;
+        let _ = laravel::db::query!("DELETE FROM node_alive_users WHERE node_id = {id}")
+            .statement()
+            .await;
+        let _ = laravel::db::query!("DELETE FROM stat_servers WHERE node_id = {id}")
+            .statement()
+            .await;
+        let _ = laravel::db::query!("DELETE FROM node_extras WHERE node_id = {id}")
+            .statement()
+            .await;
+        let _ = laravel::db::query!("DELETE FROM tunnel_maps WHERE node_id = {id}")
+            .statement()
+            .await;
+        Node::query().filter(Node::id.eq(id)).delete().await?;
+        Ok(())
+    })
+    .await
+}
+
+/// Foreign-key safe deletion of a server group and dependent user grants/usage rows.
+pub async fn drop_server_group(id: u64) -> laravel::Result<()> {
+    laravel::db::transaction(async |_| {
+        let _ = laravel::db::query!("DELETE FROM user_groups WHERE group_id = {id}")
+            .statement()
+            .await;
+        let _ = laravel::db::query!("DELETE FROM user_group_usages WHERE group_id = {id}")
+            .statement()
+            .await;
+        ServerGroup::query().filter(ServerGroup::id.eq(id)).delete().await?;
+        Ok(())
+    })
+    .await
 }

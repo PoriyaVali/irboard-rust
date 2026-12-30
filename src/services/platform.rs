@@ -992,8 +992,10 @@ pub async fn stat_overview() -> laravel::Result<Value> {
     let now = laravel::now().timestamp().as_second();
     let today_start = now - now % 86400;
     let month_start = now - 30 * 86400;
+    let last_month_start = now - 60 * 86400;
     let users = User::query().get().await?;
     let orders = Order::query().get().await?;
+    let profiles = UserProfile::query().get().await?;
     let open_tickets = Ticket::query().filter(Ticket::closed.eq(false)).get().await?.len();
     let pending_cards = CardPayment::query()
         .filter(CardPayment::status.eq("claimed"))
@@ -1007,9 +1009,20 @@ pub async fn stat_overview() -> laravel::Result<Value> {
         .into_iter()
         .filter(|s| s.used_bytes < s.quota_bytes)
         .count();
+    let online_count: i64 = match db::default_connection() {
+        Ok(conn) => conn
+            .query("SELECT COUNT(DISTINCT user_id) FROM node_alive_users WHERE updated_at >= datetime('now', '-5 minutes')")
+            .scalar::<i64>()
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(0),
+        Err(_) => 0,
+    };
 
     let mut paid_orders = 0i64;
     let mut month_income = 0i64;
+    let mut last_month_income = 0i64;
     let mut day_income = 0i64;
     for o in &orders {
         if o.status == "paid" {
@@ -1017,6 +1030,8 @@ pub async fn stat_overview() -> laravel::Result<Value> {
             let ts = o.updated_at.as_second();
             if ts >= month_start {
                 month_income += o.amount;
+            } else if ts >= last_month_start {
+                last_month_income += o.amount;
             }
             if ts >= today_start {
                 day_income += o.amount;
@@ -1024,12 +1039,19 @@ pub async fn stat_overview() -> laravel::Result<Value> {
         }
     }
     let month_new_users = users.iter().filter(|u| u.created_at.as_second() >= month_start).count();
+    let day_new_users = users.iter().filter(|u| u.created_at.as_second() >= today_start).count();
+    let commission_pending_total: i64 = profiles.iter().map(|p| p.commission_balance).sum();
     Ok(json!({
         "total_users": users.len(),
         "active_subscriptions": active_subs,
+        "online_user": online_count,
+        "day_register_total": day_new_users,
         "month_register_total": month_new_users,
         "month_income": month_income,
+        "last_month_income": last_month_income,
         "day_income": day_income,
+        "commission_pending_total": commission_pending_total,
+        "commission_month_payout": 0,
         "paid_orders": paid_orders,
         "ticket_pending_total": open_tickets,
         "open_tickets": open_tickets,
@@ -1038,25 +1060,65 @@ pub async fn stat_overview() -> laravel::Result<Value> {
 }
 
 pub async fn stat_server_rank(day: i64) -> laravel::Result<Vec<Value>> {
-    let rows = StatServer::query().filter(StatServer::day.eq(day)).get().await?;
+    stat_server_rank_since(day).await
+}
+
+pub async fn stat_server_rank_since(since_day: i64) -> laravel::Result<Vec<Value>> {
+    let rows = StatServer::query().filter(StatServer::day.ge(since_day)).get().await?;
     let nodes: BTreeMap<u64, Node> = Node::query().get().await?.into_iter().map(|n| (n.id, n)).collect();
-    let mut list: Vec<Value> = rows
+    let mut agg: BTreeMap<u64, (String, i64, i64)> = BTreeMap::new();
+    for r in rows {
+        let entry = agg.entry(r.node_id).or_insert_with(|| (r.protocol.clone(), 0, 0));
+        entry.1 += r.uploaded;
+        entry.2 += r.downloaded;
+    }
+    let mut list: Vec<Value> = agg
         .into_iter()
-        .map(|r| {
-            let name = nodes.get(&r.node_id).map(|n| n.name.clone()).unwrap_or_default();
+        .map(|(nid, (proto, u, d))| {
+            let name = nodes.get(&nid).map(|n| n.name.clone()).unwrap_or_default();
+            let total = u + d;
             json!({
-                "server_id": r.node_id,
+                "server_id": nid,
                 "server_name": name,
-                "server_type": r.protocol,
-                "u": r.uploaded,
-                "d": r.downloaded,
-                "total": r.uploaded + r.downloaded,
+                "server_type": proto,
+                "u": u,
+                "d": d,
+                "total": total,
+                "total_gb": ((total as f64) / 1_073_741_824.0 * 100.0).round() / 100.0,
             })
         })
         .collect();
     list.sort_by(|a, b| b["total"].as_i64().cmp(&a["total"].as_i64()));
     list.truncate(15);
     Ok(list)
+}
+
+/// 31-day order & revenue series compatible with PHP `StatController::getOrder`.
+pub async fn stat_order_series() -> laravel::Result<Vec<Value>> {
+    let now = laravel::now().timestamp().as_second();
+    let today = now - now % 86400;
+    let start = today - 30 * 86400;
+    let orders = Order::query().get().await?;
+    let mut buckets: BTreeMap<i64, (i64, i64, i64)> = BTreeMap::new();
+    for i in 0..=30 {
+        buckets.insert(start + i * 86400, (0, 0, 0));
+    }
+    for o in orders {
+        let ts = o.created_at.as_second();
+        if ts >= start {
+            let day = ts - ts % 86400;
+            let entry = buckets.entry(day).or_insert((0, 0, 0));
+            entry.0 += 1;
+            if o.status == "paid" {
+                entry.1 += 1;
+                entry.2 += o.amount;
+            }
+        }
+    }
+    Ok(buckets
+        .into_iter()
+        .map(|(day, (orders, paid, income))| json!({ "day": day, "orders": orders, "paid": paid, "income": income }))
+        .collect())
 }
 
 pub async fn stat_user_rank(since_day: i64) -> laravel::Result<Vec<Value>> {
@@ -1711,7 +1773,7 @@ pub async fn clean_orphan_music() -> laravel::Result<Value> {
     Ok(json!({ "removed_uploads": removed_uploads }))
 }
 
-/// Export a portable JSON snapshot backup to `storage/app/backups/` and notify admins on Telegram.
+/// Export a portable JSON snapshot backup to `storage/app/private/backups/` and notify admins on Telegram.
 pub async fn send_scheduled_backup() -> laravel::Result<Value> {
     let now = laravel::now().timestamp().as_second();
     let backup = json!({
@@ -1740,10 +1802,143 @@ pub async fn send_scheduled_backup() -> laravel::Result<Value> {
     let path = format!("backups/irboard-backup-{now}.json");
     storage::put(&path, serialized.as_slice()).await?;
     let size = serialized.len();
+    tracing::info!(target: "irboard::system", path = %path, bytes = size, "backup snapshot exported");
     let msg = format!(
         "✅ پشتیبان‌گیری خودکار ایربورد انجام شد.\nمسیر: {path}\nحجم: {} کیلوبایت",
         (size / 1024).max(1)
     );
     let notified = notify_admins_telegram(&msg).await.unwrap_or(0);
     Ok(json!({ "path": path, "bytes": size, "admins_notified": notified }))
+}
+
+/// Foreign-key safe deletion of a user and all dependent records (refuses self-delete or last admin).
+pub async fn drop_user(admin_id: u64, target_id: u64) -> laravel::Result<()> {
+    if admin_id == target_id {
+        return Err(laravel::abort_with(422, "نمی‌توانید حساب خودتان را حذف کنید."));
+    }
+    let _user = User::find_or_fail(target_id).await?;
+    if Administrator::check(target_id).await? {
+        let admin_count = Administrator::query().get().await?.len();
+        if admin_count <= 1 {
+            return Err(laravel::abort_with(422, "نمی‌توانید آخرین مدیر سیستم را حذف کنید."));
+        }
+    }
+    db::transaction(async |_| {
+        let order_ids: Vec<u64> = Order::query()
+            .filter(Order::user_id.eq(target_id))
+            .get()
+            .await?
+            .into_iter()
+            .map(|o| o.id)
+            .collect();
+        for oid in &order_ids {
+            let _ = db::query!("DELETE FROM order_extras WHERE order_id = {oid}")
+                .statement()
+                .await;
+            let _ = db::query!("DELETE FROM payment_tracks WHERE order_id = {oid}")
+                .statement()
+                .await;
+            let _ = db::query!("DELETE FROM card_payments WHERE order_id = {oid}")
+                .statement()
+                .await;
+            let _ = db::query!("DELETE FROM product_deliveries WHERE order_id = {oid}")
+                .statement()
+                .await;
+        }
+        let ticket_ids: Vec<u64> = Ticket::query()
+            .filter(Ticket::user_id.eq(target_id))
+            .get()
+            .await?
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        for tid in &ticket_ids {
+            let _ = db::query!("DELETE FROM ticket_messages WHERE ticket_id = {tid}")
+                .statement()
+                .await;
+        }
+        let _ = db::query!("DELETE FROM ticket_messages WHERE user_id = {target_id}")
+            .statement()
+            .await;
+        let _ = db::query!("DELETE FROM tickets WHERE user_id = {target_id}")
+            .statement()
+            .await;
+        let _ = db::query!("DELETE FROM api_sessions WHERE user_id = {target_id}")
+            .statement()
+            .await;
+        let _ = db::query!("DELETE FROM quick_login_tokens WHERE user_id = {target_id}")
+            .statement()
+            .await;
+        let _ = db::query!("DELETE FROM access_keys WHERE user_id = {target_id}")
+            .statement()
+            .await;
+        let _ = db::query!("DELETE FROM subscriptions WHERE user_id = {target_id}")
+            .statement()
+            .await;
+        let _ = db::query!("DELETE FROM user_profiles WHERE user_id = {target_id}")
+            .statement()
+            .await;
+        let _ = db::query!("DELETE FROM user_groups WHERE user_id = {target_id}")
+            .statement()
+            .await;
+        let _ = db::query!("DELETE FROM user_group_usages WHERE user_id = {target_id}")
+            .statement()
+            .await;
+        let _ = db::query!("DELETE FROM user_networks WHERE user_id = {target_id}")
+            .statement()
+            .await;
+        let _ = db::query!("DELETE FROM invite_codes WHERE user_id = {target_id}")
+            .statement()
+            .await;
+        let _ = db::query!("DELETE FROM loyalty_logs WHERE user_id = {target_id}")
+            .statement()
+            .await;
+        let _ = db::query!("DELETE FROM reserved_plans WHERE user_id = {target_id}")
+            .statement()
+            .await;
+        let _ = db::query!("DELETE FROM coupon_usages WHERE user_id = {target_id}")
+            .statement()
+            .await;
+        let _ = db::query!("DELETE FROM giftcard_usages WHERE user_id = {target_id}")
+            .statement()
+            .await;
+        let _ = db::query!("DELETE FROM music_downloads WHERE user_id = {target_id}")
+            .statement()
+            .await;
+        let _ = db::query!("DELETE FROM music_likes WHERE user_id = {target_id}")
+            .statement()
+            .await;
+        let _ = db::query!("DELETE FROM product_deliveries WHERE user_id = {target_id}")
+            .statement()
+            .await;
+        let _ = db::query!("DELETE FROM card_payments WHERE user_id = {target_id}")
+            .statement()
+            .await;
+        let _ = db::query!("DELETE FROM orders WHERE user_id = {target_id}")
+            .statement()
+            .await;
+        let _ = db::query!("DELETE FROM postings WHERE user_id = {target_id}")
+            .statement()
+            .await;
+        let _ = db::query!("DELETE FROM traffic_logs WHERE user_id = {target_id}")
+            .statement()
+            .await;
+        let _ = db::query!("DELETE FROM node_alive_users WHERE user_id = {target_id}")
+            .statement()
+            .await;
+        let _ = db::query!("DELETE FROM administrators WHERE user_id = {target_id}")
+            .statement()
+            .await;
+        let _ = db::query!("DELETE FROM commission_logs WHERE user_id = {target_id} OR invite_user_id = {target_id}")
+            .statement()
+            .await;
+        let _ = db::query!("DELETE FROM reseller_logs WHERE staff_id = {target_id} OR user_id = {target_id}")
+            .statement()
+            .await;
+        User::query().filter(User::id.eq(target_id)).delete().await?;
+        Ok(())
+    })
+    .await?;
+    tracing::warn!(target: "irboard::security", admin_id, target_id, "user permanently deleted");
+    Ok(())
 }

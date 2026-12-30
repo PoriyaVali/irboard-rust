@@ -4,6 +4,7 @@ pub mod billing;
 pub mod commerce;
 pub mod content;
 pub mod device;
+pub mod logging;
 pub mod media_meta;
 pub mod platform;
 pub mod protocols;

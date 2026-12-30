@@ -1,13 +1,14 @@
 use crate::{
     models::{Node, Plan},
-    services::access,
+    services::{access, protocols},
 };
 use laravel::{
     console::{Console, command},
-    model::{create, update},
+    model::update,
 };
+use serde_json::json;
 
-/// Register a TCP/TLS endpoint and print its node-specific token once.
+/// Register a node for any supported Irboard protocol (26 protocols) and print its token once.
 #[command("node:add")]
 async fn add(
     plan_id: u64,
@@ -25,31 +26,34 @@ async fn add(
                 && !s.ends_with('-')
                 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
         });
+    let proto = protocol.trim().to_ascii_lowercase();
     if !valid_host
         || port == 0
-        || !matches!(protocol.as_str(), "vmess" | "vless" | "trojan")
+        || !protocols::is_supported_protocol(&proto)
         || name.trim().is_empty()
         || name.len() > 120
     {
         return Err(laravel::abort_with(
             422,
-            "Expected vmess, vless or trojan, a display name, hostname and valid TCP port.",
+            "Expected a supported protocol name, display name, valid hostname, and valid TCP port.",
         ));
     }
     let token = access::secret();
     let digest = access::hash(&token);
-    let node = create!(Node {
-        plan_id,
-        protocol: &protocol,
-        name: &name,
-        host: &host,
-        port: i32::from(port),
-        secret_hash: &digest,
-        enabled: true,
-        seen: 0_i64
-    })
+    let saved = protocols::save_node(
+        &proto,
+        &json!({
+            "plan_id": plan_id,
+            "name": name.trim(),
+            "host": host.trim(),
+            "port": i32::from(port),
+            "show": true,
+        }),
+    )
     .await?;
-    console.line(format!("node_id={} token={token}", node.id));
+    let mut node = Node::find_or_fail(saved.node.id).await?;
+    update!(node { secret_hash: &digest }).await?;
+    console.line(format!("node_id={} protocol={} token={token}", node.id, proto));
     Ok(())
 }
 

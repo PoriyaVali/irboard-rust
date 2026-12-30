@@ -181,8 +181,8 @@ pub fn routes(route: &mut Router) {
         "/v1/admin/config/setTelegramWebhook",
         api_admin::config_set_telegram_webhook,
     );
-    route.get("/v1/admin/botSetting/fetch", api_admin::config_fetch);
-    route.post("/v1/admin/botSetting/save", api_admin::config_save);
+    route.get("/v1/admin/botSetting/fetch", api_admin::bot_setting_fetch);
+    route.post("/v1/admin/botSetting/save", api_admin::bot_setting_save);
     route.get("/v1/admin/smartbot/get", api_admin::smartbot_get);
     route.post("/v1/admin/smartbot/save", api_admin::smartbot_save);
     route.get("/v1/admin/exchange-rate/current", api_admin::exchange_rate_current);
@@ -198,7 +198,7 @@ pub fn routes(route: &mut Router) {
     route.post("/v1/admin/plan/custom/save", api_admin::plan_custom_save);
     route.post("/v1/admin/plan/custom/preview", api_admin::plan_custom_preview);
 
-    // Admin Servers (all 25 protocols), Groups, Routes, Tunnels
+    // Admin Servers (all 26 protocols), Groups, Routes, Tunnels
     route.get("/v1/admin/server/protocols", api_admin::server_protocols);
     route.get("/v1/admin/server/manage/getNodes", api_admin::server_get_nodes);
     route.post("/v1/admin/server/manage/sort", api_admin::server_sort);
@@ -220,6 +220,7 @@ pub fn routes(route: &mut Router) {
     route.post("/v1/admin/user/update", api_admin::user_update);
     route.post("/v1/admin/user/generate", api_admin::user_generate);
     route.post("/v1/admin/user/ban", api_admin::user_ban);
+    route.post("/v1/admin/user/delUser", api_admin::user_delete);
     route.post("/v1/admin/user/resetSecret", api_admin::user_reset_secret);
     route.post("/v1/admin/user/dumpCSV", api_admin::user_dump_csv);
     route.post("/v1/admin/user/sendMail", api_admin::user_send_mail);
@@ -228,11 +229,13 @@ pub fn routes(route: &mut Router) {
     route.post("/v1/admin/user/loyalty/adjust", api_admin::user_loyalty_adjust);
     route.get("/v1/admin/user/group/fetch", api_admin::user_group_fetch);
     route.post("/v1/admin/user/group/save", api_admin::user_group_save);
-    route.get("/v1/admin/group-pricing/fetch", api_admin::server_group_fetch);
-    route.post("/v1/admin/group-pricing/save", api_admin::server_group_save);
+    route.get("/v1/admin/group-pricing/fetch", api_admin::group_pricing_fetch);
+    route.post("/v1/admin/group-pricing/save", api_admin::group_pricing_save);
     route.get("/v1/admin/group-pricing/usage", api_admin::group_pricing_usage);
-    route.get("/v1/admin/staff/list", api_admin::staff_tree);
+    route.get("/v1/admin/staff/list", api_admin::staff_list);
     route.get("/v1/admin/staff/tree", api_admin::staff_tree);
+    route.get("/v1/admin/staff/users", api_admin::staff_users);
+    route.get("/v1/admin/device-identity/fetch", api_admin::device_identity_fetch);
     route.get("/v1/admin/device-identity/shared", api_admin::device_identity_shared);
     route.get("/v1/admin/device-identity/lookup", api_admin::device_identity_lookup);
     route.get(
@@ -246,10 +249,16 @@ pub fn routes(route: &mut Router) {
 
     // Admin Orders, Payments, Card-to-Card, Coupons, Giftcards
     route.get("/v1/admin/order/fetch", api_admin::order_fetch);
+    route.post("/v1/admin/order/detail", api_admin::order_detail);
+    route.post("/v1/admin/order/assign", api_admin::order_assign);
+    route.post("/v1/admin/order/update", api_admin::order_update);
     route.post("/v1/admin/order/paid", api_admin::order_paid);
     route.post("/v1/admin/order/cancel", api_admin::order_cancel);
     route.get("/v1/admin/payment/fetch", api_admin::payment_fetch);
     route.get("/v1/admin/payment/getPaymentMethods", api_admin::payment_methods_list);
+    route.post("/v1/admin/payment/getPaymentForm", api_admin::payment_form);
+    route.post("/v1/admin/payment/show", api_admin::payment_show);
+    route.post("/v1/admin/payment/sort", api_admin::payment_sort);
     route.post("/v1/admin/payment/save", api_admin::payment_save);
     route.post("/v1/admin/payment/drop", api_admin::payment_drop);
     route.get("/v1/admin/payment/proxyCheck", api_admin::payment_proxy_check);
@@ -259,6 +268,7 @@ pub fn routes(route: &mut Router) {
     route.post("/v1/admin/botChannel/save", api_admin::bot_channel_save);
     route.post("/v1/admin/botChannel/drop", api_admin::bot_channel_drop);
     route.get("/v1/admin/card-payment/list", api_admin::card_list);
+    route.get("/v1/admin/card-payment/detail", api_admin::card_detail);
     route.get("/v1/admin/card-payment/stats", api_admin::card_stats);
     route.get("/v1/admin/card-payment/receipt", api_admin::card_receipt_download);
     route.post("/v1/admin/card-payment/verify-full", api_admin::card_verify_full);
@@ -268,6 +278,7 @@ pub fn routes(route: &mut Router) {
     );
     route.post("/v1/admin/card-payment/reject", api_admin::card_reject);
     route.get("/v1/admin/coupon/fetch", api_admin::coupon_fetch);
+    route.post("/v1/admin/coupon/show", api_admin::coupon_show);
     route.post("/v1/admin/coupon/generate", api_admin::coupon_generate);
     route.post("/v1/admin/coupon/drop", api_admin::coupon_drop);
     route.get("/v1/admin/giftcard/fetch", api_admin::giftcard_fetch);
@@ -279,6 +290,8 @@ pub fn routes(route: &mut Router) {
     route.post("/v1/admin/product/save", api_admin::product_save);
     route.post("/v1/admin/product/drop", api_admin::product_drop);
     route.get("/v1/admin/product/items", api_admin::product_items);
+    route.post("/v1/admin/product/item/update", api_admin::product_item_update);
+    route.post("/v1/admin/product/item/drop", api_admin::product_item_drop);
     route.post("/v1/admin/product/import", api_admin::product_import);
     route.get("/v1/admin/product/deliveries", api_admin::product_deliveries);
     route.post("/v1/admin/product/deliver", api_admin::product_deliver);
@@ -289,10 +302,13 @@ pub fn routes(route: &mut Router) {
     route.post("/v1/admin/appstore/save-banner", api_admin::appstore_save_banner);
     route.post("/v1/admin/appstore/delete-banner", api_admin::appstore_delete_banner);
     route.get("/v1/admin/music/fetch", api_admin::music_admin_fetch);
+    route.get("/v1/admin/music/stats", api_admin::music_stats);
     route.post("/v1/admin/music/settings", api_admin::music_admin_settings);
     route.post("/v1/admin/music/section/save", api_admin::music_section_save);
+    route.post("/v1/admin/music/section/sort", api_admin::music_section_sort);
     route.post("/v1/admin/music/section/drop", api_admin::music_section_drop);
     route.post("/v1/admin/music/section/tracks", api_admin::music_section_tracks);
+    route.post("/v1/admin/music/track/save", api_admin::music_track_save);
     route.post("/v1/admin/music/track/stream", api_admin::music_track_stream);
     route.post("/v1/admin/music/track/drop", api_admin::music_track_drop);
     route.post("/v1/admin/music/upload/begin", api_admin::music_upload_begin);
@@ -300,8 +316,10 @@ pub fn routes(route: &mut Router) {
         .post("/v1/admin/music/upload/piece", api_admin::music_upload_piece)
         .middleware(LimitBody::bytes(4 * 1024 * 1024));
     route.post("/v1/admin/music/upload/finish", api_admin::music_upload_finish);
+    route.post("/v1/admin/music/upload/cancel", api_admin::music_upload_cancel);
     route.get("/v1/admin/agent/fetch", api_admin::agent_fetch);
     route.get("/v1/admin/agent/items", api_admin::agent_items);
+    route.post("/v1/admin/agent/settings", api_admin::agent_settings_save);
     route.get("/v1/admin/agent/model", api_admin::agent_model_status);
     route.post("/v1/admin/agent/model", api_admin::agent_model_update);
     route
@@ -315,24 +333,39 @@ pub fn routes(route: &mut Router) {
     route.post("/v1/admin/agent/item/refuse", api_admin::agent_item_refuse);
     route.post("/v1/admin/agent/item/again", api_admin::agent_item_again);
     route.get("/v1/admin/notice/fetch", api_admin::notice_fetch);
+    route.post("/v1/admin/notice/show", api_admin::notice_show);
     route.post("/v1/admin/notice/save", api_admin::notice_save);
     route.post("/v1/admin/notice/drop", api_admin::notice_drop);
     route.get("/v1/admin/knowledge/fetch", api_admin::knowledge_fetch);
+    route.get("/v1/admin/knowledge/getCategory", api_admin::knowledge_categories);
+    route.post("/v1/admin/knowledge/show", api_admin::knowledge_show);
+    route.post("/v1/admin/knowledge/sort", api_admin::knowledge_sort);
     route.post("/v1/admin/knowledge/save", api_admin::knowledge_save);
     route.post("/v1/admin/knowledge/drop", api_admin::knowledge_drop);
     route.get("/v1/admin/ticket/fetch", api_admin::ticket_fetch);
     route.post("/v1/admin/ticket/reply", api_admin::ticket_reply);
     route.post("/v1/admin/ticket/close", api_admin::ticket_close);
 
-    // Admin Stats & System
+    // Admin Stats, Logs, Queues & System
     route.get("/v1/admin/stat/getOverride", api_admin::stat_override);
     route.get("/v1/admin/stat/getStat", api_admin::stat_override);
+    route.get("/v1/admin/stat/getOrder", api_admin::stat_order);
     route.get("/v1/admin/stat/getServerTodayRank", api_admin::stat_server_today);
     route.get("/v1/admin/stat/getServerLastRank", api_admin::stat_server_last);
     route.get("/v1/admin/stat/getUserTodayRank", api_admin::stat_user_today);
-    route.get("/v1/admin/server-traffic/top15", api_admin::stat_server_today);
+    route.get("/v1/admin/stat/getUserLastRank", api_admin::stat_user_last);
+    route.get("/v1/admin/stat/getStatUser", api_admin::stat_user_history);
+    route.get("/v1/admin/server-traffic/top15", api_admin::server_traffic_top15);
     route.get("/v1/admin/server-traffic/top-users", api_admin::stat_user_today);
     route.get("/v1/admin/system/getSystemStatus", api_admin::system_status);
     route.get("/v1/admin/system/getSystemLog", api_admin::system_logs);
+    route.post("/v1/admin/system/clearSystemLog", api_admin::system_clear_logs);
+    route.get("/v1/admin/system/getMailLog", api_admin::system_mail_logs);
+    route.get("/v1/admin/system/getLogFiles", api_admin::system_log_files);
+    route.post("/v1/admin/system/clearCache", api_admin::system_clear_cache);
+    route.get("/v1/admin/system/getQueueStats", api_admin::system_queue_stats);
+    route.get("/v1/admin/system/getQueueWorkload", api_admin::system_queue_workload);
+    route.get("/v1/admin/system/getQueueMasters", api_admin::system_queue_masters);
+    route.get("/v1/admin/system/getNodePorts", api_admin::system_node_ports);
     route.post("/v1/admin/system/backup", api_admin::system_backup);
 }

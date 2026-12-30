@@ -258,7 +258,7 @@ pub async fn ban_device(admin_id: u64, hash: &str, user_ids: &[u64], reason: &st
     let clean_hash = hash.trim().to_ascii_lowercase();
     laravel::abort_if(clean_hash.is_empty(), 422)?;
     let batch_id = Uuid::new_v4().to_string();
-    db::transaction(async |_| {
+    let ban = db::transaction(async |_| {
         let mut prior_banned = Vec::new();
         let mut newly_banned = Vec::new();
         for &uid in user_ids {
@@ -283,7 +283,9 @@ pub async fn ban_device(admin_id: u64, hash: &str, user_ids: &[u64], reason: &st
         .await?;
         Ok(ban)
     })
-    .await
+    .await?;
+    tracing::warn!(target: "irboard::security", admin_id, device_hash = %ban.hash, count = user_ids.len(), "device banned");
+    Ok(ban)
 }
 
 pub async fn revert_ban(ban_id: u64) -> laravel::Result<()> {
@@ -308,7 +310,9 @@ pub async fn revert_ban(ban_id: u64) -> laravel::Result<()> {
         update!(ban { reverted_at: Some(now) }).await?;
         Ok(())
     })
-    .await
+    .await?;
+    tracing::info!(target: "irboard::security", ban_id, "device ban reverted");
+    Ok(())
 }
 
 pub async fn forget_device(user_id: u64, hash: &str) -> laravel::Result<()> {

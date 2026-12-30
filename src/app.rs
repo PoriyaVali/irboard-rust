@@ -1,7 +1,7 @@
 use laravel::foundation::ApplicationBuilder;
 use laravel::{Application, inertia, model};
 
-use crate::http::middleware::{HandleInertiaRequests, SecurePathRewrite};
+use crate::http::middleware::{AuditLogMiddleware, HandleInertiaRequests, SecurePathRewrite};
 use crate::models::User;
 use crate::routes;
 
@@ -35,26 +35,64 @@ pub fn configure() -> ApplicationBuilder {
                 "X-Forwarded-Host",
                 "X-Forwarded-Port",
             ]);
+            // Prepend inserts at index 0, so prepend AuditLogMiddleware first and SecurePathRewrite second
+            // to ensure SecurePathRewrite executes before AuditLogMiddleware.
+            middleware.prepend(AuditLogMiddleware);
             middleware.prepend(SecurePathRewrite);
             middleware.web(|web| {
                 web.append(inertia::middleware(HandleInertiaRequests));
             });
         })
+        .with_errors(|errors, config| {
+            errors.capture_backtraces(!config.app.env.is_production());
+            errors.report_all(|err| {
+                tracing::error!(target: "irboard::error", error = %err, "unhandled application error");
+            });
+        })
         .with_schedule(|schedule, _| {
-            schedule.command("reserved:activate").every_minute();
-            schedule.command("orders:expire").every_minute();
-            schedule.command("payment:proxy-check").every_five_minutes();
-            schedule.command("payment:check-pending").every_five_minutes();
-            schedule.command("server:check").every_five_minutes();
-            schedule.command("renewal:check").every_ten_minutes();
-            schedule.command("exchange:sync").every_fifteen_minutes();
-            schedule.command("mirror:build").hourly();
-            schedule.command("remind:send").hourly();
-            schedule.command("ticket:check").hourly();
-            schedule.command("traffic:reset").daily_at("00:05");
-            schedule.command("stats:aggregate").daily_at("00:10");
-            schedule.command("music:clean").daily_at("03:00");
-            schedule.command("backup:send").daily_at("04:00");
+            schedule
+                .command("schedule:heartbeat")
+                .every_minute()
+                .without_overlapping();
+            schedule
+                .command("reserved:activate")
+                .every_minute()
+                .without_overlapping();
+            schedule.command("orders:expire").every_minute().without_overlapping();
+            schedule
+                .command("payment:proxy-check")
+                .every_five_minutes()
+                .without_overlapping();
+            schedule
+                .command("payment:check-pending")
+                .every_five_minutes()
+                .without_overlapping();
+            schedule
+                .command("server:check")
+                .every_five_minutes()
+                .without_overlapping();
+            schedule
+                .command("renewal:check")
+                .every_ten_minutes()
+                .without_overlapping();
+            schedule
+                .command("exchange:sync")
+                .every_fifteen_minutes()
+                .without_overlapping();
+            schedule.command("mirror:build").hourly().without_overlapping();
+            schedule.command("remind:send").hourly().without_overlapping();
+            schedule.command("ticket:check").hourly().without_overlapping();
+            schedule
+                .command("traffic:reset")
+                .daily_at("00:05")
+                .without_overlapping();
+            schedule
+                .command("stats:aggregate")
+                .daily_at("00:10")
+                .without_overlapping();
+            schedule.command("music:clean").daily_at("03:00").without_overlapping();
+            schedule.command("log:prune").daily_at("03:30").without_overlapping();
+            schedule.command("backup:send").daily_at("04:00").without_overlapping();
         })
 }
 

@@ -10,7 +10,7 @@ export interface Ticket {
 }
 export const priority = ['کم', 'عادی', 'فوری'];
 export const number = (id: number) => id.toLocaleString('fa-IR', { useGrouping: false });
-export const money = (n: number) => n.toLocaleString('fa-IR') + ' ریال';
+export const money = (n: number, symbol = 'تومان') => n.toLocaleString('fa-IR') + ' ' + symbol;
 export const formatBytes = (bytes: number) => {
     if (!bytes || bytes <= 0) return '۰ بایت';
     const gib = bytes / 1073741824;
@@ -24,7 +24,19 @@ interface SharedProps {
     status?: string | null;
     nav_admin?: boolean;
     nav_staff?: boolean;
+    admin_base_path?: string;
+    currency_symbol?: string;
     [key: string]: unknown;
+}
+
+export function useCurrency(): string {
+    const { props } = usePage<SharedProps>();
+    return typeof props.currency_symbol === 'string' && props.currency_symbol ? props.currency_symbol : 'تومان';
+}
+
+export function useAdminBasePath(): string {
+    const { props } = usePage<SharedProps>();
+    return typeof props.admin_base_path === 'string' && props.admin_base_path ? props.admin_base_path : '/admin';
 }
 
 export function Brand() {
@@ -40,6 +52,8 @@ export function Panel({ title, children }: { title: string; children: ReactNode 
     const { props } = usePage<SharedProps>();
     const isAdmin = Boolean(props.nav_admin);
     const isStaff = Boolean(props.nav_staff) || isAdmin;
+    const adminBasePath =
+        typeof props.admin_base_path === 'string' && props.admin_base_path ? props.admin_base_path : '/admin';
     const status = typeof props.status === 'string' && props.status ? props.status : null;
 
     return (
@@ -56,7 +70,7 @@ export function Panel({ title, children }: { title: string; children: ReactNode 
                     <Link href="/invites">دعوت و وفاداری</Link>
                     <Link href="/account">حساب و آموزش</Link>
                     {isStaff && <Link href="/reseller">نمایندگی</Link>}
-                    {isAdmin && <Link href="/admin">مدیریت کل</Link>}
+                    {isAdmin && <Link href={adminBasePath}>مدیریت کل</Link>}
                     <Link href="/logout" method="post" as="button" className="quiet">
                         خروج از حساب
                     </Link>

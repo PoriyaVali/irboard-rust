@@ -29,7 +29,7 @@ interface AppItem {
     description: string;
     download_url: string;
     version: string;
-    size: number;
+    size: string;
     platforms: string[];
 }
 
@@ -54,7 +54,7 @@ interface MusicTrack {
     file: string;
     size: number;
     duration: number;
-    url?: string;
+    stream_url?: string | null;
 }
 
 interface Props {
@@ -68,7 +68,7 @@ interface Props {
     music: {
         enabled?: boolean;
         daily_limit?: number;
-        downloads_today?: number;
+        remaining_downloads?: number;
         tracks?: MusicTrack[];
     };
 }
@@ -209,7 +209,7 @@ export default function Store({ balance, products, purchases, appstore, music }:
                                     <div>
                                         <strong>{app.name}</strong>
                                         <p>
-                                            نسخه {app.version || '—'} · {formatBytes(app.size)}
+                                            نسخه {app.version || '—'} · {app.size || '—'}
                                             {app.platforms.length ? ` · ${app.platforms.join(', ')}` : ''}
                                         </p>
                                         {app.description && <p>{app.description}</p>}
@@ -231,7 +231,8 @@ export default function Store({ balance, products, purchases, appstore, music }:
                     <div className="flex justify-between items-center flex-wrap gap-2 mb-4">
                         <h2 className="!mb-0">کتابخانه موسیقی</h2>
                         <span className="badge">
-                            سهمیه دانلود امروز: {number(music.downloads_today ?? 0)} / {number(music.daily_limit ?? 10)}
+                            سهمیه دانلود باقی‌مانده امروز: {number(music.remaining_downloads ?? 0)} /{' '}
+                            {number(music.daily_limit ?? 10)}
                         </span>
                     </div>
                     {playing && (
@@ -242,7 +243,7 @@ export default function Store({ balance, products, purchases, appstore, music }:
                             <audio
                                 controls
                                 autoPlay
-                                src={playing.url || `/music/t/${playing.file}`}
+                                src={playing.stream_url || `/music/t/${playing.file}`}
                                 className="w-full"
                             />
                         </div>
@@ -262,7 +263,7 @@ export default function Store({ balance, products, purchases, appstore, music }:
                                     پخش
                                 </button>
                                 <a
-                                    href={t.url || `/music/t/${t.file}`}
+                                    href={t.stream_url || `/music/t/${t.file}`}
                                     target="_blank"
                                     rel="noreferrer"
                                     className="quiet px-3 py-2 rounded-[11px]"

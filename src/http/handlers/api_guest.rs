@@ -483,8 +483,11 @@ pub async fn telegram_webhook(
     if !platform::verify_telegram_webhook_token(provided).await? {
         return Err(laravel::abort(403));
     }
-    let result = platform::handle_telegram_webhook(&payload).await?;
-    Ok(Json(result))
+    let result = platform::handle_telegram_webhook(&payload).await;
+    if let Err(ref err) = result {
+        tracing::error!(target: "irboard::telegram", error = %err, "telegram webhook failed");
+    }
+    Ok(Json(result?))
 }
 
 #[derive(Deserialize)]
@@ -532,8 +535,17 @@ pub async fn payment_notify(
         .or_else(|| body.as_ref().and_then(|b| b.get("orderId").and_then(Value::as_str)));
     if method.eq_ignore_ascii_case("zibal") || method.eq_ignore_ascii_case("zibalpayment") {
         let ok = commerce::verify_zibal_callback(&uuid, track_id, order_id).await?;
+        tracing::info!(
+            target: "irboard::payment",
+            method = %method,
+            gateway_uuid = %uuid,
+            track_id,
+            ok,
+            "payment gateway callback processed"
+        );
         return Ok(Json(json!({ "success": ok })));
     }
+    tracing::warn!(target: "irboard::payment", method = %method, "unsupported payment callback method");
     Err(laravel::abort_with(404, "درگاه پشتیبانی نمی‌شود."))
 }
 

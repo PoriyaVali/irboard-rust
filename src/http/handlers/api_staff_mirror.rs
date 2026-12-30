@@ -6,10 +6,31 @@ use laravel::{
     prelude::*,
 };
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn q_auth(q: &BTreeMap<String, String>) -> Option<&str> {
     q.get("auth_data").map(String::as_str)
+}
+
+async fn owned_user_ids(staff_id: u64) -> laravel::Result<BTreeSet<u64>> {
+    let profiles = UserProfile::query()
+        .filter(UserProfile::invite_user_id.eq(Some(staff_id as i64)))
+        .get()
+        .await?;
+    Ok(profiles.into_iter().map(|p| p.user_id).collect())
+}
+
+/// Strictly enforce reseller/staff ownership and prevent targeting admins or other staff members.
+async fn ensure_staff_owns_user(staff: &auth_api::ApiUser, target_uid: u64) -> laravel::Result<(User, UserProfile)> {
+    let user = User::find_or_fail(target_uid).await?;
+    let prof = auth_api::ensure_profile(user.id).await?;
+    if !staff.is_admin {
+        let is_target_admin = Administrator::check(user.id).await?;
+        if is_target_admin || prof.is_staff || prof.invite_user_id != Some(staff.user.id as i64) {
+            return Err(laravel::abort_with(403, "دسترسی به این کاربر مجاز نیست."));
+        }
+    }
+    Ok((user, prof))
 }
 
 // ── Staff & Reseller API (/api/v1/staff/*) ─────────────────────────────────
@@ -18,8 +39,31 @@ pub async fn staff_ticket_fetch(
     headers: HeaderMap,
     UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
 ) -> laravel::Result<Json<Value>> {
-    let _staff = auth_api::require_staff(&headers, q_auth(&q)).await?;
-    let list = Ticket::query().order_by(Ticket::id.desc()).get().await?;
+    let staff = auth_api::require_staff(&headers, q_auth(&q)).await?;
+    let owned = if staff.is_admin {
+        None
+    } else {
+        Some(owned_user_ids(staff.user.id).await?)
+    };
+    if let Some(id) = q.get("id").and_then(|s| s.parse::<u64>().ok()) {
+        let t = Ticket::find_or_fail(id).await?;
+        if let Some(ref ids) = owned
+            && !ids.contains(&t.user_id)
+        {
+            return Err(laravel::abort_with(403, "دسترسی به این تیکت مجاز نیست."));
+        }
+        let msgs = TicketMessage::query()
+            .filter(TicketMessage::ticket_id.eq(id))
+            .order_by(TicketMessage::id.asc())
+            .get()
+            .await?;
+        return Ok(Json(json!({ "data": { "ticket": t, "message": msgs } })));
+    }
+    let all = Ticket::query().order_by(Ticket::id.desc()).get().await?;
+    let list: Vec<Ticket> = match owned {
+        None => all,
+        Some(ids) => all.into_iter().filter(|t| ids.contains(&t.user_id)).collect(),
+    };
     Ok(Json(json!({ "data": list })))
 }
 
@@ -36,6 +80,9 @@ pub async fn staff_ticket_reply(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| laravel::abort_with(422, "پیام الزامی است."))?;
     let ticket = Ticket::find_or_fail(id).await?;
+    if !staff.is_admin {
+        let _ = ensure_staff_owns_user(&staff, ticket.user_id).await?;
+    }
     if ticket.closed {
         return Err(laravel::abort_with(422, "تیکت بسته شده است."));
     }
@@ -52,9 +99,12 @@ pub async fn staff_ticket_close(
     headers: HeaderMap,
     axum::Json(body): axum::Json<Value>,
 ) -> laravel::Result<Json<Value>> {
-    let _staff = auth_api::require_staff(&headers, body.get("auth_data").and_then(Value::as_str)).await?;
+    let staff = auth_api::require_staff(&headers, body.get("auth_data").and_then(Value::as_str)).await?;
     let id = body.get("id").and_then(Value::as_u64).unwrap_or(0);
     let mut ticket = Ticket::find_or_fail(id).await?;
+    if !staff.is_admin {
+        let _ = ensure_staff_owns_user(&staff, ticket.user_id).await?;
+    }
     update!(ticket { closed: true }).await?;
     Ok(Json(json!({ "data": true })))
 }
@@ -81,13 +131,12 @@ pub async fn staff_user_info(
     headers: HeaderMap,
     UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
 ) -> laravel::Result<Json<Value>> {
-    let _staff = auth_api::require_staff(&headers, q_auth(&q)).await?;
+    let staff = auth_api::require_staff(&headers, q_auth(&q)).await?;
     let id = q
         .get("id")
         .and_then(|s| s.parse::<u64>().ok())
         .ok_or_else(|| laravel::abort_with(422, "شناسه کاربر الزامی است."))?;
-    let user = User::find_or_fail(id).await?;
-    let prof = auth_api::ensure_profile(user.id).await?;
+    let (user, prof) = ensure_staff_owns_user(&staff, id).await?;
     let sub = Subscription::first_where(Subscription::user_id.eq(user.id)).await?;
     Ok(Json(json!({
         "data": {
@@ -101,9 +150,12 @@ pub async fn staff_user_info(
 }
 
 pub async fn staff_user_ban(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
-    let _staff = auth_api::require_staff(&headers, body.get("auth_data").and_then(Value::as_str)).await?;
+    let staff = auth_api::require_staff(&headers, body.get("auth_data").and_then(Value::as_str)).await?;
     let id = body.get("id").and_then(Value::as_u64).unwrap_or(0);
-    let mut prof = auth_api::ensure_profile(id).await?;
+    let (_user, mut prof) = ensure_staff_owns_user(&staff, id).await?;
+    if id == staff.user.id {
+        return Err(laravel::abort_with(422, "نمی‌توانید حساب خودتان را مسدود کنید."));
+    }
     let next = body.get("banned").and_then(Value::as_bool).unwrap_or(!prof.banned);
     update!(prof { banned: next }).await?;
     if next {
@@ -116,14 +168,22 @@ pub async fn staff_user_send_mail(
     headers: HeaderMap,
     axum::Json(body): axum::Json<Value>,
 ) -> laravel::Result<Json<Value>> {
-    let _staff = auth_api::require_staff(&headers, body.get("auth_data").and_then(Value::as_str)).await?;
+    let staff = auth_api::require_staff(&headers, body.get("auth_data").and_then(Value::as_str)).await?;
     let email = body
         .get("email")
         .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
         .ok_or_else(|| laravel::abort_with(422, "ایمیل الزامی است."))?;
+    if !staff.is_admin {
+        let target = User::first_where(User::email.eq(&email))
+            .await?
+            .ok_or_else(|| laravel::abort_with(403, "ارسال ایمیل فقط به کاربران زیرمجموعه مجاز است."))?;
+        let _ = ensure_staff_owns_user(&staff, target.id).await?;
+    }
     let subject = body.get("subject").and_then(Value::as_str).unwrap_or("اطلاع‌رسانی");
     let content = body.get("content").and_then(Value::as_str).unwrap_or("");
-    auth_api::send_plain_mail(email, subject, content, "notify").await?;
+    auth_api::queue_plain_mail(&email, subject, content, "notify").await?;
     Ok(Json(json!({ "data": true })))
 }
 
@@ -215,18 +275,17 @@ pub async fn reseller_update_user(
         .or_else(|| body.get("id"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    let mut prof = auth_api::ensure_profile(uid).await?;
-    if prof.invite_user_id != Some(staff.user.id as i64) && !staff.is_admin {
-        return Err(laravel::abort_with(403, "این کاربر زیرمجموعه شما نیست."));
-    }
+    let (mut user, mut prof) = ensure_staff_owns_user(&staff, uid).await?;
     if let Some(banned) = body.get("banned").and_then(Value::as_bool) {
+        if uid == staff.user.id && banned {
+            return Err(laravel::abort_with(422, "نمی‌توانید حساب خودتان را مسدود کنید."));
+        }
         update!(prof { banned }).await?;
         if banned {
             auth_api::revoke_all_sessions(uid).await?;
         }
     }
     if let Some(pw) = body.get("password").and_then(Value::as_str).filter(|s| s.len() >= 8) {
-        let mut user = User::find_or_fail(uid).await?;
         let hashed = laravel::hash::make(pw).await?;
         update!(user { password: hashed }).await?;
         auth_api::revoke_all_sessions(uid).await?;
@@ -239,13 +298,51 @@ pub async fn reseller_logs(
     UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
 ) -> laravel::Result<Json<Value>> {
     let staff = auth_api::require_staff(&headers, q_auth(&q)).await?;
-    let logs = ResellerLog::query()
+    let current = q
+        .get("current")
+        .or_else(|| q.get("page"))
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(1)
+        .max(1);
+    let page_size = q
+        .get("page_size")
+        .or_else(|| q.get("pageSize"))
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(50)
+        .clamp(10, 200);
+    let all = ResellerLog::query()
         .filter(ResellerLog::staff_id.eq(staff.user.id))
         .order_by(ResellerLog::id.desc())
-        .limit(100)
+        .limit(500)
         .get()
         .await?;
-    Ok(Json(json!({ "data": logs })))
+    let total = all.len();
+    let start = (current - 1).saturating_mul(page_size).min(total);
+    let end = start.saturating_add(page_size).min(total);
+    let rows: Vec<Value> = all[start..end]
+        .iter()
+        .map(|l| {
+            json!({
+                "id": l.id,
+                "staff_id": l.staff_id,
+                "user_id": l.user_id,
+                "plan_id": l.plan_id,
+                "period": l.period,
+                "original_price": l.original_price,
+                "paid_price": l.paid_price,
+                "amount": l.paid_price,
+                "discount_percent": l.discount_percent,
+                "action": l.action,
+                "type": if l.action.contains("update") { "update" } else { "assign" },
+                "note": l.note,
+                "date": l.created_at.to_string(),
+                "created_at": l.created_at.as_second(),
+            })
+        })
+        .collect();
+    Ok(Json(
+        json!({ "data": rows, "total": total, "current": current, "page_size": page_size }),
+    ))
 }
 
 // ── Iran Mirror Relay API (/api/v1/mirror/*) ───────────────────────────────

@@ -1,12 +1,12 @@
 use crate::models::{
-    Administrator, AgentItem, AgentSource, AppBanner, AppCatalogItem, AuditLog, BotChannel, BotText, CardPayment,
-    Coupon, DeviceBan, Giftcard, KnowledgeArticle, LoyaltyLog, MusicSection, MusicSectionTrack, MusicTrack, Node,
-    NodeExtra, Notice, Order, OrderExtra, Payment, Plan, PlanExtra, Posting, Product, ProductDelivery, ProductItem,
-    ReservedPlan, ServerGroup, ServerRoute, Subscription, Ticket, TicketMessage, TunnelMap, User, UserGroup,
-    UserGroupUsage, UserNetwork, UserProfile,
+    Administrator, AgentItem, AgentSource, AppBanner, AppCatalogItem, BotChannel, BotText, CardPayment, Coupon,
+    DeviceBan, Giftcard, KnowledgeArticle, LoyaltyLog, MusicSection, MusicSectionTrack, MusicTrack, Node, NodeExtra,
+    Notice, Order, OrderExtra, Payment, Plan, PlanExtra, Posting, Product, ProductDelivery, ProductItem, ReservedPlan,
+    ServerGroup, ServerRoute, Subscription, Ticket, TicketMessage, TunnelMap, User, UserGroup, UserGroupUsage,
+    UserNetwork, UserProfile,
 };
 use crate::services::{
-    access, auth_api, billing, commerce, content, device, media_meta, platform, protocols, settings,
+    access, auth_api, billing, commerce, content, device, logging, media_meta, platform, protocols, settings,
 };
 use axum::{
     extract::{Path as UrlPath, Query as UrlQuery},
@@ -14,7 +14,7 @@ use axum::{
 };
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use laravel::{
-    hash,
+    cache, hash,
     model::{create, update},
     prelude::*,
     storage,
@@ -60,6 +60,39 @@ pub async fn config_save(headers: HeaderMap, axum::Json(body): axum::Json<Value>
     Ok(Json(json!({ "data": true })))
 }
 
+pub async fn bot_setting_fetch(
+    headers: HeaderMap,
+    UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
+) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
+    let m = settings::all_map().await?;
+    let pick = |k: &str, d: &str| m.get(k).cloned().unwrap_or_else(|| d.to_owned());
+    Ok(Json(json!({
+        "data": {
+            "bot_enabled": pick("bot_enabled", &pick("telegram_bot_enable", "0")),
+            "telegram_bot_enable": pick("telegram_bot_enable", "0"),
+            "telegram_bot_token": pick("telegram_bot_token", ""),
+            "telegram_bot_username": pick("telegram_bot_username", ""),
+            "payment_proxy_enable": pick("payment_proxy_enable", "0"),
+            "payment_proxy_url": pick("payment_proxy_url", ""),
+            "payment_proxy_secret": pick("payment_proxy_secret", ""),
+            "mirror_secret": pick("mirror_secret", ""),
+            "test_duration": pick("test_duration", "24"),
+            "test_limit": pick("test_limit", "1"),
+            "test_volume": pick("test_volume", "1"),
+            "usd_pricing_enabled": pick("usd_pricing_enabled", "0"),
+        }
+    })))
+}
+
+pub async fn bot_setting_save(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
+    if let Some(obj) = body.as_object() {
+        settings::save_bulk(obj).await?;
+    }
+    Ok(Json(json!({ "data": true })))
+}
+
 pub async fn config_email_templates(
     headers: HeaderMap,
     UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
@@ -78,14 +111,24 @@ pub async fn config_theme_templates(
 
 pub async fn config_test_mail(headers: HeaderMap, body: Option<axum::Json<Value>>) -> laravel::Result<Json<Value>> {
     let admin = auth_api::require_admin(&headers, body.as_ref().and_then(|b| b_auth(b))).await?;
-    auth_api::send_plain_mail(
-        &admin.user.email,
-        "آزمایش ایمیل ایربورد",
-        "تنظیمات ایمیل با موفقیت کار می‌کند.",
-        "notify",
-    )
-    .await?;
-    Ok(Json(json!({ "data": true })))
+    let target = body
+        .as_ref()
+        .and_then(|b| b.get("email").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&admin.user.email);
+    let subject = "آزمایش ایمیل ایربورد";
+    let res = auth_api::send_plain_mail(target, subject, "تنظیمات ایمیل با موفقیت کار می‌کند.", "notify").await;
+    let err = res.as_ref().err().map(ToString::to_string);
+    Ok(Json(json!({
+        "data": res.is_ok(),
+        "log": {
+            "email": target,
+            "subject": subject,
+            "template_name": "notify",
+            "error": err,
+        }
+    })))
 }
 
 pub async fn config_set_telegram_webhook(
@@ -109,11 +152,25 @@ pub async fn config_set_telegram_webhook(
         access::hash(&token)
     );
     let url = format!("https://api.telegram.org/bot{token}/setWebhook");
-    let _ = laravel::http::client::post(&url)
+    let (ok, status_code) = match laravel::http::client::post(&url)
         .json(json!({ "url": hook }))
         .accept_json()
-        .await;
-    Ok(Json(json!({ "data": true, "webhook_url": hook })))
+        .await
+    {
+        Ok(resp) => {
+            let code = resp.status().as_u16();
+            let success = resp.successful();
+            if !success {
+                tracing::warn!(target: "irboard::telegram", status = code, "setWebhook returned non-2xx");
+            }
+            (success, code)
+        }
+        Err(err) => {
+            tracing::warn!(target: "irboard::telegram", error = %err, "setWebhook request failed");
+            (false, 0)
+        }
+    };
+    Ok(Json(json!({ "data": ok, "webhook_url": hook, "status": status_code })))
 }
 
 pub async fn exchange_rate_current(
@@ -487,6 +544,22 @@ pub async fn server_sort(headers: HeaderMap, axum::Json(body): axum::Json<Value>
                 update!(ex { sort: idx as i32 }).await?;
             }
         }
+    } else if let Some(obj) = body.as_object() {
+        // Support PHP format: { "vless": { "1": 0, "2": 1 }, ... }
+        for (k, v) in obj {
+            if k == "auth_data" {
+                continue;
+            }
+            if let Some(map) = v.as_object() {
+                for (id_str, order_val) in map {
+                    if let (Ok(id), Some(sort)) = (id_str.parse::<u64>(), order_val.as_i64())
+                        && let Some(mut ex) = NodeExtra::first_where(NodeExtra::node_id.eq(id)).await?
+                    {
+                        update!(ex { sort: sort as i32 }).await?;
+                    }
+                }
+            }
+        }
     }
     Ok(Json(json!({ "data": true })))
 }
@@ -535,9 +608,7 @@ pub async fn server_proto_action(
         }
         "drop" => {
             let id = body.get("id").and_then(Value::as_u64).unwrap_or(0);
-            let _ = NodeExtra::query().filter(NodeExtra::node_id.eq(id)).delete().await;
-            let _ = TunnelMap::query().filter(TunnelMap::node_id.eq(id)).delete().await;
-            Node::query().filter(Node::id.eq(id)).delete().await?;
+            protocols::drop_node(id).await?;
             Ok(Json(json!({ "data": true })))
         }
         _ => Err(laravel::abort(404)),
@@ -595,7 +666,7 @@ pub async fn server_group_drop(
 ) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
     let id = body.get("id").and_then(Value::as_u64).unwrap_or(0);
-    ServerGroup::query().filter(ServerGroup::id.eq(id)).delete().await?;
+    protocols::drop_server_group(id).await?;
     Ok(Json(json!({ "data": true })))
 }
 
@@ -670,7 +741,7 @@ pub async fn tunnel_register(headers: HeaderMap, axum::Json(body): axum::Json<Va
 pub async fn tunnel_toggle(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
     let id = body.get("id").and_then(Value::as_u64).unwrap_or(0);
-    let enable = body.get("enable").and_then(Value::as_bool);
+    let enable = body.get("enable").or_else(|| body.get("on")).and_then(Value::as_bool);
     let is_on = protocols::toggle_tunnel(id, enable).await?;
     Ok(Json(json!({ "data": { "id": id, "is_on": is_on } })))
 }
@@ -681,11 +752,34 @@ pub async fn tunnel_unregister(
 ) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
     let id = body.get("id").and_then(Value::as_u64).unwrap_or(0);
+    let force = body.get("force").and_then(Value::as_bool).unwrap_or(false);
+    if let Some(map) = TunnelMap::first_where(TunnelMap::node_id.eq(id)).await?
+        && let Some(mut node) = Node::find(id).await?
+        && node.host == map.tunnel_ip
+    {
+        if force {
+            update!(node { host: &map.direct_host }).await?;
+        } else {
+            return Err(laravel::abort_with(
+                400,
+                "ابتدا تانل را به حالت مستقیم برگردانید یا force=true ارسال کنید.",
+            ));
+        }
+    }
     TunnelMap::query().filter(TunnelMap::node_id.eq(id)).delete().await?;
     Ok(Json(json!({ "data": true })))
 }
 
 // ── Users, Staff Tree, Loyalty, Extra Groups, Group Pricing, Device Security ──
+
+pub async fn load_balance_map() -> laravel::Result<BTreeMap<u64, i64>> {
+    let mut map: BTreeMap<u64, i64> = BTreeMap::new();
+    let postings = Posting::query().get().await?;
+    for p in postings {
+        *map.entry(p.user_id).or_default() += p.amount;
+    }
+    Ok(map)
+}
 
 pub async fn user_fetch(
     headers: HeaderMap,
@@ -693,6 +787,7 @@ pub async fn user_fetch(
 ) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
     let search = q.get("search").map(|s| s.trim().to_ascii_lowercase());
+    let filter_status = q.get("status").map(|s| s.trim().to_ascii_lowercase());
     let users = User::query().order_by(User::id.desc()).get().await?;
     let profiles: BTreeMap<u64, UserProfile> = UserProfile::query()
         .get()
@@ -706,37 +801,56 @@ pub async fn user_fetch(
         .into_iter()
         .map(|s| (s.user_id, s))
         .collect();
+    let plans: BTreeMap<u64, String> = Plan::query().get().await?.into_iter().map(|p| (p.id, p.name)).collect();
     let admins: BTreeSet<u64> = Administrator::query()
         .get()
         .await?
         .into_iter()
         .map(|a| a.user_id)
         .collect();
+    let balances = load_balance_map().await?;
     let mut rows = Vec::new();
     for u in users {
         if let Some(ref s) = search
             && !s.is_empty()
             && !u.email.to_ascii_lowercase().contains(s)
             && !u.name.to_ascii_lowercase().contains(s)
+            && !u.id.to_string().contains(s)
         {
             continue;
         }
         let p = profiles.get(&u.id);
+        let is_admin = admins.contains(&u.id);
+        let is_staff = p.map(|x| x.is_staff).unwrap_or(false);
+        let banned = p.map(|x| x.banned).unwrap_or(false);
+        if let Some(ref st) = filter_status {
+            match st.as_str() {
+                "banned" if !banned => continue,
+                "staff" if !is_staff => continue,
+                "admin" if !is_admin => continue,
+                _ => {}
+            }
+        }
         let sub = subs.get(&u.id);
-        let bal = billing::balance(u.id).await?;
+        let bal = *balances.get(&u.id).unwrap_or(&0);
+        let plan_name = sub.and_then(|s| plans.get(&s.plan_id)).cloned();
         rows.push(json!({
             "id": u.id,
             "name": u.name,
             "email": u.email,
             "balance": bal,
             "commission_balance": p.map(|x| x.commission_balance).unwrap_or(0),
-            "is_admin": admins.contains(&u.id),
-            "is_staff": p.map(|x| x.is_staff).unwrap_or(false),
-            "banned": p.map(|x| x.banned).unwrap_or(false),
+            "is_admin": is_admin,
+            "is_staff": is_staff,
+            "banned": banned,
             "discount": p.map(|x| x.discount).unwrap_or(0),
+            "device_limit": p.map(|x| x.device_limit).unwrap_or(0),
+            "speed_limit": p.map(|x| x.speed_limit).unwrap_or(0),
+            "remarks": p.map(|x| x.remarks.as_str()).unwrap_or(""),
             "loyalty_points": p.map(|x| x.loyalty_points).unwrap_or(0),
             "device_count": p.map(|x| x.device_count).unwrap_or(0),
             "plan_id": sub.map(|s| s.plan_id),
+            "plan_name": plan_name,
             "expired_at": sub.map(|s| s.expires),
             "u": sub.map(|s| s.uploaded).unwrap_or(0),
             "d": sub.map(|s| (s.used_bytes - s.uploaded).max(0)).unwrap_or(0),
@@ -745,7 +859,23 @@ pub async fn user_fetch(
         }));
     }
     let total = rows.len();
-    Ok(Json(json!({ "data": rows, "total": total })))
+    let current = q
+        .get("current")
+        .or_else(|| q.get("page"))
+        .and_then(|s| s.parse::<usize>().ok());
+    let page_size = q
+        .get("pageSize")
+        .or_else(|| q.get("page_size"))
+        .and_then(|s| s.parse::<usize>().ok());
+    let data = if let (Some(c), Some(ps)) = (current, page_size) {
+        let size = ps.clamp(1, 200);
+        let start = (c.max(1) - 1).saturating_mul(size).min(total);
+        let end = start.saturating_add(size).min(total);
+        rows[start..end].to_vec()
+    } else {
+        rows
+    };
+    Ok(Json(json!({ "data": data, "total": total })))
 }
 
 pub async fn user_by_id(
@@ -758,14 +888,30 @@ pub async fn user_by_id(
     let p = auth_api::ensure_profile(u.id).await?;
     let sub = Subscription::first_where(Subscription::user_id.eq(u.id)).await?;
     let bal = billing::balance(u.id).await?;
+    let is_admin = Administrator::check(u.id).await?;
+    let reserved = ReservedPlan::query()
+        .filter(ReservedPlan::user_id.eq(u.id))
+        .get()
+        .await?;
+    let networks = UserNetwork::query()
+        .filter(UserNetwork::user_id.eq(u.id))
+        .order_by(UserNetwork::seen_at.desc())
+        .limit(20)
+        .get()
+        .await?;
     Ok(Json(json!({
         "data": {
             "id": u.id,
             "name": u.name,
             "email": u.email,
             "balance": bal,
+            "is_admin": is_admin,
+            "is_staff": p.is_staff,
+            "banned": p.banned,
             "profile": p,
             "subscription": sub,
+            "reserved_plans": reserved,
+            "networks": networks,
         }
     })))
 }
@@ -775,28 +921,61 @@ pub async fn user_update(headers: HeaderMap, axum::Json(body): axum::Json<Value>
     let id = body.get("id").and_then(Value::as_u64).unwrap_or(0);
     let mut user = User::find_or_fail(id).await?;
     let mut prof = auth_api::ensure_profile(id).await?;
+    if let Some(name) = body
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 80)
+    {
+        update!(user { name }).await?;
+    }
+    if let Some(email) = body
+        .get("email")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s.contains('@') && s.len() <= 254)
+        && email != user.email
+    {
+        if User::first_where(User::email.eq(&email)).await?.is_some() {
+            return Err(laravel::abort_with(422, "این ایمیل قبلاً ثبت شده است."));
+        }
+        update!(user { email: &email }).await?;
+    }
     if let Some(pw) = body.get("password").and_then(Value::as_str).filter(|s| s.len() >= 8) {
         let hashed = hash::make(pw).await?;
         update!(user { password: hashed }).await?;
         auth_api::revoke_all_sessions(id).await?;
     }
     let banned = body.get("banned").and_then(Value::as_bool).unwrap_or(prof.banned);
+    if id == admin.user.id && banned {
+        return Err(laravel::abort_with(422, "نمی‌توانید حساب خودتان را مسدود کنید."));
+    }
     let is_staff = body.get("is_staff").and_then(Value::as_bool).unwrap_or(prof.is_staff);
+    let demoted_staff = prof.is_staff && !is_staff;
     let discount = body
         .get("discount")
         .and_then(Value::as_i64)
-        .map(|v| v as i32)
+        .map(|v| v.clamp(0, 100) as i32)
         .unwrap_or(prof.discount);
     let device_limit = body
         .get("device_limit")
         .and_then(Value::as_i64)
-        .map(|v| v as i32)
+        .map(|v| v.max(0) as i32)
         .unwrap_or(prof.device_limit);
     let speed_limit = body
         .get("speed_limit")
         .and_then(Value::as_i64)
-        .map(|v| v as i32)
+        .map(|v| v.max(0) as i32)
         .unwrap_or(prof.speed_limit);
+    let commission_balance = body
+        .get("commission_balance")
+        .and_then(Value::as_i64)
+        .unwrap_or(prof.commission_balance);
+    let telegram_id = if body.get("telegram_id").is_some() {
+        body.get("telegram_id").and_then(Value::as_i64)
+    } else {
+        prof.telegram_id
+    };
     let remarks = body
         .get("remarks")
         .and_then(Value::as_str)
@@ -808,10 +987,12 @@ pub async fn user_update(headers: HeaderMap, axum::Json(body): axum::Json<Value>
         discount,
         device_limit,
         speed_limit,
+        commission_balance,
+        telegram_id,
         remarks: &remarks,
     })
     .await?;
-    if banned {
+    if banned || demoted_staff {
         auth_api::revoke_all_sessions(id).await?;
     }
     if let Some(credit_delta) = body.get("credit_amount").and_then(Value::as_i64).filter(|&a| a != 0) {
@@ -822,8 +1003,23 @@ pub async fn user_update(headers: HeaderMap, axum::Json(body): axum::Json<Value>
             reference: &reference,
         })
         .await?;
+    } else if let Some(target_bal) = body.get("balance").and_then(Value::as_i64) {
+        let current_bal = billing::balance(id).await?;
+        let delta = target_bal - current_bal;
+        if delta != 0 {
+            let reference = format!("admin_balance:{}:{}:{}", admin.user.id, id, Uuid::new_v4().simple());
+            create!(Posting {
+                user_id: id,
+                amount: delta,
+                reference: &reference,
+            })
+            .await?;
+        }
     }
     if let Some(is_adm) = body.get("is_admin").and_then(Value::as_bool) {
+        if id == admin.user.id && !is_adm {
+            return Err(laravel::abort_with(422, "نمی‌توانید دسترسی مدیریت خودتان را بردارید."));
+        }
         if is_adm && !Administrator::check(id).await? {
             create!(Administrator { user_id: id }).await?;
         } else if !is_adm {
@@ -831,6 +1027,41 @@ pub async fn user_update(headers: HeaderMap, axum::Json(body): axum::Json<Value>
                 .filter(Administrator::user_id.eq(id))
                 .delete()
                 .await?;
+            auth_api::revoke_all_sessions(id).await?;
+        }
+    }
+    if let Some(pid) = body.get("plan_id").and_then(Value::as_u64).filter(|&p| p > 0)
+        && let Some(plan) = Plan::find(pid).await?
+    {
+        let now = laravel::now().timestamp().as_second();
+        let quota_bytes = body
+            .get("transfer_enable")
+            .and_then(Value::as_i64)
+            .filter(|&q| q > 0)
+            .unwrap_or(plan.quota_gib * protocols::BYTES_PER_GB);
+        let expires = body
+            .get("expired_at")
+            .and_then(Value::as_i64)
+            .filter(|&t| t > 0)
+            .unwrap_or(now + i64::from(plan.months) * 30 * 86_400);
+        if let Some(mut sub) = Subscription::first_where(Subscription::user_id.eq(id)).await? {
+            let uploaded = body.get("u").and_then(Value::as_i64).unwrap_or(sub.uploaded).max(0);
+            let used_bytes = if let Some(d) = body.get("d").and_then(Value::as_i64) {
+                uploaded + d.max(0)
+            } else {
+                sub.used_bytes
+            };
+            update!(sub {
+                plan_id: pid,
+                quota_bytes,
+                expires,
+                uploaded,
+                used_bytes,
+            })
+            .await?;
+        } else {
+            let days = ((expires - now) / 86_400).max(1) as i32;
+            commerce::apply_plan_to_user(id, pid, "month_price", quota_bytes, days, Some(plan.months), now).await?;
         }
     }
     Ok(Json(json!({ "data": true })))
@@ -853,8 +1084,14 @@ pub async fn user_generate(headers: HeaderMap, axum::Json(body): axum::Json<Valu
     let now = laravel::now().timestamp().as_second();
     let mut created = Vec::new();
     for i in 0..count {
-        let email = if count == 1 && body.get("email").and_then(Value::as_str).is_some() {
-            body["email"].as_str().unwrap().trim().to_ascii_lowercase()
+        let email = if count == 1
+            && let Some(explicit) = body
+                .get("email")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+        {
+            explicit
         } else {
             format!("{prefix}-{}-{i}@{domain}", &Uuid::new_v4().simple().to_string()[..6])
         };
@@ -890,8 +1127,12 @@ pub async fn user_generate(headers: HeaderMap, axum::Json(body): axum::Json<Valu
 }
 
 pub async fn user_ban(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
-    let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
+    let admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
     let id = body.get("id").and_then(Value::as_u64).unwrap_or(0);
+    if id == admin.user.id {
+        return Err(laravel::abort_with(422, "نمی‌توانید حساب خودتان را مسدود کنید."));
+    }
+    let _user = User::find_or_fail(id).await?;
     let mut prof = auth_api::ensure_profile(id).await?;
     let next = body.get("banned").and_then(Value::as_bool).unwrap_or(!prof.banned);
     update!(prof { banned: next }).await?;
@@ -901,12 +1142,20 @@ pub async fn user_ban(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -
     Ok(Json(json!({ "data": true })))
 }
 
+pub async fn user_delete(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
+    let admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
+    let id = body.get("id").and_then(Value::as_u64).unwrap_or(0);
+    platform::drop_user(admin.user.id, id).await?;
+    Ok(Json(json!({ "data": true })))
+}
+
 pub async fn user_reset_secret(
     headers: HeaderMap,
     axum::Json(body): axum::Json<Value>,
 ) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
     let id = body.get("id").and_then(Value::as_u64).unwrap_or(0);
+    let _user = User::find_or_fail(id).await?;
     access::issue(id, true).await?;
     Ok(Json(json!({ "data": true })))
 }
@@ -914,13 +1163,39 @@ pub async fn user_reset_secret(
 pub async fn user_dump_csv(headers: HeaderMap, body: Option<axum::Json<Value>>) -> laravel::Result<Response> {
     let _admin = auth_api::require_admin(&headers, body.as_ref().and_then(|b| b_auth(b))).await?;
     let users = User::query().order_by(User::id.asc()).get().await?;
-    let mut csv = String::from("id,name,email,created_at\n");
+    let profiles: BTreeMap<u64, UserProfile> = UserProfile::query()
+        .get()
+        .await?
+        .into_iter()
+        .map(|p| (p.user_id, p))
+        .collect();
+    let subs: BTreeMap<u64, Subscription> = Subscription::query()
+        .get()
+        .await?
+        .into_iter()
+        .map(|s| (s.user_id, s))
+        .collect();
+    let balances = load_balance_map().await?;
+    let mut csv = String::from(
+        "id,name,email,balance,commission_balance,plan_id,quota_bytes,used_bytes,expired_at,banned,is_staff,created_at\n",
+    );
     for u in users {
+        let p = profiles.get(&u.id);
+        let s = subs.get(&u.id);
+        let bal = *balances.get(&u.id).unwrap_or(&0);
         csv.push_str(&format!(
-            "{},\"{}\",\"{}\",{}\n",
+            "{},\"{}\",\"{}\",{},{},{},{},{},{},{},{},{}\n",
             u.id,
             u.name.replace('"', "\"\""),
             u.email,
+            bal,
+            p.map(|x| x.commission_balance).unwrap_or(0),
+            s.map(|x| x.plan_id).unwrap_or(0),
+            s.map(|x| x.quota_bytes).unwrap_or(0),
+            s.map(|x| x.used_bytes).unwrap_or(0),
+            s.map(|x| x.expires).unwrap_or(0),
+            i32::from(p.map(|x| x.banned).unwrap_or(false)),
+            i32::from(p.map(|x| x.is_staff).unwrap_or(false)),
             u.created_at.as_second()
         ));
     }
@@ -937,7 +1212,7 @@ pub async fn user_send_mail(headers: HeaderMap, axum::Json(body): axum::Json<Val
         .ok_or_else(|| laravel::abort_with(422, "ایمیل الزامی است."))?;
     let subject = body.get("subject").and_then(Value::as_str).unwrap_or("پیام مدیریت");
     let content = body.get("content").and_then(Value::as_str).unwrap_or("");
-    auth_api::send_plain_mail(email, subject, content, "notify").await?;
+    auth_api::queue_plain_mail(email, subject, content, "notify").await?;
     Ok(Json(json!({ "data": true })))
 }
 
@@ -947,7 +1222,13 @@ pub async fn user_delete_reserved(
 ) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
     let id = body.get("id").and_then(Value::as_u64).unwrap_or(0);
-    ReservedPlan::query().filter(ReservedPlan::id.eq(id)).delete().await?;
+    if let Some(mut rp) = ReservedPlan::find(id).await? {
+        if rp.status == 0 {
+            update!(rp { status: 2_i32 }).await?;
+        } else {
+            ReservedPlan::query().filter(ReservedPlan::id.eq(id)).delete().await?;
+        }
+    }
     Ok(Json(json!({ "data": true })))
 }
 
@@ -964,9 +1245,12 @@ pub async fn user_loyalty_fetch(
         .limit(50)
         .get()
         .await?;
-    Ok(Json(
-        json!({ "data": { "points": prof.loyalty_points, "streak": prof.loyalty_streak, "logs": logs } }),
-    ))
+    let total = logs.len();
+    Ok(Json(json!({
+        "data": { "points": prof.loyalty_points, "streak": prof.loyalty_streak, "logs": logs, "total": total },
+        "points": prof.loyalty_points,
+        "total": total,
+    })))
 }
 
 pub async fn user_loyalty_adjust(
@@ -976,7 +1260,11 @@ pub async fn user_loyalty_adjust(
     let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
     let uid = body.get("user_id").and_then(Value::as_u64).unwrap_or(0);
     let delta = body.get("points").and_then(Value::as_i64).unwrap_or(0);
-    let reason = body.get("reason").and_then(Value::as_str).unwrap_or("اصلاح مدیریت");
+    let reason = body
+        .get("reason")
+        .or_else(|| body.get("note"))
+        .and_then(Value::as_str)
+        .unwrap_or("اصلاح مدیریت");
     let next = commerce::admin_adjust_loyalty(uid, delta, reason).await?;
     Ok(Json(json!({ "data": { "points": next } })))
 }
@@ -986,7 +1274,18 @@ pub async fn user_group_fetch(
     UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
 ) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
-    let uid = q.get("user_id").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let uid = if let Some(email) = q
+        .get("email")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+    {
+        User::first_where(User::email.eq(&email))
+            .await?
+            .map(|u| u.id)
+            .unwrap_or(0)
+    } else {
+        q.get("user_id").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0)
+    };
     let grants = UserGroup::query().filter(UserGroup::user_id.eq(uid)).get().await?;
     Ok(Json(json!({ "data": grants })))
 }
@@ -994,6 +1293,21 @@ pub async fn user_group_fetch(
 pub async fn user_group_save(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
     let uid = body.get("user_id").and_then(Value::as_u64).unwrap_or(0);
+    if let Some(arr) = body.get("group_ids").and_then(Value::as_array) {
+        let wanted: BTreeSet<u64> = arr.iter().filter_map(Value::as_u64).collect();
+        UserGroup::query().filter(UserGroup::user_id.eq(uid)).delete().await?;
+        for gid in wanted {
+            create!(UserGroup {
+                user_id: uid,
+                group_id: gid,
+                is_paid: false,
+                unbilled_bytes: 0_i64,
+                expired_at: body.get("expired_at").and_then(Value::as_i64),
+            })
+            .await?;
+        }
+        return Ok(Json(json!({ "data": true })));
+    }
     let gid = body.get("group_id").and_then(Value::as_u64).unwrap_or(0);
     let remove = body.get("remove").and_then(Value::as_bool).unwrap_or(false);
     if remove {
@@ -1021,16 +1335,177 @@ pub async fn user_group_save(headers: HeaderMap, axum::Json(body): axum::Json<Va
     Ok(Json(json!({ "data": true })))
 }
 
+pub async fn group_pricing_fetch(
+    headers: HeaderMap,
+    UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
+) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
+    let groups = ServerGroup::query().order_by(ServerGroup::id.asc()).get().await?;
+    let grants = UserGroup::query().get().await?;
+    let usages = UserGroupUsage::query().get().await?;
+    let now_day = {
+        let n = laravel::now().timestamp().as_second();
+        (n - n % 86400) - 30 * 86400
+    };
+    let rows: Vec<Value> = groups
+        .into_iter()
+        .map(|g| {
+            let subscribers = grants.iter().filter(|ug| ug.group_id == g.id).count();
+            let recent: Vec<&UserGroupUsage> = usages
+                .iter()
+                .filter(|u| u.group_id == g.id && u.day >= now_day)
+                .collect();
+            let bytes_30d: i64 = recent.iter().map(|u| u.bytes).sum();
+            let earned_30d: i64 = recent.iter().map(|u| u.charged).sum();
+            json!({
+                "id": g.id,
+                "name": g.name,
+                "addon_enabled": g.addon_enabled,
+                "price_per_gb": g.price_per_gb,
+                "addon_note": g.addon_note,
+                "subscribers": subscribers,
+                "gb_30d": ((bytes_30d as f64) / 1_073_741_824.0 * 100.0).round() / 100.0,
+                "earned_30d": earned_30d,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "data": rows })))
+}
+
+pub async fn group_pricing_save(
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<Value>,
+) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
+    let id = body
+        .get("id")
+        .or_else(|| body.get("group_id"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let mut g = ServerGroup::find_or_fail(id).await?;
+    let name = body
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&g.name)
+        .to_owned();
+    let addon_enabled = body
+        .get("addon_enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(g.addon_enabled);
+    let price_per_gb = body
+        .get("price_per_gb")
+        .and_then(Value::as_i64)
+        .unwrap_or(g.price_per_gb)
+        .max(0);
+    let addon_note = body
+        .get("addon_note")
+        .and_then(Value::as_str)
+        .unwrap_or(&g.addon_note)
+        .to_owned();
+    update!(g {
+        name: &name,
+        addon_enabled,
+        price_per_gb,
+        addon_note: &addon_note,
+    })
+    .await?;
+    Ok(Json(json!({ "data": g })))
+}
+
 pub async fn group_pricing_usage(
     headers: HeaderMap,
     UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
 ) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
+    let gid_filter = q.get("group_id").and_then(|s| s.parse::<u64>().ok());
+    let email_filter = q
+        .get("email")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let users: BTreeMap<u64, String> = User::query()
+        .get()
+        .await?
+        .into_iter()
+        .map(|u| (u.id, u.email))
+        .collect();
+    let groups: BTreeMap<u64, String> = ServerGroup::query()
+        .get()
+        .await?
+        .into_iter()
+        .map(|g| (g.id, g.name))
+        .collect();
     let rows = UserGroupUsage::query()
         .order_by(UserGroupUsage::id.desc())
-        .limit(100)
+        .limit(200)
         .get()
         .await?;
+    let data: Vec<Value> = rows
+        .into_iter()
+        .filter(|r| gid_filter.is_none_or(|g| r.group_id == g))
+        .filter(|r| {
+            email_filter.as_deref().is_none_or(|ef| {
+                users
+                    .get(&r.user_id)
+                    .is_some_and(|e| e.to_ascii_lowercase().contains(ef))
+            })
+        })
+        .map(|r| {
+            json!({
+                "id": r.id,
+                "user_id": r.user_id,
+                "email": users.get(&r.user_id).cloned().unwrap_or_default(),
+                "group_id": r.group_id,
+                "group_name": groups.get(&r.group_id).cloned().unwrap_or_default(),
+                "bytes": r.bytes,
+                "gb": ((r.bytes as f64) / 1_073_741_824.0 * 1000.0).round() / 1000.0,
+                "charged": r.charged,
+                "amount": r.charged,
+                "day": r.day,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "data": data })))
+}
+
+pub async fn staff_list(
+    headers: HeaderMap,
+    UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
+) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
+    let balances = load_balance_map().await?;
+    let profiles = UserProfile::query().get().await?;
+    let admins: BTreeSet<u64> = Administrator::query()
+        .get()
+        .await?
+        .into_iter()
+        .map(|a| a.user_id)
+        .collect();
+    let users: BTreeMap<u64, User> = User::query().get().await?.into_iter().map(|u| (u.id, u)).collect();
+    let mut rows = Vec::new();
+    for p in &profiles {
+        let is_adm = admins.contains(&p.user_id);
+        if !is_adm && !p.is_staff {
+            continue;
+        }
+        if let Some(u) = users.get(&p.user_id) {
+            let sub_count = profiles
+                .iter()
+                .filter(|x| x.invite_user_id == Some(u.id as i64))
+                .count();
+            rows.push(json!({
+                "id": u.id,
+                "name": u.name,
+                "email": u.email,
+                "is_admin": is_adm,
+                "is_staff": p.is_staff,
+                "discount": p.discount,
+                "sub_users": sub_count,
+                "balance": *balances.get(&u.id).unwrap_or(&0),
+            }));
+        }
+    }
     Ok(Json(json!({ "data": rows })))
 }
 
@@ -1039,26 +1514,77 @@ pub async fn staff_tree(
     UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
 ) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
-    let staff_profiles = UserProfile::query()
-        .filter(UserProfile::is_staff.eq(true))
+    let balances = load_balance_map().await?;
+    let profiles = UserProfile::query().get().await?;
+    let admins: BTreeSet<u64> = Administrator::query()
         .get()
-        .await?;
-    let mut rows = Vec::new();
-    for sp in staff_profiles {
-        if let Some(u) = User::find(sp.user_id).await? {
-            let sub_count = UserProfile::query()
-                .filter(UserProfile::invite_user_id.eq(Some(u.id as i64)))
-                .get()
-                .await?
-                .len();
-            rows.push(json!({
+        .await?
+        .into_iter()
+        .map(|a| a.user_id)
+        .collect();
+    let users: BTreeMap<u64, User> = User::query().get().await?.into_iter().map(|u| (u.id, u)).collect();
+    let mut admin_nodes = Vec::new();
+    let mut orphan_staff = Vec::new();
+    let mut flat_staff = Vec::new();
+    for p in &profiles {
+        if !p.is_staff {
+            continue;
+        }
+        if let Some(u) = users.get(&p.user_id) {
+            let sub_count = profiles
+                .iter()
+                .filter(|x| x.invite_user_id == Some(u.id as i64))
+                .count();
+            let entry = json!({
                 "id": u.id,
                 "name": u.name,
                 "email": u.email,
-                "discount": sp.discount,
+                "discount": p.discount,
                 "sub_users": sub_count,
-                "balance": billing::balance(u.id).await?,
+                "balance": *balances.get(&u.id).unwrap_or(&0),
+                "invite_user_id": p.invite_user_id,
+            });
+            flat_staff.push(entry.clone());
+            if !p.invite_user_id.is_some_and(|inv| admins.contains(&(inv as u64))) {
+                orphan_staff.push(entry);
+            }
+        }
+    }
+    for &aid in &admins {
+        if let Some(u) = users.get(&aid) {
+            let children: Vec<Value> = flat_staff
+                .iter()
+                .filter(|s| s["invite_user_id"].as_i64() == Some(aid as i64))
+                .cloned()
+                .collect();
+            admin_nodes.push(json!({
+                "id": u.id,
+                "name": u.name,
+                "email": u.email,
+                "staff": children,
             }));
+        }
+    }
+    Ok(Json(json!({
+        "data": flat_staff,
+        "tree": { "admins": admin_nodes, "orphan_staff": orphan_staff },
+    })))
+}
+
+pub async fn staff_users(
+    headers: HeaderMap,
+    UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
+) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
+    let sid = q.get("staff_id").and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+    let profiles = UserProfile::query()
+        .filter(UserProfile::invite_user_id.eq(Some(sid)))
+        .get()
+        .await?;
+    let mut rows = Vec::new();
+    for p in profiles {
+        if let Some(u) = User::find(p.user_id).await? {
+            rows.push(json!({ "id": u.id, "name": u.name, "email": u.email, "banned": p.banned }));
         }
     }
     Ok(Json(json!({ "data": rows })))
@@ -1162,21 +1688,53 @@ pub async fn order_fetch(
     UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
 ) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
-    let orders = Order::query().order_by(Order::id.desc()).limit(200).get().await?;
+    let status_filter = q
+        .get("status")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let search = q
+        .get("search")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let orders = Order::query().order_by(Order::id.desc()).limit(500).get().await?;
     let extras: BTreeMap<u64, OrderExtra> = OrderExtra::query()
         .get()
         .await?
         .into_iter()
         .map(|e| (e.order_id, e))
         .collect();
+    let users: BTreeMap<u64, String> = User::query()
+        .get()
+        .await?
+        .into_iter()
+        .map(|u| (u.id, u.email))
+        .collect();
+    let plans: BTreeMap<u64, String> = Plan::query().get().await?.into_iter().map(|p| (p.id, p.name)).collect();
     let rows: Vec<Value> = orders
         .into_iter()
+        .filter(|o| {
+            status_filter
+                .as_deref()
+                .is_none_or(|st| o.status.eq_ignore_ascii_case(st))
+        })
+        .filter(|o| {
+            search.as_deref().is_none_or(|s| {
+                let tno = extras.get(&o.id).map(|e| e.trade_no.as_str()).unwrap_or("");
+                let email = users.get(&o.user_id).map(String::as_str).unwrap_or("");
+                tno.to_ascii_lowercase().contains(s)
+                    || email.to_ascii_lowercase().contains(s)
+                    || o.name.to_ascii_lowercase().contains(s)
+                    || o.id.to_string().contains(s)
+            })
+        })
         .map(|o| {
             let ex = extras.get(&o.id);
             json!({
                 "id": o.id,
                 "user_id": o.user_id,
+                "email": users.get(&o.user_id).cloned().unwrap_or_default(),
                 "plan_id": o.plan_id,
+                "plan_name": plans.get(&o.plan_id).cloned().unwrap_or_else(|| o.name.clone()),
                 "name": o.name,
                 "trade_no": ex.map(|e| e.trade_no.clone()).unwrap_or_else(|| format!("ORD{}", o.id)),
                 "period": ex.map(|e| e.period.clone()).unwrap_or_else(|| "month_price".into()),
@@ -1186,7 +1744,129 @@ pub async fn order_fetch(
             })
         })
         .collect();
-    Ok(Json(json!({ "data": rows })))
+    let total = rows.len();
+    let current = q
+        .get("current")
+        .or_else(|| q.get("page"))
+        .and_then(|s| s.parse::<usize>().ok());
+    let page_size = q
+        .get("pageSize")
+        .or_else(|| q.get("page_size"))
+        .and_then(|s| s.parse::<usize>().ok());
+    let data = if let (Some(c), Some(ps)) = (current, page_size) {
+        let size = ps.clamp(1, 200);
+        let start = (c.max(1) - 1).saturating_mul(size).min(total);
+        let end = start.saturating_add(size).min(total);
+        rows[start..end].to_vec()
+    } else {
+        rows
+    };
+    Ok(Json(json!({ "data": data, "total": total })))
+}
+
+pub async fn order_detail(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
+    let order_id = if let Some(tno) = body.get("trade_no").and_then(Value::as_str) {
+        OrderExtra::first_where(OrderExtra::trade_no.eq(tno))
+            .await?
+            .ok_or_else(|| laravel::abort(404))?
+            .order_id
+    } else {
+        body.get("id").and_then(Value::as_u64).unwrap_or(0)
+    };
+    let o = Order::find_or_fail(order_id).await?;
+    let ex = OrderExtra::first_where(OrderExtra::order_id.eq(o.id)).await?;
+    let user = User::find(o.user_id).await?;
+    let comms = crate::models::CommissionLog::query()
+        .filter(crate::models::CommissionLog::trade_no.eq(ex.as_ref().map(|e| e.trade_no.as_str()).unwrap_or("")))
+        .get()
+        .await?;
+    Ok(Json(json!({
+        "data": {
+            "order": o,
+            "extra": ex,
+            "user_email": user.map(|u| u.email),
+            "commission_log": comms,
+        }
+    })))
+}
+
+pub async fn order_assign(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
+    let plan_id = body.get("plan_id").and_then(Value::as_u64).unwrap_or(0);
+    let period = body.get("period").and_then(Value::as_str).unwrap_or("month_price");
+    let email = body
+        .get("email")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .ok_or_else(|| laravel::abort_with(422, "ایمیل کاربر الزامی است."))?;
+    let user = User::first_where(User::email.eq(&email))
+        .await?
+        .ok_or_else(|| laravel::abort_with(404, "کاربر یافت نشد."))?;
+    let plan = Plan::find_or_fail(plan_id).await?;
+    let amount = body
+        .get("total_amount")
+        .and_then(Value::as_i64)
+        .unwrap_or(plan.price)
+        .max(0);
+    let order = create!(Order {
+        user_id: user.id,
+        plan_id: plan.id,
+        name: &plan.name,
+        amount,
+        status: "pending",
+    })
+    .await?;
+    let trade_no = format!("ADM-{}", Uuid::new_v4().simple().to_string()[..12].to_uppercase());
+    create!(OrderExtra {
+        order_id: order.id,
+        trade_no: &trade_no,
+        period,
+        order_type: 1_i32,
+        coupon_id: None::<i64>,
+        discount_amount: 0_i64,
+        balance_amount: 0_i64,
+        surplus_amount: 0_i64,
+        refund_amount: 0_i64,
+        loyalty_points: 0_i64,
+        loyalty_amount: 0_i64,
+        payment_id: None::<i64>,
+        callback_no: None::<String>,
+        is_gift: false,
+        gift_coupon_id: None::<i64>,
+        gift_code: None::<String>,
+        custom_snapshot: None::<String>,
+        product_id: None::<i64>,
+        product_snapshot: None::<String>,
+        exchange_rate: settings::current_exchange_rate().await.unwrap_or(600_000),
+        source: "admin",
+        paid_at: None::<i64>,
+        commission_status: 0_i32,
+        commission_balance: 0_i64,
+        invite_user_id: None::<i64>,
+    })
+    .await?;
+    if body.get("mark_paid").and_then(Value::as_bool).unwrap_or(true) {
+        commerce::open_order(order.id, Some("admin_assign"), false).await?;
+    }
+    Ok(Json(json!({ "data": trade_no, "order_id": order.id })))
+}
+
+pub async fn order_update(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
+    let order_id = if let Some(tno) = body.get("trade_no").and_then(Value::as_str) {
+        OrderExtra::first_where(OrderExtra::trade_no.eq(tno))
+            .await?
+            .ok_or_else(|| laravel::abort(404))?
+            .order_id
+    } else {
+        body.get("id").and_then(Value::as_u64).unwrap_or(0)
+    };
+    let mut order = Order::find_or_fail(order_id).await?;
+    if let Some(status) = body.get("status").and_then(Value::as_str) {
+        update!(order { status }).await?;
+    }
+    Ok(Json(json!({ "data": true })))
 }
 
 pub async fn order_paid(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
@@ -1222,8 +1902,36 @@ pub async fn payment_fetch(
     UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
 ) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
+    let app_url = settings::get_or("app_url", &laravel::config().app.url).await?;
+    let base = app_url.trim_end_matches('/');
     let rows = Payment::query().order_by(Payment::sort.asc()).get().await?;
-    Ok(Json(json!({ "data": rows })))
+    let out: Vec<Value> = rows
+        .into_iter()
+        .map(|p| {
+            let domain = p
+                .notify_domain
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(base)
+                .trim_end_matches('/');
+            let notify_url = format!("{domain}/api/v1/guest/payment/notify/{}/{}", p.payment, p.uuid);
+            json!({
+                "id": p.id,
+                "uuid": p.uuid,
+                "payment": p.payment,
+                "name": p.name,
+                "icon": p.icon,
+                "config_json": p.config_json,
+                "notify_domain": p.notify_domain,
+                "notify_url": notify_url,
+                "handling_fee_fixed": p.handling_fee_fixed,
+                "handling_fee_percent": p.handling_fee_percent,
+                "enable": p.enable,
+                "sort": p.sort,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "data": out })))
 }
 
 pub async fn payment_methods_list(
@@ -1232,6 +1940,47 @@ pub async fn payment_methods_list(
 ) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
     Ok(Json(json!({ "data": ["ZibalPayment", "Card2Card"] })))
+}
+
+pub async fn payment_form(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
+    let method = body.get("payment").and_then(Value::as_str).unwrap_or("ZibalPayment");
+    let form = if method == "Card2Card" {
+        json!({
+            "card_number": { "label": "شماره کارت", "type": "input" },
+            "card_holder": { "label": "نام صاحب کارت", "type": "input" },
+            "bank_name": { "label": "نام بانک", "type": "input" },
+        })
+    } else {
+        json!({
+            "merchant": { "label": "مرچنت کد زیبال", "type": "input" },
+            "description": { "label": "توضیحات پرداخت", "type": "input" },
+        })
+    };
+    Ok(Json(json!({ "data": form })))
+}
+
+pub async fn payment_show(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
+    let id = body.get("id").and_then(Value::as_u64).unwrap_or(0);
+    let mut row = Payment::find_or_fail(id).await?;
+    let next = body.get("enable").and_then(Value::as_bool).unwrap_or(!row.enable);
+    update!(row { enable: next }).await?;
+    Ok(Json(json!({ "data": true, "enable": next })))
+}
+
+pub async fn payment_sort(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
+    if let Some(ids) = body.get("ids").and_then(Value::as_array) {
+        for (idx, val) in ids.iter().enumerate() {
+            if let Some(id) = val.as_u64()
+                && let Some(mut p) = Payment::find(id).await?
+            {
+                update!(p { sort: idx as i32 }).await?;
+            }
+        }
+    }
+    Ok(Json(json!({ "data": true })))
 }
 
 pub async fn payment_save(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
@@ -1289,8 +2038,70 @@ pub async fn card_list(
     if let Some(st) = q.get("status").filter(|s| !s.is_empty()) {
         query = query.filter(CardPayment::status.eq(st));
     }
-    let rows = query.order_by(CardPayment::id.desc()).limit(100).get().await?;
-    Ok(Json(json!({ "data": rows })))
+    if let Some(uid) = q.get("user_id").and_then(|s| s.parse::<u64>().ok()) {
+        query = query.filter(CardPayment::user_id.eq(uid));
+    }
+    let search = q
+        .get("search")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let users: BTreeMap<u64, String> = User::query()
+        .get()
+        .await?
+        .into_iter()
+        .map(|u| (u.id, u.email))
+        .collect();
+    let rows = query.order_by(CardPayment::id.desc()).limit(200).get().await?;
+    let data: Vec<Value> = rows
+        .into_iter()
+        .filter(|cp| {
+            search.as_deref().is_none_or(|s| {
+                let email = users.get(&cp.user_id).map(String::as_str).unwrap_or("");
+                cp.trade_no.to_ascii_lowercase().contains(s)
+                    || cp
+                        .tracking_number
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_ascii_lowercase()
+                        .contains(s)
+                    || email.to_ascii_lowercase().contains(s)
+            })
+        })
+        .map(|cp| {
+            json!({
+                "id": cp.id,
+                "order_id": cp.order_id,
+                "user_id": cp.user_id,
+                "email": users.get(&cp.user_id).cloned().unwrap_or_default(),
+                "trade_no": cp.trade_no,
+                "expected_amount": cp.expected_amount,
+                "paid_amount": cp.paid_amount,
+                "tracking_number": cp.tracking_number,
+                "status": cp.status,
+                "reject_reason": cp.reject_reason,
+                "receipt_path": cp.receipt_path,
+                "created_at": cp.created_at.as_second(),
+            })
+        })
+        .collect();
+    let total = data.len();
+    Ok(Json(json!({ "data": data, "total": total })))
+}
+
+pub async fn card_detail(
+    headers: HeaderMap,
+    UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
+) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
+    let id = q.get("id").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let cp = CardPayment::find_or_fail(id).await?;
+    let user = User::find(cp.user_id).await?;
+    Ok(Json(json!({
+        "data": {
+            "card_payment": cp,
+            "user_email": user.map(|u| u.email),
+        }
+    })))
 }
 
 pub async fn card_stats(
@@ -1299,9 +2110,11 @@ pub async fn card_stats(
 ) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
     let all = CardPayment::query().get().await?;
+    let pending = all.iter().filter(|c| c.status == "pending").count();
     let claimed = all.iter().filter(|c| c.status == "claimed").count();
     let verified = all.iter().filter(|c| c.status == "verified").count();
     let rejected = all.iter().filter(|c| c.status == "rejected").count();
+    let expired = all.iter().filter(|c| c.status == "expired").count();
     let total_verified_amount: i64 = all
         .iter()
         .filter(|c| c.status == "verified")
@@ -1309,9 +2122,11 @@ pub async fn card_stats(
         .sum();
     Ok(Json(json!({
         "data": {
+            "pending": pending,
             "claimed": claimed,
             "verified": verified,
             "rejected": rejected,
+            "expired": expired,
             "total_verified_amount": total_verified_amount,
         }
     })))
@@ -1353,7 +2168,17 @@ pub async fn coupon_fetch(
 ) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
     let rows = Coupon::query().order_by(Coupon::id.desc()).limit(200).get().await?;
-    Ok(Json(json!({ "data": rows })))
+    let total = rows.len();
+    Ok(Json(json!({ "data": rows, "total": total })))
+}
+
+pub async fn coupon_show(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
+    let id = body.get("id").and_then(Value::as_u64).unwrap_or(0);
+    let mut row = Coupon::find_or_fail(id).await?;
+    let next = body.get("show").and_then(Value::as_bool).unwrap_or(!row.show);
+    update!(row { show: next }).await?;
+    Ok(Json(json!({ "data": true, "show": next })))
 }
 
 pub async fn coupon_generate(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
@@ -1364,6 +2189,70 @@ pub async fn coupon_generate(headers: HeaderMap, axum::Json(body): axum::Json<Va
     let now = laravel::now().timestamp().as_second();
     let started_at = body.get("started_at").and_then(Value::as_i64).unwrap_or(now - 60);
     let ended_at = body.get("ended_at").and_then(Value::as_i64).unwrap_or(now + 30 * 86400);
+    let limit_use = body.get("limit_use").and_then(Value::as_i64).map(|v| v as i32);
+    let limit_use_with_user = body
+        .get("limit_use_with_user")
+        .and_then(Value::as_i64)
+        .map(|v| v as i32);
+    let limit_plan_ids = body
+        .get("limit_plan_ids")
+        .map(Value::to_string)
+        .unwrap_or_else(|| "[]".into());
+    let limit_period = body
+        .get("limit_period")
+        .map(Value::to_string)
+        .unwrap_or_else(|| "[]".into());
+    if let Some(id) = body.get("id").and_then(Value::as_u64) {
+        let mut c = Coupon::find_or_fail(id).await?;
+        let show = body.get("show").and_then(Value::as_bool).unwrap_or(c.show);
+        update!(c {
+            name,
+            coupon_type: ctype,
+            value,
+            show,
+            limit_use,
+            limit_use_with_user,
+            limit_plan_ids: &limit_plan_ids,
+            limit_period: &limit_period,
+            started_at,
+            ended_at,
+        })
+        .await?;
+        return Ok(Json(json!({ "data": c })));
+    }
+    let count = body
+        .get("generate_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(1)
+        .clamp(1, 50);
+    if count > 1 {
+        let mut created = Vec::new();
+        for _ in 0..count {
+            let code = Uuid::new_v4().simple().to_string()[..8].to_uppercase();
+            let c = create!(Coupon {
+                code: &code,
+                name,
+                coupon_type: ctype,
+                value,
+                show: true,
+                limit_use,
+                limit_use_with_user,
+                limit_plan_ids: &limit_plan_ids,
+                limit_period: &limit_period,
+                owner_user_id: None::<i64>,
+                is_gift: false,
+                gift_plan_id: None::<i64>,
+                gift_period: None::<String>,
+                gift_custom_snapshot: None::<String>,
+                used_count: 0_i32,
+                started_at,
+                ended_at,
+            })
+            .await?;
+            created.push(c);
+        }
+        return Ok(Json(json!({ "data": created })));
+    }
     let code = body
         .get("code")
         .and_then(Value::as_str)
@@ -1377,19 +2266,10 @@ pub async fn coupon_generate(headers: HeaderMap, axum::Json(body): axum::Json<Va
         coupon_type: ctype,
         value,
         show: true,
-        limit_use: body.get("limit_use").and_then(Value::as_i64).map(|v| v as i32),
-        limit_use_with_user: body
-            .get("limit_use_with_user")
-            .and_then(Value::as_i64)
-            .map(|v| v as i32),
-        limit_plan_ids: &body
-            .get("limit_plan_ids")
-            .map(Value::to_string)
-            .unwrap_or_else(|| "[]".into()),
-        limit_period: &body
-            .get("limit_period")
-            .map(Value::to_string)
-            .unwrap_or_else(|| "[]".into()),
+        limit_use,
+        limit_use_with_user,
+        limit_plan_ids: &limit_plan_ids,
+        limit_period: &limit_period,
         owner_user_id: None::<i64>,
         is_gift: false,
         gift_plan_id: None::<i64>,
@@ -1406,7 +2286,7 @@ pub async fn coupon_generate(headers: HeaderMap, axum::Json(body): axum::Json<Va
 pub async fn coupon_drop(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
     let id = body.get("id").and_then(Value::as_u64).unwrap_or(0);
-    Coupon::query().filter(Coupon::id.eq(id)).delete().await?;
+    commerce::drop_coupon(id).await?;
     Ok(Json(json!({ "data": true })))
 }
 
@@ -1416,7 +2296,8 @@ pub async fn giftcard_fetch(
 ) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
     let rows = Giftcard::query().order_by(Giftcard::id.desc()).limit(200).get().await?;
-    Ok(Json(json!({ "data": rows })))
+    let total = rows.len();
+    Ok(Json(json!({ "data": rows, "total": total })))
 }
 
 pub async fn giftcard_generate(
@@ -1469,7 +2350,7 @@ pub async fn giftcard_generate(
 pub async fn giftcard_drop(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
     let id = body.get("id").and_then(Value::as_u64).unwrap_or(0);
-    Giftcard::query().filter(Giftcard::id.eq(id)).delete().await?;
+    commerce::drop_giftcard(id).await?;
     Ok(Json(json!({ "data": true })))
 }
 
@@ -1518,7 +2399,12 @@ pub async fn product_save(headers: HeaderMap, axum::Json(body): axum::Json<Value
     let category = body.get("category").and_then(Value::as_str).unwrap_or("general");
     let description = body.get("description").and_then(Value::as_str).unwrap_or("");
     let price = body.get("price").and_then(Value::as_i64).unwrap_or(0).max(0);
-    let mode = match body.get("delivery_mode").and_then(Value::as_str).unwrap_or("stock") {
+    let mode = match body
+        .get("delivery_mode")
+        .or_else(|| body.get("delivery"))
+        .and_then(Value::as_str)
+        .unwrap_or("stock")
+    {
         "manual" => "manual",
         "unlimited" => "unlimited",
         _ => "stock",
@@ -1526,7 +2412,7 @@ pub async fn product_save(headers: HeaderMap, axum::Json(body): axum::Json<Value
     let fields = content::normalize_product_fields(body.get("fields").unwrap_or(&json!([])));
     let fields_json = Value::Array(fields).to_string();
     let unlimited_sealed = if mode == "unlimited"
-        && let Some(data) = body.get("unlimited_data")
+        && let Some(data) = body.get("unlimited_data").or_else(|| body.get("content"))
     {
         Some(content::seal_json(data)?)
     } else {
@@ -1696,6 +2582,7 @@ pub async fn appstore_save_app(
     let raw_url = body
         .get("download_url")
         .or_else(|| body.get("url"))
+        .or_else(|| body.get("downloadUrl"))
         .and_then(Value::as_str)
         .unwrap_or("");
     let url = content::validate_public_https_url(raw_url, false)?;
@@ -1727,8 +2614,16 @@ pub async fn appstore_save_app(
         .get("platforms")
         .map(Value::to_string)
         .unwrap_or_else(|| json!([category]).to_string());
-    let show = body.get("show").and_then(Value::as_bool).unwrap_or(true);
-    let sort = body.get("sort").and_then(Value::as_i64).unwrap_or(0) as i32;
+    let show = body
+        .get("show")
+        .or_else(|| body.get("enabled"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let sort = body
+        .get("sort")
+        .or_else(|| body.get("order"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0) as i32;
     let app = if let Some(id) = body.get("id").and_then(Value::as_u64) {
         let mut row = AppCatalogItem::find_or_fail(id).await?;
         update!(row {
@@ -1808,7 +2703,11 @@ pub async fn appstore_save_banner(
             .or_else(|| body.get("link"))
             .and_then(Value::as_str),
     );
-    let show = body.get("show").and_then(Value::as_bool).unwrap_or(true);
+    let show = body
+        .get("show")
+        .or_else(|| body.get("enabled"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
     let sort = body.get("sort").and_then(Value::as_i64).unwrap_or(0) as i32;
     let banner = if let Some(id) = body.get("id").and_then(Value::as_u64) {
         let mut b = AppBanner::find_or_fail(id).await?;
@@ -2040,13 +2939,19 @@ pub async fn music_track_stream(
 
 pub async fn music_track_drop(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
-    let id = body.get("id").and_then(Value::as_u64).unwrap_or(0);
-    let _ = MusicSectionTrack::query()
-        .filter(MusicSectionTrack::track_id.eq(id))
-        .delete()
-        .await;
-    MusicTrack::query().filter(MusicTrack::id.eq(id)).delete().await?;
-    content::bump_music_rev().await?;
+    let mut ids: Vec<u64> = body
+        .get("ids")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_u64).collect())
+        .unwrap_or_default();
+    if let Some(single) = body.get("id").and_then(Value::as_u64)
+        && !ids.contains(&single)
+    {
+        ids.push(single);
+    }
+    for id in ids {
+        content::drop_music_track(id).await?;
+    }
     Ok(Json(json!({ "data": true })))
 }
 
@@ -2488,6 +3393,14 @@ pub async fn stat_override(
     Ok(Json(json!({ "data": platform::stat_overview().await? })))
 }
 
+pub async fn stat_order(
+    headers: HeaderMap,
+    UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
+) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
+    Ok(Json(json!({ "data": platform::stat_order_series().await? })))
+}
+
 pub async fn stat_server_today(
     headers: HeaderMap,
     UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
@@ -2496,6 +3409,21 @@ pub async fn stat_server_today(
     let now = laravel::now().timestamp().as_second();
     let today = now - now % 86400;
     Ok(Json(json!({ "data": platform::stat_server_rank(today).await? })))
+}
+
+pub async fn server_traffic_top15(
+    headers: HeaderMap,
+    UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
+) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
+    let days = q
+        .get("days")
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(1)
+        .clamp(1, 90);
+    let now = laravel::now().timestamp().as_second();
+    let since = (now - now % 86400) - (days - 1) * 86400;
+    Ok(Json(json!({ "data": platform::stat_server_rank_since(since).await? })))
 }
 
 pub async fn stat_server_last(
@@ -2523,45 +3451,37 @@ pub async fn stat_user_today(
     Ok(Json(json!({ "data": platform::stat_user_rank(since).await? })))
 }
 
+pub async fn stat_user_last(
+    headers: HeaderMap,
+    UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
+) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
+    let now = laravel::now().timestamp().as_second();
+    let yesterday = (now - now % 86400) - 86400;
+    Ok(Json(json!({ "data": platform::stat_user_rank(yesterday).await? })))
+}
+
+pub async fn stat_user_history(
+    headers: HeaderMap,
+    UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
+) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
+    let uid = q.get("user_id").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let rows = crate::models::TrafficLog::query()
+        .filter(crate::models::TrafficLog::user_id.eq(uid))
+        .order_by(crate::models::TrafficLog::day.desc())
+        .limit(90)
+        .get()
+        .await?;
+    Ok(Json(json!({ "data": rows })))
+}
+
 pub async fn system_status(
     headers: HeaderMap,
     UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
 ) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
-    let cfg = laravel::config();
-    let session_driver = format!("{:?}", cfg.session.driver).to_ascii_lowercase();
-    let uses_redis = cfg.cache.default == "redis" || session_driver == "redis" || cfg.queue.default == "redis";
-    let redis_ok = if uses_redis {
-        let ping = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            let Ok(mut conn) = laravel::redis::default_connection() else {
-                return false;
-            };
-            let res: Result<String, _> = laravel::redis::client::cmd("PING").query_async(&mut conn).await;
-            res.is_ok_and(|pong| pong.eq_ignore_ascii_case("PONG"))
-        })
-        .await;
-        Some(ping.unwrap_or(false))
-    } else {
-        None
-    };
-    let redis_connections: Vec<&str> = cfg.redis.connections.keys().map(String::as_str).collect();
-    Ok(Json(json!({
-        "data": {
-            "schedule": true,
-            "horizon": true,
-            "engine": "laravel-rust",
-            "version": laravel::VERSION,
-            "time": laravel::now().timestamp().as_second(),
-            "stack": {
-                "database": cfg.database.default,
-                "cache": cfg.cache.default,
-                "session": session_driver,
-                "queue": cfg.queue.default,
-                "redis_connections": redis_connections,
-                "redis_ok": redis_ok,
-            },
-        }
-    })))
+    Ok(Json(json!({ "data": logging::queue_and_system_metrics().await? })))
 }
 
 pub async fn system_logs(
@@ -2569,8 +3489,330 @@ pub async fn system_logs(
     UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
 ) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
-    let rows = AuditLog::query().order_by(AuditLog::id.desc()).limit(200).get().await?;
+    Ok(Json(logging::query_system_logs(&q).await?))
+}
+
+pub async fn system_clear_logs(headers: HeaderMap, body: Option<axum::Json<Value>>) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, body.as_ref().and_then(|b| b_auth(b))).await?;
+    let target = body
+        .as_ref()
+        .and_then(|b| b.get("target").and_then(Value::as_str))
+        .unwrap_or("system");
+    let older_than_days = body
+        .as_ref()
+        .and_then(|b| b.get("older_than_days").and_then(Value::as_i64));
+    let removed = logging::clear_logs(target, older_than_days).await?;
+    Ok(Json(json!({ "data": true, "removed": removed })))
+}
+
+pub async fn system_mail_logs(
+    headers: HeaderMap,
+    UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
+) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
+    Ok(Json(logging::query_mail_logs(&q).await?))
+}
+
+pub async fn system_log_files(
+    headers: HeaderMap,
+    UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
+) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
+    let file = q.get("file").map(String::as_str);
+    let lines = q.get("lines").and_then(|s| s.parse::<usize>().ok()).unwrap_or(120);
+    Ok(Json(json!({ "data": logging::tail_log_files(file, lines).await? })))
+}
+
+pub async fn system_clear_cache(headers: HeaderMap, body: Option<axum::Json<Value>>) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, body.as_ref().and_then(|b| b_auth(b))).await?;
+    cache::flush().await?;
+    Ok(Json(json!({ "data": true })))
+}
+
+pub async fn system_queue_stats(
+    headers: HeaderMap,
+    UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
+) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
+    let metrics = logging::queue_and_system_metrics().await?;
+    Ok(Json(json!({
+        "data": {
+            "queue_driver": metrics["stack"]["queue"],
+            "redis_ok": metrics["stack"]["redis_ok"],
+            "queue_depths": metrics["queue_depths"],
+            "failed_jobs": metrics["failed_jobs"],
+            "status": metrics["horizon"],
+        }
+    })))
+}
+
+pub async fn system_queue_workload(
+    headers: HeaderMap,
+    UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
+) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
+    let metrics = logging::queue_and_system_metrics().await?;
+    let default_depth = metrics["queue_depths"]["default"].as_i64().unwrap_or(0);
+    let high_depth = metrics["queue_depths"]["high"].as_i64().unwrap_or(0);
+    Ok(Json(json!({
+        "data": [
+            { "name": "redis:high", "length": high_depth, "processes": 4 },
+            { "name": "redis:default", "length": default_depth, "processes": 4 },
+        ]
+    })))
+}
+
+pub async fn system_queue_masters(
+    headers: HeaderMap,
+    UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
+) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
+    let metrics = logging::queue_and_system_metrics().await?;
+    Ok(Json(json!({
+        "data": {
+            "irboard-queue": {
+                "status": if metrics["horizon"].as_bool().unwrap_or(false) { "running" } else { "degraded" },
+                "connection": metrics["stack"]["queue"],
+                "supervisors": ["high", "default"],
+            }
+        }
+    })))
+}
+
+pub async fn system_node_ports(
+    headers: HeaderMap,
+    UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
+) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
+    let nodes = Node::query().order_by(Node::port.asc()).get().await?;
+    let rows: Vec<Value> = nodes
+        .into_iter()
+        .map(|n| json!({ "id": n.id, "name": n.name, "protocol": n.protocol, "host": n.host, "port": n.port, "enabled": n.enabled }))
+        .collect();
     Ok(Json(json!({ "data": rows })))
+}
+
+pub async fn notice_show(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
+    let id = body.get("id").and_then(Value::as_u64).unwrap_or(0);
+    let mut n = Notice::find_or_fail(id).await?;
+    let next = body.get("show").and_then(Value::as_bool).unwrap_or(!n.show);
+    update!(n { show: next }).await?;
+    Ok(Json(json!({ "data": true, "show": next })))
+}
+
+pub async fn knowledge_categories(
+    headers: HeaderMap,
+    UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
+) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
+    let rows = KnowledgeArticle::query().get().await?;
+    let cats: BTreeSet<String> = rows.into_iter().map(|a| a.category).collect();
+    Ok(Json(json!({ "data": cats })))
+}
+
+pub async fn knowledge_show(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
+    let id = body.get("id").and_then(Value::as_u64).unwrap_or(0);
+    let mut a = KnowledgeArticle::find_or_fail(id).await?;
+    let next = body.get("show").and_then(Value::as_bool).unwrap_or(!a.show);
+    update!(a { show: next }).await?;
+    Ok(Json(json!({ "data": true, "show": next })))
+}
+
+pub async fn knowledge_sort(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
+    if let Some(ids) = body.get("knowledge_ids").and_then(Value::as_array) {
+        for (idx, val) in ids.iter().enumerate() {
+            if let Some(id) = val.as_u64()
+                && let Some(mut a) = KnowledgeArticle::find(id).await?
+            {
+                update!(a { sort: idx as i32 }).await?;
+            }
+        }
+    }
+    Ok(Json(json!({ "data": true })))
+}
+
+pub async fn product_item_update(
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<Value>,
+) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
+    let id = body.get("id").and_then(Value::as_u64).unwrap_or(0);
+    let mut item = ProductItem::find_or_fail(id).await?;
+    if let Some(data) = body.get("data") {
+        let sealed = content::seal_json(data)?;
+        update!(item { sealed_data: &sealed }).await?;
+    }
+    if let Some(st) = body.get("status").and_then(Value::as_i64) {
+        update!(item { status: st as i32 }).await?;
+    }
+    Ok(Json(json!({ "data": true })))
+}
+
+pub async fn product_item_drop(
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<Value>,
+) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
+    let id = body.get("id").and_then(Value::as_u64).unwrap_or(0);
+    ProductItem::query().filter(ProductItem::id.eq(id)).delete().await?;
+    Ok(Json(json!({ "data": true })))
+}
+
+pub async fn music_stats(
+    headers: HeaderMap,
+    UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
+) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
+    let tracks = MusicTrack::query().get().await?;
+    let sections = MusicSection::query().get().await?.len();
+    let total_plays: i64 = tracks.iter().map(|t| t.play_count).sum();
+    let total_likes: i64 = tracks.iter().map(|t| t.like_count).sum();
+    let total_downloads: i64 = tracks.iter().map(|t| t.download_count).sum();
+    Ok(Json(json!({
+        "data": {
+            "tracks": tracks.len(),
+            "sections": sections,
+            "plays": total_plays,
+            "likes": total_likes,
+            "downloads": total_downloads,
+        }
+    })))
+}
+
+pub async fn music_section_sort(
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<Value>,
+) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
+    if let Some(ids) = body.get("ids").and_then(Value::as_array) {
+        for (idx, val) in ids.iter().enumerate() {
+            if let Some(id) = val.as_u64()
+                && let Some(mut s) = MusicSection::find(id).await?
+            {
+                update!(s { sort: idx as i32 }).await?;
+            }
+        }
+        content::bump_music_rev().await?;
+    }
+    Ok(Json(json!({ "data": true })))
+}
+
+pub async fn music_track_save(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
+    let id = body.get("id").and_then(Value::as_u64).unwrap_or(0);
+    let mut track = MusicTrack::find_or_fail(id).await?;
+    let title = body
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or(&track.title)
+        .to_owned();
+    let artist = body
+        .get("artist")
+        .and_then(Value::as_str)
+        .unwrap_or(&track.artist)
+        .to_owned();
+    let album = body
+        .get("album")
+        .and_then(Value::as_str)
+        .unwrap_or(&track.album)
+        .to_owned();
+    let show = body.get("show").and_then(Value::as_bool).unwrap_or(track.show);
+    let lyrics = if body.get("lyrics").is_some() {
+        body.get("lyrics").and_then(Value::as_str).map(ToOwned::to_owned)
+    } else {
+        track.lyrics.clone()
+    };
+    update!(track {
+        title: &title,
+        artist: &artist,
+        album: &album,
+        show,
+        lyrics,
+    })
+    .await?;
+    content::bump_music_rev().await?;
+    Ok(Json(json!({ "data": track })))
+}
+
+pub async fn music_upload_cancel(
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<Value>,
+) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
+    let uid = body
+        .get("upload_id")
+        .or_else(|| body.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if let Some(mut up) = crate::models::MusicUpload::first_where(crate::models::MusicUpload::upload_id.eq(uid)).await?
+    {
+        let _ = storage::delete(&up.temp_path).await;
+        update!(up { status: "cancelled" }).await?;
+    }
+    Ok(Json(json!({ "data": true })))
+}
+
+pub async fn agent_settings_save(
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<Value>,
+) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
+    for key in [
+        "agent_notify",
+        "agent_ai_enable",
+        "agent_ai_learn",
+        "agent_ai_min_score",
+    ] {
+        if let Some(v) = body.get(key) {
+            let s = match v {
+                Value::Bool(b) => if *b { "1" } else { "0" }.to_owned(),
+                Value::String(st) => st.clone(),
+                other => other.to_string(),
+            };
+            settings::set(key, s).await?;
+        }
+    }
+    if body.get("reset_brain").and_then(Value::as_bool).unwrap_or(false) {
+        let _ = settings::set("agent_brain_music", "{}").await;
+        let _ = settings::set("agent_brain_apps", "{}").await;
+    }
+    Ok(Json(json!({ "data": true })))
+}
+
+pub async fn device_identity_fetch(
+    headers: HeaderMap,
+    UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
+) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
+    let profiles = UserProfile::query()
+        .filter(UserProfile::device_count.gt(0))
+        .order_by(UserProfile::device_count.desc())
+        .limit(100)
+        .get()
+        .await?;
+    let users: BTreeMap<u64, String> = User::query()
+        .get()
+        .await?
+        .into_iter()
+        .map(|u| (u.id, u.email))
+        .collect();
+    let rows: Vec<Value> = profiles
+        .into_iter()
+        .map(|p| {
+            json!({
+                "user_id": p.user_id,
+                "email": users.get(&p.user_id).cloned().unwrap_or_default(),
+                "banned": p.banned,
+                "device_count": p.device_count,
+                "devices": serde_json::from_str::<Value>(&p.device_ids).unwrap_or_else(|_| json!([])),
+            })
+        })
+        .collect();
+    let total = rows.len();
+    Ok(Json(json!({ "data": rows, "total": total })))
 }
 
 pub async fn card_receipt_download(
@@ -2607,9 +3849,9 @@ pub async fn payment_health(
 
 pub async fn payment_check_pending(
     headers: HeaderMap,
-    axum::Json(body): axum::Json<Value>,
+    body: Option<axum::Json<Value>>,
 ) -> laravel::Result<Json<Value>> {
-    let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
+    let _admin = auth_api::require_admin(&headers, body.as_ref().and_then(|b| b_auth(b))).await?;
     Ok(Json(json!({ "data": commerce::check_pending_payments().await? })))
 }
 
@@ -2689,7 +3931,7 @@ pub async fn agent_inspect_package(
     Ok(Json(json!({ "data": parsed.to_json() })))
 }
 
-pub async fn system_backup(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
-    let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
+pub async fn system_backup(headers: HeaderMap, body: Option<axum::Json<Value>>) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, body.as_ref().and_then(|b| b_auth(b))).await?;
     Ok(Json(json!({ "data": platform::send_scheduled_backup().await? })))
 }

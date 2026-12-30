@@ -1,11 +1,21 @@
 use crate::models::{AppBanner, AppCatalogItem, Plan, PlanExtra, Setting};
 use laravel::{
+    cache,
     http::client,
     model::{create, update},
 };
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+pub fn rule_file_path(filename: &str) -> PathBuf {
+    let candidate = laravel::config().app.resource_path(format!("rules/{filename}"));
+    if candidate.exists() {
+        candidate
+    } else {
+        Path::new("resources/rules").join(filename)
+    }
+}
 
 pub async fn get(key: &str) -> laravel::Result<Option<String>> {
     Ok(Setting::first_where(Setting::key.eq(key)).await?.map(|s| s.value))
@@ -35,6 +45,15 @@ pub async fn set(key: &str, value: impl Into<String>) -> laravel::Result<()> {
         update!(row { value: &value }).await?;
     } else {
         create!(Setting { key, value: &value }).await?;
+    }
+    if key == "secure_path" {
+        let _ = cache::forget(crate::http::middleware::secure_path::SECURE_PATH_CACHE_KEY).await;
+    } else if matches!(
+        key,
+        "mirror_secret" | "payment_proxy_secret" | "payment_proxy_url" | "payment_proxy_enable"
+    ) {
+        let _ = cache::forget(crate::services::commerce::PAYMENT_PROXY_KEY_CACHE).await;
+        let _ = cache::forget(crate::services::commerce::PAYMENT_PROXY_HEALTH_CACHE).await;
     }
     Ok(())
 }
@@ -208,15 +227,25 @@ pub async fn admin_config(filter_key: Option<&str>) -> laravel::Result<Value> {
             "email_host": m.get("email_host").cloned(),
             "email_port": m.get("email_port").cloned(),
             "email_username": m.get("email_username").cloned(),
+            "email_encryption": m.get("email_encryption").cloned(),
             "email_from_address": m.get("email_from_address").cloned(),
         },
         "telegram": {
             "telegram_bot_enable": map_i64(&m, "telegram_bot_enable", 0),
+            "bot_enabled": map_i64(&m, "bot_enabled", map_i64(&m, "telegram_bot_enable", 0)),
             "telegram_bot_token": m.get("telegram_bot_token").cloned(),
+            "telegram_bot_username": m.get("telegram_bot_username").cloned(),
             "telegram_discuss_link": m.get("telegram_discuss_link").cloned(),
+            "payment_proxy_enable": map_i64(&m, "payment_proxy_enable", 0),
+            "payment_proxy_url": m.get("payment_proxy_url").cloned(),
+            "payment_proxy_secret": m.get("payment_proxy_secret").cloned(),
+            "mirror_secret": m.get("mirror_secret").cloned(),
             "payment_transit_enable": map_i64(&m, "payment_transit_enable", 0),
             "payment_transit_url": m.get("payment_transit_url").cloned(),
             "usd_pricing_enabled": map_i64(&m, "usd_pricing_enabled", 0),
+            "test_duration": map_i64(&m, "test_duration", 24),
+            "test_limit": map_i64(&m, "test_limit", 1),
+            "test_volume": map_i64(&m, "test_volume", 1),
         },
         "app": {
             "windows_version": map_str(&m, "windows_version", "1.0.0"),
@@ -230,11 +259,13 @@ pub async fn admin_config(filter_key: Option<&str>) -> laravel::Result<Value> {
             "email_verify": map_i64(&m, "email_verify", 0),
             "safe_mode_enable": map_i64(&m, "safe_mode_enable", 0),
             "secure_path": map_str(&m, "secure_path", "admin"),
+            "frontend_login_path": m.get("frontend_login_path").cloned(),
             "email_whitelist_enable": map_i64(&m, "email_whitelist_enable", 0),
             "email_whitelist_suffix": map_str(&m, "email_whitelist_suffix", "gmail.com,outlook.com,yahoo.com"),
             "email_gmail_limit_enable": map_i64(&m, "email_gmail_limit_enable", 0),
             "recaptcha_enable": map_i64(&m, "recaptcha_enable", 0),
             "recaptcha_site_key": m.get("recaptcha_site_key").cloned(),
+            "recaptcha_key": m.get("recaptcha_key").cloned(),
             "register_limit_by_ip_enable": map_i64(&m, "register_limit_by_ip_enable", 0),
             "register_limit_count": map_i64(&m, "register_limit_count", 3),
             "register_limit_expire": map_i64(&m, "register_limit_expire", 60),
@@ -319,11 +350,11 @@ fn flatten_app_settings(map: &Map<String, Value>) -> Map<String, Value> {
 }
 
 pub async fn build_app_config() -> laravel::Result<(Value, String)> {
-    let custom = Path::new("resources/rules/custom.dm-app.json");
-    let default = Path::new("resources/rules/default.dm-app.json");
+    let custom = rule_file_path("custom.dm-app.json");
+    let default = rule_file_path("default.dm-app.json");
     let path = if custom.exists() { custom } else { default };
     let mut doc = if path.exists() {
-        let raw = tokio::fs::read_to_string(path).await.unwrap_or_default();
+        let raw = tokio::fs::read_to_string(&path).await.unwrap_or_default();
         let stripped = strip_json_comments(&raw);
         let parsed: Value = serde_json::from_str(&stripped).unwrap_or_else(|_| json!({ "version": 1, "settings": {} }));
         let mut out = Map::new();

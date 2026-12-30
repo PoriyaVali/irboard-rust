@@ -116,11 +116,17 @@ pub struct UserNetwork {
 pub struct AuditLog {
     pub id: u64,
     pub user_id: Option<i64>,
+    pub level: String,
+    pub channel: String,
+    pub title: String,
+    pub host: String,
     pub method: String,
     pub uri: String,
     pub ip: String,
     pub status: i32,
     pub detail: String,
+    pub data: String,
+    pub context: String,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 }

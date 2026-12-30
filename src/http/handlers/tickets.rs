@@ -1,4 +1,4 @@
-use crate::models::{Administrator, Ticket, TicketMessage, User};
+use crate::models::{Administrator, Ticket, TicketMessage, User, UserProfile};
 use laravel::{
     auth::Authenticated,
     db,
@@ -26,11 +26,25 @@ pub struct Reply {
 }
 
 async fn visible(user_id: u64, id: u64) -> laravel::Result<Ticket> {
-    let mut query = Ticket::query().filter(Ticket::id.eq(id));
-    if !Administrator::check(user_id).await? {
-        query = query.filter(Ticket::user_id.eq(user_id));
+    if Administrator::check(user_id).await? {
+        return Ticket::find_or_fail(id).await;
     }
-    query.first_or_fail().await
+    let ticket = Ticket::find_or_fail(id).await?;
+    if ticket.user_id == user_id {
+        return Ok(ticket);
+    }
+    let viewer_is_staff = UserProfile::first_where(UserProfile::user_id.eq(user_id))
+        .await?
+        .is_some_and(|p| p.is_staff);
+    if viewer_is_staff {
+        let owner_invited_by_staff = UserProfile::first_where(UserProfile::user_id.eq(ticket.user_id))
+            .await?
+            .is_some_and(|p| p.invite_user_id == Some(user_id as i64) && !p.is_staff);
+        if owner_invited_by_staff && !Administrator::check(ticket.user_id).await? {
+            return Ok(ticket);
+        }
+    }
+    Err(laravel::abort(404))
 }
 
 pub async fn show(user: Authenticated<User>, Params(id): Params<u64>) -> laravel::Result<Page> {
