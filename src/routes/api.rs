@@ -83,6 +83,7 @@ pub fn routes(route: &mut Router) {
     route.get("/v1/user/wallet/history", api_user::wallet_history);
     route.get("/v1/user/comm/config", api_user::comm_config);
     route.get("/v1/user/comm/getStripePublicKey", api_user::comm_stripe_pk);
+    route.post("/v1/user/comm/getStripePublicKey", api_user::comm_stripe_pk_post);
     route.get("/v1/user/stat/getTrafficLog", api_user::traffic_log);
     route.get("/v1/user/stat/getDeviceLog", api_user::device_log);
 

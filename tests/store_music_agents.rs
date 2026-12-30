@@ -99,7 +99,8 @@ async fn digital_products_appstore_music_ai_agents_and_content(app: Application)
         .json(json!({ "url": "https://cdn.example.com/apps/v2ray.apk" }))
         .await;
     probe.assert_ok();
-    assert_eq!(probe.json()["data"]["size"], 12_345_678);
+    assert_eq!(probe.json()["data"]["size_bytes"], 12_345_678);
+    assert_eq!(probe.json()["data"]["size"], "11.8 MB");
 
     app.post("/api/v1/admin/appstore/save-app")
         .header("Authorization", &admin_jwt)
@@ -221,7 +222,7 @@ async fn digital_products_appstore_music_ai_agents_and_content(app: Application)
         .header("Authorization", &admin_jwt)
         .await
         .json();
-    let item_id = items_val["data"][0]["id"].as_u64().unwrap();
+    let item_id = items_val["data"]["items"][0]["id"].as_u64().unwrap();
     app.post("/api/v1/admin/agent/item/accept")
         .header("Authorization", &admin_jwt)
         .json(json!({ "id": item_id }))

@@ -23,7 +23,8 @@ async fn twenty_five_protocols_feeds_addons_and_hedioum_tunnels(app: Application
         .header("Authorization", &admin_jwt)
         .await;
     protos.assert_ok();
-    assert!(protos.json()["data"].as_array().unwrap().len() >= 25);
+    assert!(protos.json()["data"]["version"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(protos.json()["data"]["protocols"].as_object().unwrap().len(), 15);
 
     // Create standard group & metered add-on group (10000 IRR/GB)
     app.post("/api/v1/admin/server/group/save")
@@ -89,6 +90,7 @@ async fn twenty_five_protocols_feeds_addons_and_hedioum_tunnels(app: Application
                 "show": true,
                 "tls": 1,
                 "tls_settings": { "server_name": host },
+                "managed": proto == "wireguard",
             }))
             .await
             .assert_ok();

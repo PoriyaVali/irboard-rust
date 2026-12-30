@@ -252,7 +252,7 @@ async fn new_umi_backend_endpoints_work(app: Application) -> laravel::Result<()>
         .header("Authorization", &user_jwt)
         .await;
     tut.assert_ok();
-    let tut_rows = tut.json()["data"].as_array().cloned().unwrap_or_default();
+    let tut_rows = tut.json()["data"]["tutorials"].as_array().cloned().unwrap_or_default();
     assert!(tut_rows.iter().any(|r| r["title"].as_str() == Some("راهنمای اتصال")));
 
     // 4. POST /api/v1/admin/tunnel/save alias

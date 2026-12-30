@@ -262,8 +262,13 @@ pub async fn passport_send_email_verify(axum::Json(body): axum::Json<Value>) -> 
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| s.contains('@') && s.len() <= 254)
         .ok_or_else(|| laravel::abort_with(422, "ایمیل معتبر وارد کنید."))?;
+    let is_forget = body
+        .get("isforget")
+        .and_then(crate::services::protocols::val_to_bool)
+        .unwrap_or(false);
     let scope = match body.get("scope").and_then(Value::as_str) {
         Some("forget") => "forget",
+        _ if is_forget => "forget",
         _ => {
             if User::first_where(User::email.eq(&email)).await?.is_some() {
                 "forget"
@@ -573,4 +578,55 @@ pub async fn music_stream_redirect(UrlPath(file): UrlPath<String>) -> laravel::R
         .to_vec();
     let ct = if fmt == "m4a" { "audio/mp4" } else { "audio/mpeg" };
     Ok(Response::new(bytes).with_header("Content-Type", ct))
+}
+
+/// Serve `/monitor/api/stats` expected by Admin Umi's dashboard `checkQueue()`.
+pub async fn monitor_stats() -> laravel::Result<Json<Value>> {
+    let cfg = laravel::config();
+    let redis_ok = if cfg.cache.default.eq_ignore_ascii_case("redis") {
+        laravel::cache::put("irboard:monitor_ping", &1_i64, std::time::Duration::from_secs(10))
+            .await
+            .is_ok()
+    } else {
+        false
+    };
+    Ok(Json(json!({
+        "status": "running",
+        "queue_driver": cfg.queue.default,
+        "redis_ok": redis_ok,
+    })))
+}
+
+/// Serve static music covers/section images/audio under `/music/{*path}` safely.
+pub async fn music_static_file(UrlPath(rel): UrlPath<String>) -> laravel::Result<Response> {
+    let rel = rel.trim_start_matches('/');
+    if rel.is_empty() || rel.contains("..") || rel.contains('\\') || rel.contains('\0') {
+        return Err(laravel::abort(404));
+    }
+    let storage_key = format!("music/{rel}");
+    let bytes = if let Ok(data) = storage::get(&storage_key).await {
+        data.as_ref().to_vec()
+    } else {
+        let public_file = std::path::Path::new("public/music").join(rel);
+        tokio::fs::read(&public_file).await.map_err(|_| laravel::abort(404))?
+    };
+    let lower = rel.to_ascii_lowercase();
+    let ct = if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if lower.ends_with(".png") {
+        "image/png"
+    } else if lower.ends_with(".webp") {
+        "image/webp"
+    } else if lower.ends_with(".gif") {
+        "image/gif"
+    } else if lower.ends_with(".mp3") {
+        "audio/mpeg"
+    } else if lower.ends_with(".m4a") {
+        "audio/mp4"
+    } else {
+        "application/octet-stream"
+    };
+    Ok(Response::new(bytes)
+        .with_header("Content-Type", ct)
+        .with_header("Cache-Control", "public, max-age=3600"))
 }

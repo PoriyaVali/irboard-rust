@@ -591,7 +591,8 @@ async fn admin_api_and_web_coherence_actions(app: Application) -> laravel::Resul
         .header("Authorization", &admin_jwt)
         .await;
     st.assert_ok();
-    assert!(st.json()["data"].is_array());
+    assert!(st.json()["data"]["admins"].is_array());
+    assert!(st.json()["data"]["orphan_staff"].is_array());
 
     // 4. order/assign & order/detail
     let plan = create!(Plan {

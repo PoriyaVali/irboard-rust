@@ -73,6 +73,13 @@ pub async fn save_bulk(entries: &Map<String, Value>) -> laravel::Result<()> {
             Value::Bool(b) => if *b { "1" } else { "0" }.to_owned(),
             Value::Number(n) => n.to_string(),
             Value::String(s) => s.clone(),
+            Value::Array(arr) if k == "email_whitelist_suffix" => arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(","),
             other => other.to_string(),
         };
         set(k, serialized).await?;

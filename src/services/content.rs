@@ -284,34 +284,62 @@ pub async fn appstore_catalog_json(include_hidden: bool) -> laravel::Result<Valu
         .await?;
 
     let mut categories: BTreeMap<String, (String, Vec<Value>)> = BTreeMap::new();
+    let mut apps_json = Vec::new();
     for a in &apps {
-        let entry = categories
-            .entry(a.category.clone())
-            .or_insert_with(|| (a.category_title.clone(), Vec::new()));
-        entry.1.push(json!({
+        let item = json!({
             "id": a.id,
             "slug": a.slug,
+            "category": a.category,
+            "category_title": a.category_title,
             "name": a.name,
             "description": a.description,
             "icon": a.icon,
             "download_url": a.download_url,
+            "downloadUrl": a.download_url,
             "urls": serde_json::from_str::<Value>(&a.urls_json).unwrap_or_else(|_| json!({})),
             "version": a.version,
             "size": a.size,
             "platforms": serde_json::from_str::<Value>(&a.platforms_json).unwrap_or_else(|_| json!([])),
             "external": a.external,
             "show": a.show,
+            "enabled": a.show,
             "sort": a.sort,
-        }));
+            "order": a.sort,
+        });
+        apps_json.push(item.clone());
+        let entry = categories
+            .entry(a.category.clone())
+            .or_insert_with(|| (a.category_title.clone(), Vec::new()));
+        entry.1.push(item);
     }
+    let banners_json: Vec<Value> = banners
+        .iter()
+        .map(|b| {
+            json!({
+                "id": b.id,
+                "title": b.title,
+                "description": "",
+                "badge": "",
+                "color": "",
+                "image_url": b.image_url,
+                "image": b.image_url,
+                "link_url": b.link_url,
+                "link": b.link_url.clone().unwrap_or_default(),
+                "show": b.show,
+                "enabled": b.show,
+                "sort": b.sort,
+                "order": b.sort,
+            })
+        })
+        .collect();
     let cat_list: Vec<Value> = categories
         .into_iter()
         .map(|(id, (title, items))| json!({ "id": id, "title": title, "apps": items }))
         .collect();
     Ok(json!({
-        "banners": banners,
+        "banners": banners_json,
         "categories": cat_list,
-        "apps": apps,
+        "apps": apps_json,
     }))
 }
 

@@ -52,6 +52,14 @@ pub async fn users(UrlQuery(q): UrlQuery<NodeQuery>, headers: HeaderMap) -> lara
     {
         update!(node { seen: now }).await?;
     }
+    let ip = auth_api::client_ip(&headers);
+    if !ip.is_empty()
+        && full.extra.as_ref().is_none_or(|e| e.reporter_ip != ip)
+        && let Some(mut ex) =
+            crate::models::NodeExtra::first_where(crate::models::NodeExtra::node_id.eq(full.node.id)).await?
+    {
+        update!(ex { reporter_ip: &ip }).await?;
+    }
     Ok(cached(json!({ "users": list }), &headers))
 }
 

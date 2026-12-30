@@ -4,7 +4,7 @@ use laravel::http::{Middleware, Next, Request, Response};
 use percent_encoding::percent_decode_str;
 use serde_json::{Map, Value};
 
-const MAX_FORM_BYTES: usize = 8 * 1024 * 1024;
+const MAX_FORM_BYTES: usize = 16 * 1024 * 1024;
 
 /// Fields that must always remain JSON strings even when composed only of digits
 /// (passwords, tracking codes, tokens, phone numbers, card numbers, URLs, etc.).
@@ -70,7 +70,6 @@ const STRING_ONLY_FIELDS: &[&str] = &[
     "frontend_theme",
     "search",
     "query",
-    "method",
     "payment",
     "period",
     "protocol",
@@ -78,6 +77,7 @@ const STRING_ONLY_FIELDS: &[&str] = &[
     "network",
     "sni",
     "server_name",
+    "servername",
     "flow",
     "public_key",
     "private_key",
@@ -93,7 +93,43 @@ const STRING_ONLY_FIELDS: &[&str] = &[
     "currency_symbol",
     "secure_path",
     "config",
-    "value",
+    "withdraw_account",
+    "giftcard",
+    "handling_fee_percent",
+    "chat_id",
+    "merchant",
+    "session_id",
+    "obfs_password",
+    "encryption_key",
+    "client_random_prefix",
+    "padding_scheme",
+    "dest",
+    "hostname",
+    "custom_sni",
+    "tunnel_host",
+    "listen_ip",
+    "dns_upstreams",
+    "acme_email",
+    "cert_chain_path",
+    "cert_key_path",
+    "provider",
+    "dns_env",
+    "cert_file",
+    "key_file",
+    "server_padding",
+    "client_padding",
+    "ech_server_name",
+    "ech_key",
+    "ech_config",
+    "xver",
+    "allow_insecure",
+    "allowinsecure",
+    "reject_unknown_sni",
+    "gateway_host",
+    "port_range",
+    "auth_key",
+    "network_id",
+    "pre_shared_key",
 ];
 
 /// Middleware providing 100% HTTP wire compatibility for Irboard's Umi Admin & User bundles:
@@ -163,7 +199,8 @@ impl Middleware for ApiCompatMiddleware {
                         .insert(header::CONTENT_LENGTH, HeaderValue::from_static("2"));
                     b"{}".to_vec()
                 } else {
-                    if ct.is_empty() && bytes.starts_with(b"{") {
+                    let first = bytes.iter().find(|b| !b.is_ascii_whitespace()).copied();
+                    if ct.is_empty() && matches!(first, Some(b'{') | Some(b'[')) {
                         parts
                             .headers
                             .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
@@ -313,16 +350,13 @@ fn normalize_indexed_arrays(value: Value) -> Value {
                 }
                 if all_numeric {
                     indices.sort_unstable();
-                    let is_sequential = indices.iter().enumerate().all(|(pos, &idx)| pos == idx);
-                    if is_sequential {
-                        let mut arr = Vec::with_capacity(indices.len());
-                        for i in 0..indices.len() {
-                            if let Some(v) = map.get(&i.to_string()) {
-                                arr.push(normalize_indexed_arrays(v.clone()));
-                            }
+                    let mut arr = Vec::with_capacity(indices.len());
+                    for idx in indices {
+                        if let Some(v) = map.get(&idx.to_string()) {
+                            arr.push(normalize_indexed_arrays(v.clone()));
                         }
-                        return Value::Array(arr);
                     }
+                    return Value::Array(arr);
                 }
             }
             let mut out = Map::new();

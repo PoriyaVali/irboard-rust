@@ -1640,6 +1640,7 @@ pub async fn stat_overview() -> laravel::Result<Value> {
         "day_income": day_income,
         "commission_pending_total": commission_pending_total,
         "commission_month_payout": 0,
+        "commission_last_month_payout": 0,
         "paid_orders": paid_orders,
         "ticket_pending_total": open_tickets,
         "open_tickets": open_tickets,
@@ -1665,18 +1666,21 @@ pub async fn stat_server_rank_since(since_day: i64) -> laravel::Result<Vec<Value
         .map(|(nid, (proto, u, d))| {
             let name = nodes.get(&nid).map(|n| n.name.clone()).unwrap_or_default();
             let total = u + d;
+            let total_gb = ((total as f64) / 1_073_741_824.0 * 100.0).round() / 100.0;
             json!({
                 "server_id": nid,
                 "server_name": name,
+                "name": name,
                 "server_type": proto,
                 "u": u,
                 "d": d,
-                "total": total,
-                "total_gb": ((total as f64) / 1_073_741_824.0 * 100.0).round() / 100.0,
+                "total": total_gb,
+                "total_bytes": total,
+                "total_gb": total_gb,
             })
         })
         .collect();
-    list.sort_by(|a, b| b["total"].as_i64().cmp(&a["total"].as_i64()));
+    list.sort_by(|a, b| b["total_bytes"].as_i64().cmp(&a["total_bytes"].as_i64()));
     list.truncate(15);
     Ok(list)
 }
@@ -1703,10 +1707,21 @@ pub async fn stat_order_series() -> laravel::Result<Vec<Value>> {
             }
         }
     }
-    Ok(buckets
-        .into_iter()
-        .map(|(day, (orders, paid, income))| json!({ "day": day, "orders": orders, "paid": paid, "income": income }))
-        .collect())
+    let mut out = Vec::new();
+    for (day, (_orders, paid, income)) in buckets {
+        let z = day.div_euclid(86_400) + 719_468;
+        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+        let doe = (z - era * 146_097) as u64;
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let mm_dd = format!("{m:02}-{d:02}");
+        out.push(json!({ "type": "收款金额", "date": mm_dd, "value": income, "day": day }));
+        out.push(json!({ "type": "收款笔数", "date": mm_dd, "value": paid, "day": day }));
+    }
+    Ok(out)
 }
 
 pub async fn stat_user_rank(since_day: i64) -> laravel::Result<Vec<Value>> {
@@ -1726,16 +1741,22 @@ pub async fn stat_user_rank(since_day: i64) -> laravel::Result<Vec<Value>> {
     let mut list: Vec<Value> = totals
         .into_iter()
         .map(|(uid, (u, d))| {
+            let email = users.get(&uid).cloned().unwrap_or_default();
+            let total = u + d;
+            let total_gb = ((total as f64) / 1_073_741_824.0 * 100.0).round() / 100.0;
             json!({
                 "user_id": uid,
-                "email": users.get(&uid).cloned().unwrap_or_default(),
+                "email": email,
+                "name": email,
                 "u": u,
                 "d": d,
-                "total": u + d,
+                "total": total_gb,
+                "total_bytes": total,
+                "total_gb": total_gb,
             })
         })
         .collect();
-    list.sort_by(|a, b| b["total"].as_i64().cmp(&a["total"].as_i64()));
+    list.sort_by(|a, b| b["total_bytes"].as_i64().cmp(&a["total_bytes"].as_i64()));
     list.truncate(15);
     Ok(list)
 }

@@ -4,8 +4,10 @@ use laravel::http::middleware::Throttle;
 use laravel::prelude::*;
 
 pub fn routes(route: &mut Router) {
-    // Public media stream redirect & legacy gateway notify path (CSRF-exempt for external callbacks)
+    // Public media stream redirect, music static assets & monitor stats for Umi Admin
     route.get("/music/t/{file}", api_guest::music_stream_redirect);
+    route.get("/music/{*path}", api_guest::music_static_file);
+    route.get("/monitor/api/stats", api_guest::monitor_stats);
     route.get("/payment/notify/{method}/{uuid}", api_guest::payment_notify);
     route
         .post("/payment/notify/{method}/{uuid}", api_guest::payment_notify)

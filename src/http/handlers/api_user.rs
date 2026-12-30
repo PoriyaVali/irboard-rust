@@ -139,6 +139,16 @@ pub async fn get_subscribe(
     } else {
         None
     };
+    let plan_extra = if let Some(ref p) = plan {
+        PlanExtra::first_where(PlanExtra::plan_id.eq(p.id)).await?
+    } else {
+        None
+    };
+    let plan_json = if let Some(ref p) = plan {
+        Some(commerce::plan_to_api_json(p, plan_extra.as_ref()).await)
+    } else {
+        None
+    };
     let (alive_ip, ips) = protocols::user_alive_ips(auth.user.id).await?;
     let base = settings::get_or("subscribe_url", &laravel::config().app.url).await?;
     let sub_url = format!(
@@ -149,7 +159,7 @@ pub async fn get_subscribe(
     Ok(Json(json!({
         "data": {
             "plan_id": sub.as_ref().map(|s| s.plan_id),
-            "plan": plan,
+            "plan": plan_json,
             "token": key.token,
             "uuid": key.uuid,
             "u": sub.as_ref().map(|s| s.uploaded).unwrap_or(0),
@@ -303,7 +313,11 @@ pub async fn redeem_giftcard(headers: HeaderMap, axum::Json(body): axum::Json<Va
         .and_then(Value::as_str)
         .ok_or_else(|| laravel::abort_with(422, "کد هدیه الزامی است."))?;
     let res = commerce::redeem_giftcard(auth.user.id, code).await?;
-    Ok(Json(json!({ "data": res })))
+    Ok(Json(json!({
+        "data": res,
+        "type": res.get("type").cloned().unwrap_or(Value::Null),
+        "value": res.get("value").cloned().unwrap_or(Value::Null),
+    })))
 }
 
 pub async fn reserved_plans(
@@ -412,6 +426,13 @@ pub async fn plan_fetch(
     UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
 ) -> laravel::Result<Json<Value>> {
     let _auth = auth_api::authenticate(&headers, q_auth(&q)).await?;
+    if let Some(id) = q.get("id").and_then(|s| s.parse::<u64>().ok()) {
+        let p = Plan::find_or_fail(id).await?;
+        let ex = PlanExtra::first_where(PlanExtra::plan_id.eq(p.id)).await?;
+        return Ok(Json(json!({
+            "data": commerce::plan_to_api_json(&p, ex.as_ref()).await
+        })));
+    }
     let plans = Plan::query()
         .filter(Plan::enabled.eq(true))
         .order_by(Plan::price.asc())
@@ -519,7 +540,7 @@ pub async fn order_checkout(headers: HeaderMap, axum::Json(body): axum::Json<Val
         return Ok(Json(json!({ "type": -1, "data": true })));
     }
     let use_wallet = body.get("use_wallet").and_then(j_bool).unwrap_or(false);
-    let method_id = body.get("method").and_then(Value::as_u64);
+    let method_id = body.get("method").and_then(protocols::val_to_u64);
     if order.amount == 0
         || ((use_wallet || method_id.is_none()) && billing::balance(auth.user.id).await? >= order.amount)
     {
@@ -548,6 +569,11 @@ pub async fn order_fetch(
     UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
 ) -> laravel::Result<Json<Value>> {
     let auth = auth_api::authenticate(&headers, q_auth(&q)).await?;
+    let status_filter = q
+        .get("status")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let orders = Order::query()
         .filter(Order::user_id.eq(auth.user.id))
         .order_by(Order::id.desc())
@@ -561,7 +587,7 @@ pub async fn order_fetch(
         .collect();
     let list: Vec<Value> = orders
         .into_iter()
-        .map(|o| {
+        .filter_map(|o| {
             let ex = extras.get(&o.id);
             let status_code = match o.status.as_str() {
                 "pending" => 0,
@@ -569,7 +595,16 @@ pub async fn order_fetch(
                 "cancelled" => 2,
                 _ => 0,
             };
-            json!({
+            if let Some(sf) = status_filter {
+                let matched = match sf.parse::<i64>() {
+                    Ok(code) => code == status_code,
+                    Err(_) => o.status.eq_ignore_ascii_case(sf),
+                };
+                if !matched {
+                    return None;
+                }
+            }
+            Some(json!({
                 "trade_no": ex.map(|e| e.trade_no.clone()).unwrap_or_else(|| format!("ORD{}", o.id)),
                 "plan_id": o.plan_id,
                 "name": o.name,
@@ -581,7 +616,7 @@ pub async fn order_fetch(
                 "is_gift": ex.map(|e| e.is_gift).unwrap_or(false),
                 "gift_code": ex.and_then(|e| e.gift_code.clone()),
                 "created_at": o.created_at.as_second(),
-            })
+            }))
         })
         .collect();
     Ok(Json(json!({ "data": list })))
@@ -607,6 +642,12 @@ pub async fn order_detail(
     } else {
         None
     };
+    let plan_json = if let Some(p) = Plan::find(order.plan_id).await? {
+        let pe = PlanExtra::first_where(PlanExtra::plan_id.eq(p.id)).await?;
+        Some(commerce::plan_to_api_json(&p, pe.as_ref()).await)
+    } else {
+        None
+    };
     let status_code = match order.status.as_str() {
         "pending" => 0,
         "paid" => 3,
@@ -618,12 +659,16 @@ pub async fn order_detail(
             "id": order.id,
             "trade_no": extra.trade_no,
             "plan_id": order.plan_id,
+            "plan": plan_json,
             "name": order.name,
             "period": extra.period,
             "type": extra.order_type,
             "total_amount": order.amount,
             "discount_amount": extra.discount_amount,
             "balance_amount": extra.balance_amount,
+            "surplus_amount": extra.surplus_amount,
+            "refund_amount": extra.refund_amount,
+            "callback_no": extra.callback_no,
             "loyalty_points": extra.loyalty_points,
             "loyalty_amount": extra.loyalty_amount,
             "status": status_code,
@@ -851,13 +896,46 @@ pub async fn invite_details(
     UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
 ) -> laravel::Result<Json<Value>> {
     let auth = auth_api::authenticate(&headers, q_auth(&q)).await?;
-    let logs = CommissionLog::query()
+    let all = CommissionLog::query()
         .filter(CommissionLog::invite_user_id.eq(auth.user.id))
         .order_by(CommissionLog::id.desc())
-        .limit(50)
         .get()
         .await?;
-    Ok(Json(json!({ "data": logs })))
+    let total = all.len();
+    let current = q
+        .get("current")
+        .or_else(|| q.get("page"))
+        .and_then(|s| s.parse::<usize>().ok());
+    let page_size = q
+        .get("page_size")
+        .or_else(|| q.get("pageSize"))
+        .and_then(|s| s.parse::<usize>().ok());
+    let slice = if let (Some(c), Some(ps)) = (current, page_size) {
+        let size = ps.clamp(1, 200);
+        let start = (c.max(1) - 1).saturating_mul(size).min(total);
+        let end = start.saturating_add(size).min(total);
+        &all[start..end]
+    } else {
+        let end = total.min(50);
+        &all[..end]
+    };
+    let data: Vec<Value> = slice
+        .iter()
+        .map(|l| {
+            json!({
+                "id": l.id,
+                "invite_user_id": l.invite_user_id,
+                "user_id": l.user_id,
+                "trade_no": l.trade_no,
+                "order_amount": l.order_amount,
+                "get_amount": l.get_amount,
+                "level": l.level,
+                "created_at": l.created_at.as_second(),
+                "updated_at": l.updated_at.as_second(),
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "data": data, "total": total })))
 }
 
 pub async fn loyalty_info(
@@ -1098,7 +1176,7 @@ pub async fn server_fetch(
         return Ok(Json(json!({ "data": [] })));
     }
     let nodes = protocols::available_nodes_for_user(auth.user.id, &sub).await?;
-    let data: Vec<Value> = nodes.iter().map(protocols::FullNode::to_admin_json).collect();
+    let data: Vec<Value> = nodes.iter().map(protocols::FullNode::to_user_json).collect();
     Ok(Json(json!({ "data": data })))
 }
 
@@ -1117,13 +1195,32 @@ pub async fn ticket_fetch(
             .order_by(TicketMessage::id.asc())
             .get()
             .await?;
+        let reply_status = msgs.last().map(|m| i32::from(m.user_id != auth.user.id)).unwrap_or(0);
+        let msg_json: Vec<Value> = msgs
+            .into_iter()
+            .map(|m| {
+                json!({
+                    "id": m.id,
+                    "ticket_id": m.ticket_id,
+                    "user_id": m.user_id,
+                    "is_me": m.user_id == auth.user.id,
+                    "message": m.message,
+                    "created_at": m.created_at.as_second(),
+                    "updated_at": m.updated_at.as_second(),
+                })
+            })
+            .collect();
         return Ok(Json(json!({
             "data": {
                 "id": ticket.id,
+                "user_id": ticket.user_id,
                 "subject": ticket.subject,
                 "level": ticket.level,
                 "status": i32::from(ticket.closed),
-                "message": msgs,
+                "reply_status": reply_status,
+                "created_at": ticket.created_at.as_second(),
+                "updated_at": ticket.updated_at.as_second(),
+                "message": msg_json,
             }
         })));
     }
@@ -1132,7 +1229,31 @@ pub async fn ticket_fetch(
         .order_by(Ticket::id.desc())
         .get()
         .await?;
-    Ok(Json(json!({ "data": list })))
+    let all_msgs = TicketMessage::query().order_by(TicketMessage::id.asc()).get().await?;
+    let mut last_sender: BTreeMap<u64, u64> = BTreeMap::new();
+    for m in all_msgs {
+        last_sender.insert(m.ticket_id, m.user_id);
+    }
+    let data: Vec<Value> = list
+        .into_iter()
+        .map(|t| {
+            let reply_status = last_sender
+                .get(&t.id)
+                .map(|&uid| i32::from(uid != auth.user.id))
+                .unwrap_or(0);
+            json!({
+                "id": t.id,
+                "user_id": t.user_id,
+                "subject": t.subject,
+                "level": t.level,
+                "status": i32::from(t.closed),
+                "reply_status": reply_status,
+                "created_at": t.created_at.as_second(),
+                "updated_at": t.updated_at.as_second(),
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "data": data })))
 }
 
 pub async fn ticket_save(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
@@ -1141,15 +1262,19 @@ pub async fn ticket_save(headers: HeaderMap, axum::Json(body): axum::Json<Value>
         .get("subject")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty() && s.len() <= 120)
+        .filter(|s| !s.is_empty() && s.chars().count() <= 120)
         .ok_or_else(|| laravel::abort_with(422, "موضوع تیکت الزامی است."))?;
     let message = body
         .get("message")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty() && s.len() <= 4000)
+        .filter(|s| !s.is_empty() && s.chars().count() <= 4000)
         .ok_or_else(|| laravel::abort_with(422, "متن پیام الزامی است."))?;
-    let level = body.get("level").and_then(Value::as_i64).unwrap_or(1).clamp(0, 2) as i32;
+    let level = body
+        .get("level")
+        .and_then(protocols::val_to_i64)
+        .unwrap_or(1)
+        .clamp(0, 2) as i32;
     let id = db::transaction(async |_| {
         if Ticket::query()
             .filter(Ticket::user_id.eq(auth.user.id) & Ticket::closed.eq(false))
@@ -1180,12 +1305,12 @@ pub async fn ticket_save(headers: HeaderMap, axum::Json(body): axum::Json<Value>
 
 pub async fn ticket_reply(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
     let auth = auth_api::authenticate(&headers, body.get("auth_data").and_then(Value::as_str)).await?;
-    let id = body.get("id").and_then(Value::as_u64).unwrap_or(0);
+    let id = body.get("id").and_then(protocols::val_to_u64).unwrap_or(0);
     let message = body
         .get("message")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty() && s.len() <= 4000)
+        .filter(|s| !s.is_empty() && s.chars().count() <= 4000)
         .ok_or_else(|| laravel::abort_with(422, "متن پیام الزامی است."))?;
     let ticket = Ticket::query()
         .filter(Ticket::id.eq(id) & Ticket::user_id.eq(auth.user.id))
@@ -1205,7 +1330,7 @@ pub async fn ticket_reply(headers: HeaderMap, axum::Json(body): axum::Json<Value
 
 pub async fn ticket_close(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
     let auth = auth_api::authenticate(&headers, body.get("auth_data").and_then(Value::as_str)).await?;
-    let id = body.get("id").and_then(Value::as_u64).unwrap_or(0);
+    let id = body.get("id").and_then(protocols::val_to_u64).unwrap_or(0);
     let mut ticket = Ticket::query()
         .filter(Ticket::id.eq(id) & Ticket::user_id.eq(auth.user.id))
         .first_or_fail()
@@ -1230,14 +1355,16 @@ pub async fn ticket_withdraw(headers: HeaderMap, axum::Json(body): axum::Json<Va
         .get("withdraw_method")
         .and_then(Value::as_str)
         .unwrap_or("کارت بانکی");
-    let account = body
-        .get("withdraw_account")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| laravel::abort_with(422, "شماره حساب یا کارت الزامی است."))?;
+    let account_owned = match body.get("withdraw_account") {
+        Some(Value::String(s)) => s.trim().to_owned(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    };
+    if account_owned.is_empty() {
+        return Err(laravel::abort_with(422, "شماره حساب یا کارت الزامی است."));
+    }
     let msg = format!(
-        "درخواست برداشت کمیسیون\nروش: {method}\nحساب: {account}\nمبلغ: {}",
+        "درخواست برداشت کمیسیون\nروش: {method}\nحساب: {account_owned}\nمبلغ: {}",
         auth.profile.commission_balance
     );
     let t = create!(Ticket {
@@ -1266,12 +1393,25 @@ pub async fn notice_fetch(
         .order_by(Notice::id.desc())
         .get()
         .await?;
-    let filtered: Vec<Notice> = rows
+    let filtered: Vec<Value> = rows
         .into_iter()
         .filter(|n| {
             n.target_email
                 .as_deref()
                 .is_none_or(|e| e.trim().is_empty() || e.eq_ignore_ascii_case(&auth.user.email))
+        })
+        .map(|n| {
+            let tags_val = serde_json::from_str::<Value>(&n.tags).unwrap_or_else(|_| json!([]));
+            json!({
+                "id": n.id,
+                "title": n.title,
+                "content": n.content,
+                "img_url": n.img_url,
+                "tags": tags_val,
+                "show": i32::from(n.show),
+                "created_at": n.created_at.as_second(),
+                "updated_at": n.updated_at.as_second(),
+            })
         })
         .collect();
     Ok(Json(json!({ "data": filtered })))
@@ -1283,17 +1423,33 @@ pub async fn knowledge_fetch(
 ) -> laravel::Result<Json<Value>> {
     let _auth = auth_api::authenticate(&headers, q_auth(&q)).await?;
     if let Some(id) = q.get("id").and_then(|s| s.parse::<u64>().ok()) {
-        let article = KnowledgeArticle::find_or_fail(id).await?;
-        return Ok(Json(json!({ "data": article })));
+        let a = KnowledgeArticle::find_or_fail(id).await?;
+        return Ok(Json(json!({
+            "data": {
+                "id": a.id,
+                "language": a.language,
+                "category": a.category,
+                "title": a.title,
+                "body": a.body,
+                "sort": a.sort,
+                "show": i32::from(a.show),
+                "created_at": a.created_at.as_second(),
+                "updated_at": a.updated_at.as_second(),
+            }
+        })));
     }
     let lang = q.get("language").map(String::as_str);
+    let keyword = q
+        .get("keyword")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
     let rows = KnowledgeArticle::query()
         .filter(KnowledgeArticle::show.eq(true))
         .order_by(KnowledgeArticle::sort.asc())
         .order_by(KnowledgeArticle::id.desc())
         .get()
         .await?;
-    let mut grouped: BTreeMap<String, Vec<KnowledgeArticle>> = BTreeMap::new();
+    let mut grouped: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     for a in rows {
         if let Some(l) = lang
             && !l.is_empty()
@@ -1301,7 +1457,24 @@ pub async fn knowledge_fetch(
         {
             continue;
         }
-        grouped.entry(a.category.clone()).or_default().push(a);
+        if let Some(ref kw) = keyword
+            && !a.title.to_ascii_lowercase().contains(kw)
+            && !a.body.to_ascii_lowercase().contains(kw)
+            && !a.category.to_ascii_lowercase().contains(kw)
+        {
+            continue;
+        }
+        grouped.entry(a.category.clone()).or_default().push(json!({
+            "id": a.id,
+            "language": a.language,
+            "category": a.category,
+            "title": a.title,
+            "body": a.body,
+            "sort": a.sort,
+            "show": i32::from(a.show),
+            "created_at": a.created_at.as_second(),
+            "updated_at": a.updated_at.as_second(),
+        }));
     }
     Ok(Json(json!({ "data": grouped })))
 }
@@ -1351,16 +1524,28 @@ pub async fn comm_stripe_pk(
     UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
 ) -> laravel::Result<Json<Value>> {
     let _auth = auth_api::authenticate(&headers, q_auth(&q)).await?;
-    let pk = if let Some(id) = q.get("id").and_then(|s| s.parse::<u64>().ok())
-        && let Some(pay) = Payment::find(id).await?
+    let pk = resolve_stripe_pk(q.get("id").and_then(|s| s.parse::<u64>().ok())).await?;
+    Ok(Json(json!({ "data": pk })))
+}
+
+pub async fn comm_stripe_pk_post(
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<Value>,
+) -> laravel::Result<Json<Value>> {
+    let _auth = auth_api::authenticate(&headers, body.get("auth_data").and_then(Value::as_str)).await?;
+    let pk = resolve_stripe_pk(body.get("id").and_then(protocols::val_to_u64)).await?;
+    Ok(Json(json!({ "data": pk })))
+}
+
+async fn resolve_stripe_pk(id: Option<u64>) -> laravel::Result<String> {
+    if let Some(pid) = id
+        && let Some(pay) = Payment::find(pid).await?
         && let Ok(cfg) = serde_json::from_str::<Value>(&pay.config_json)
         && let Some(s) = cfg.get("stripe_pk_live").and_then(Value::as_str)
     {
-        s.to_owned()
-    } else {
-        settings::get_or("stripe_pk_live", "").await?
-    };
-    Ok(Json(json!({ "data": pk })))
+        return Ok(s.to_owned());
+    }
+    settings::get_or("stripe_pk_live", "").await
 }
 
 pub async fn tutorial_fetch(
@@ -1368,6 +1553,27 @@ pub async fn tutorial_fetch(
     UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
 ) -> laravel::Result<Json<Value>> {
     let _auth = auth_api::authenticate(&headers, q_auth(&q)).await?;
+    if let Some(id) = q.get("id").and_then(|s| s.parse::<u64>().ok()) {
+        let a = KnowledgeArticle::find_or_fail(id).await?;
+        if !a.show {
+            return Err(laravel::abort(404));
+        }
+        return Ok(Json(json!({
+            "data": {
+                "id": a.id,
+                "category_id": 0,
+                "category": a.category,
+                "language": a.language,
+                "title": a.title,
+                "body": a.body,
+                "steps": a.body,
+                "sort": a.sort,
+                "show": i32::from(a.show),
+                "created_at": a.created_at.as_second(),
+                "updated_at": a.updated_at.as_second(),
+            }
+        })));
+    }
     let lang = q.get("language").map(String::as_str);
     let rows = KnowledgeArticle::query()
         .filter(KnowledgeArticle::show.eq(true))
@@ -1386,12 +1592,18 @@ pub async fn tutorial_fetch(
                 "language": a.language,
                 "title": a.title,
                 "body": a.body,
+                "steps": a.body,
                 "sort": a.sort,
-                "show": a.show,
+                "show": i32::from(a.show),
                 "created_at": a.created_at.as_second(),
                 "updated_at": a.updated_at.as_second(),
             })
         })
         .collect();
-    Ok(Json(json!({ "data": out })))
+    Ok(Json(json!({
+        "data": {
+            "tutorials": out,
+            "safe_area_var": "",
+        }
+    })))
 }
