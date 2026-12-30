@@ -1,0 +1,10 @@
+[Unit]
+Description=Update Irboard on aaPanel for %i
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/irboard-update --apply %i
+TimeoutStartSec=infinity
+Nice=10

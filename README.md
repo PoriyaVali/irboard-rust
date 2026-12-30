@@ -112,6 +112,10 @@ cargo run --locked -- irboard:import irboard-export.json
 | **Logging** | `stderr,daily` (JSON) | `LOG_CHANNEL=stderr,daily`، `LOG_LEVEL=info,laravel::request=debug`، `LOG_FORMAT=json`، `LOG_DAILY_DAYS=14` و ممیزی SQLite در `audit_logs` |
 | **Web Server** | Nginx | پروکسی معکوس HTTPS/HTTP2 (`deploy/nginx/irboard.conf` و `deploy/nginx/irboard-docker.conf`) با `keepalive 64`، هدر `X-Request-Id`، سرو مستقیم `/build/` و عدم بافرینگ اشتراک/موسیقی |
 
+### به‌روزرسانی روی aaPanel
+
+[راهنمای آپدیت دستی و زمان‌بندی‌شده](deploy/update-aapanel.md) برای نصب‌های دارای پوشهٔ `.git`، با ساخت جداگانه، پشتیبان‌گیری SQLite و بررسی سلامت سرویس‌ها.
+
 ### استقرار روی سرور لینوکس (Ubuntu / Debian با Nginx + Redis + systemd)
 
 ```bash
