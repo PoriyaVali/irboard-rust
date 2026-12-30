@@ -1,0 +1,10 @@
+[Unit]
+Description=Check GitHub main and update Irboard for %i
+
+[Timer]
+OnCalendar=*-*-* 03:30:00 UTC
+RandomizedDelaySec=5min
+Persistent=false
+
+[Install]
+WantedBy=timers.target
