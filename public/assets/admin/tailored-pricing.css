@@ -1,0 +1,38 @@
+/* Native Umi/Ant Design supplies the panel, table, buttons and form controls.
+ * These scoped rules cover pricing-specific layout and SVG figures only. */
+.dtp-panel { min-width: 0; }
+.dtp-panel .block-content { min-width: 0; }
+.dtp-panel .form-text { display: block; line-height: 1.8; }
+.dtp-panel .dtp-section-title { margin: 24px 0 12px; }
+.dtp-toolbar, .dtp-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin: 16px 0; }
+.dtp-dirty, .dtp-excluded { color: #92541d; font-size: 13px; }
+.dtp-choice { display: inline-flex; align-items: center; gap: 8px; }
+.dtp-choice label { margin: 0; cursor: pointer; }
+.dtp-plan { background: #fafafa; }
+.dtp-numeric { display: inline-block; direction: ltr; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.dtp-panel .ant-table td, .dtp-panel .ant-table th { text-align: start; overflow-wrap: anywhere; }
+.dtp-model { margin-top: 24px; padding-top: 20px; border-top: 1px solid #e8e8e8; }
+.dtp-model-state { margin-top: 12px; }
+.dtp-formula { display: block; margin: 8px 0; padding: 14px; background: #f5f5f5; overflow: auto; font-size: 14px; }
+.dtp-stats { display: grid; grid-template-columns: minmax(180px, 1fr) 1fr; gap: 8px 16px; margin: 16px 0; }
+.dtp-stats dt { font-weight: normal; }
+.dtp-stats dd { margin: 0; font-weight: bold; }
+.dtp-controls { margin-top: 20px; }
+.dtp-range { width: 100%; margin-top: 12px; direction: ltr; accent-color: #1890ff; }
+.dtp-price { padding: 12px 16px; background: #f6ffed; border: 1px solid #b7eb8f; text-align: center; font-weight: bold; direction: ltr; overflow-wrap: anywhere; }
+.dtp-curves { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 450px), 1fr)); gap: 16px; margin: 18px 0; }
+.dtp-curves figure { margin: 0; min-width: 0; padding: 12px; border: 1px solid #e8e8e8; }
+.dtp-curves figcaption { font-size: 13px; font-weight: bold; margin-bottom: 8px; }
+.dtp-chart { display: block; width: 100%; font: 12px Tahoma, Arial, sans-serif; fill: #595959; }
+.dtp-chart .dtp-grid { stroke: #e8e8e8; stroke-width: 1; }
+.dtp-chart .dtp-line { fill: none; stroke: #1890ff; stroke-width: 3; }
+.dtp-chart .dtp-reference { fill: #d57b20; stroke: #fff; stroke-width: 1.5; }
+.dtp-chart .dtp-selected { fill: #0d8a73; stroke: #fff; stroke-width: 2; }
+.dtp-errors { color: #a8071a; padding-inline-start: 24px; }
+.dtp-selected-list { padding-inline-start: 24px; }
+.dtp-selected-list li { padding: 5px 0; overflow-wrap: anywhere; }
+.dtp-selected-list .ant-btn { margin-inline-start: 12px; }
+@media (max-width: 600px) {
+    .dtp-stats { grid-template-columns: 1fr; gap: 3px; }
+    .dtp-stats dd { margin-bottom: 8px; }
+}

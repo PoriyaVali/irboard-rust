@@ -13,11 +13,13 @@ export GIT_CONFIG_GLOBAL=/dev/null
 git init -q -b main "$root/origin"
 cd "$root/origin"
 printf '.env\n/target\n/public/build\n*.sqlite*\n' > .gitignore
-mkdir -p resources/rules resources/views database/schema
+mkdir -p resources/rules resources/views database/schema public/assets/admin public/theme/default
 echo old > version
 echo old-rule > resources/rules/clash.yaml
 echo old-view > resources/views/app.html
 echo old-schema > database/schema/sqlite.sql
+echo old-admin-umi > public/assets/admin/umi.js
+echo old-user-umi > public/theme/default/config.json
 git add .
 git commit -qm old
 previous=$(git rev-parse HEAD)
@@ -25,6 +27,8 @@ echo new > version
 echo new-rule > resources/rules/clash.yaml
 echo new-view > resources/views/app.html
 echo new-schema > database/schema/sqlite.sql
+echo new-admin-umi > public/assets/admin/umi.js
+echo new-user-umi > public/theme/default/config.json
 git commit -qam new
 next=$(git rev-parse HEAD)
 
@@ -141,7 +145,7 @@ for scenario in artifact_check artifact_success artifact_migration_error; do
     node_root=$home/node
     backups=$home/backups
     log=$home/actions
-    mkdir -p "$node_root/v26/bin" "$site/database/schema" "$site/public/build" "$site/target/release" "$site/resources/rules" "$site/resources/views"
+    mkdir -p "$node_root/v26/bin" "$site/database/schema" "$site/public/build" "$site/public/assets/admin" "$site/public/theme/default" "$site/target/release" "$site/resources/rules" "$site/resources/views"
     ln -s /bin/true "$node_root/v26/bin/node"
     cd "$site"
     printf 'APP_URL=https://panel.example.com\nDATABASE_URL=sqlite://database/irboard.sqlite?mode=rwc\nAPP_KEY=keep\n' > .env
@@ -149,6 +153,8 @@ for scenario in artifact_check artifact_success artifact_migration_error; do
     printf '%s\n' "$previous" > "$rev_file"
     chmod 644 "$rev_file"
     echo old > public/build/manifest.json
+    echo old-admin-umi > public/assets/admin/umi.js
+    echo old-user-umi > public/theme/default/config.json
     echo old > "$bin"
     echo old-rule > resources/rules/clash.yaml
     echo old-view > resources/views/app.html
@@ -175,6 +181,7 @@ for scenario in artifact_check artifact_success artifact_migration_error; do
     if [[ $scenario == artifact_success ]]; then
         [[ $(cat "$log") == $'stop\nstart' ]]
         [[ $(cat "$rev_file") == "$next" && $(cat public/build/manifest.json) == new ]]
+        [[ $(cat public/assets/admin/umi.js) == new-admin-umi && $(cat public/theme/default/config.json) == new-user-umi ]]
         [[ $(cat resources/rules/clash.yaml) == new-rule && $(cat resources/views/app.html) == new-view ]]
         [[ $(cat database/schema/sqlite.sql) == new-schema ]]
         cmp "$bin" "$root/candidate"
@@ -183,6 +190,7 @@ for scenario in artifact_check artifact_success artifact_migration_error; do
     elif [[ $scenario == artifact_migration_error ]]; then
         [[ $(cat "$log") == $'stop\nstart' ]]
         [[ $(cat "$rev_file") == "$previous" && $(cat public/build/manifest.json) == old ]]
+        [[ $(cat public/assets/admin/umi.js) == old-admin-umi && $(cat public/theme/default/config.json) == old-user-umi ]]
         [[ $(cat resources/rules/clash.yaml) == old-rule && $(cat resources/views/app.html) == old-view ]]
         [[ $(cat database/schema/sqlite.sql) == old-schema ]]
         [[ $(cat "$bin") == old ]]
@@ -190,6 +198,7 @@ for scenario in artifact_check artifact_success artifact_migration_error; do
     else
         [[ ! -e $log ]]
         [[ $(cat "$rev_file") == "$previous" && $(cat public/build/manifest.json) == old ]]
+        [[ $(cat public/assets/admin/umi.js) == old-admin-umi && $(cat public/theme/default/config.json) == old-user-umi ]]
         cmp "$db" "$home/original"
     fi
     grep -qx 'APP_KEY=keep' .env

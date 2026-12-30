@@ -1,7 +1,7 @@
 use laravel::foundation::ApplicationBuilder;
 use laravel::{Application, inertia, model};
 
-use crate::http::middleware::{AuditLogMiddleware, HandleInertiaRequests, SecurePathRewrite};
+use crate::http::middleware::{ApiCompatMiddleware, AuditLogMiddleware, HandleInertiaRequests, SecurePathRewrite};
 use crate::models::User;
 use crate::routes;
 
@@ -35,10 +35,10 @@ pub fn configure() -> ApplicationBuilder {
                 "X-Forwarded-Host",
                 "X-Forwarded-Port",
             ]);
-            // Prepend inserts at index 0, so prepend AuditLogMiddleware first and SecurePathRewrite second
-            // to ensure SecurePathRewrite executes before AuditLogMiddleware.
+            // Prepend inserts at index 0: ApiCompatMiddleware -> SecurePathRewrite -> AuditLogMiddleware.
             middleware.prepend(AuditLogMiddleware);
             middleware.prepend(SecurePathRewrite);
+            middleware.prepend(ApiCompatMiddleware);
             middleware.web(|web| {
                 web.append(inertia::middleware(HandleInertiaRequests));
             });

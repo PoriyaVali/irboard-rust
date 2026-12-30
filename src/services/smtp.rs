@@ -155,6 +155,7 @@ async fn send_session<S: AsyncRead + AsyncWrite + Unpin>(
     to: &str,
     subject: &str,
     body: &str,
+    html_body: Option<&str>,
     ehlo_done: bool,
 ) -> Result<(), String> {
     let mut reader = BufReader::new(stream);
@@ -212,20 +213,46 @@ async fn send_session<S: AsyncRead + AsyncWrite + Unpin>(
     let date = Timestamp::now().to_string();
     let msg_id = format!("<{}@{}>", uuid::Uuid::new_v4().simple(), ehlo_name);
     let subject_header = encode_header_utf8(subject);
-    let encoded_body = wrap_base64(body.as_bytes());
+    let encoded_text = wrap_base64(body.as_bytes());
 
-    let message = format!(
-        "From: {from_header}\r\n\
-         To: <{to}>\r\n\
-         Subject: {subject_header}\r\n\
-         Date: {date}\r\n\
-         Message-ID: {msg_id}\r\n\
-         MIME-Version: 1.0\r\n\
-         Content-Type: text/plain; charset=UTF-8\r\n\
-         Content-Transfer-Encoding: base64\r\n\
-         \r\n\
-         {encoded_body}\r\n.\r\n"
-    );
+    let message = if let Some(html) = html_body {
+        let boundary = format!("irboard-{}", uuid::Uuid::new_v4().simple());
+        let encoded_html = wrap_base64(html.as_bytes());
+        format!(
+            "From: {from_header}\r\n\
+             To: <{to}>\r\n\
+             Subject: {subject_header}\r\n\
+             Date: {date}\r\n\
+             Message-ID: {msg_id}\r\n\
+             MIME-Version: 1.0\r\n\
+             Content-Type: multipart/alternative; boundary=\"{boundary}\"\r\n\
+             \r\n\
+             --{boundary}\r\n\
+             Content-Type: text/plain; charset=UTF-8\r\n\
+             Content-Transfer-Encoding: base64\r\n\
+             \r\n\
+             {encoded_text}\r\n\
+             --{boundary}\r\n\
+             Content-Type: text/html; charset=UTF-8\r\n\
+             Content-Transfer-Encoding: base64\r\n\
+             \r\n\
+             {encoded_html}\r\n\
+             --{boundary}--\r\n.\r\n"
+        )
+    } else {
+        format!(
+            "From: {from_header}\r\n\
+             To: <{to}>\r\n\
+             Subject: {subject_header}\r\n\
+             Date: {date}\r\n\
+             Message-ID: {msg_id}\r\n\
+             MIME-Version: 1.0\r\n\
+             Content-Type: text/plain; charset=UTF-8\r\n\
+             Content-Transfer-Encoding: base64\r\n\
+             \r\n\
+             {encoded_text}\r\n.\r\n"
+        )
+    };
 
     timeout(IO_TIMEOUT, async {
         reader.get_mut().write_all(message.as_bytes()).await?;
@@ -257,6 +284,17 @@ async fn auth_login<S: AsyncRead + AsyncWrite + Unpin>(
 
 /// Send a UTF-8 plain-text email directly over SMTP with optional implicit TLS or STARTTLS.
 pub async fn send_mail(cfg: &SmtpConfig, to: &str, subject: &str, body: &str) -> Result<(), String> {
+    send_mail_html(cfg, to, subject, body, None).await
+}
+
+/// Send a UTF-8 email directly over SMTP, emitting `multipart/alternative` when `html_body` is provided.
+pub async fn send_mail_html(
+    cfg: &SmtpConfig,
+    to: &str,
+    subject: &str,
+    body: &str,
+    html_body: Option<&str>,
+) -> Result<(), String> {
     let host = cfg.host.trim();
     let to = to.trim();
     let from = cfg.from_address.trim();
@@ -290,7 +328,7 @@ pub async fn send_mail(cfg: &SmtpConfig, to: &str, subject: &str, body: &str) ->
     let _ = tcp.set_nodelay(true);
 
     match clean_cfg.mode() {
-        Encryption::Plain => send_session(tcp, &clean_cfg, to, subject, body, false).await,
+        Encryption::Plain => send_session(tcp, &clean_cfg, to, subject, body, html_body, false).await,
         Encryption::ImplicitTls => {
             let connector = build_tls_connector()?;
             let server_name =
@@ -299,7 +337,7 @@ pub async fn send_mail(cfg: &SmtpConfig, to: &str, subject: &str, body: &str) ->
                 .await
                 .map_err(|_| "smtp: TLS handshake timed out".to_owned())?
                 .map_err(|e| format!("smtp: TLS handshake failed: {e}"))?;
-            send_session(tls, &clean_cfg, to, subject, body, false).await
+            send_session(tls, &clean_cfg, to, subject, body, html_body, false).await
         }
         Encryption::StartTls => {
             let mut reader = BufReader::new(tcp);
@@ -317,7 +355,7 @@ pub async fn send_mail(cfg: &SmtpConfig, to: &str, subject: &str, body: &str) ->
                 .await
                 .map_err(|_| "smtp: STARTTLS handshake timed out".to_owned())?
                 .map_err(|e| format!("smtp: STARTTLS handshake failed: {e}"))?;
-            send_session(tls, &clean_cfg, to, subject, body, true).await
+            send_session(tls, &clean_cfg, to, subject, body, html_body, true).await
         }
     }
 }

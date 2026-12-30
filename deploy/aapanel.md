@@ -21,7 +21,7 @@ bash scripts/setup_aapanel.sh --install panel.example.com
 
 نصاب بسته‌های ساخت را نصب می‌کند، کاربر اختصاصی `irboard` را می‌سازد، ابزارهای Rust را با rustup آماده می‌کند و ساخت را در مسیر موقت خانهٔ کاربر (`~irboard/build.*`) انجام می‌دهد. سپس فقط فایل‌های اجرایی مورد نیاز (`public`، `storage`، `resources/rules`، `resources/views`، `database/schema` و باینری `target/release/irboard-rust`) همراه با شناسهٔ نسخه در فایل `.irboard-revision` (دسترسی `0644`) به پوشهٔ سایت منتقل می‌شوند تا اسکریپت [به‌روزرسانی aaPanel](update-aapanel.md) بدون نیاز به پوشهٔ `.git` در ریشهٔ وب بتواند برنامه را به‌صورت مستقیم آپدیت کند.
 
-نصاب فایل تولیدی `.env` و کلید برنامه را می‌سازد، مهاجرت‌های SQLite را با `migrate --force` اجرا می‌کند و سه سرویس `irboard-web`، `irboard-queue` و `irboard-schedule` را فعال می‌کند. پیکربندی Nginx (`deploy/nginx/aapanel.conf`) شامل مسدودسازی فایل‌های مخفی (به‌جز `/.well-known`)، کش بلندمدت `immutable` برای `/build/`، غیرفعال‌سازی بافرینگ برای `/api/v1/client/subscribe` و `/music/t/`، هدر `X-Request-Id`، زنجیرهٔ `X-Forwarded-For` و محدودیت آپلود `128M` است.
+نصاب فایل تولیدی `.env` و کلید برنامه را می‌سازد، مهاجرت‌های SQLite را با `migrate --force` اجرا می‌کند و سه سرویس `irboard-web`، `irboard-queue` و `irboard-schedule` را فعال می‌کند. پیکربندی Nginx (`deploy/nginx/aapanel.conf`) شامل مسدودسازی فایل‌های مخفی (به‌جز `/.well-known`)، کش بلندمدت `immutable` برای `/build/`، سرو مستقیم فایل‌های Umi در `/assets/`، `/theme/`، `/fonts/` و `/store/` (همراه با alias برای `/assets/admin/umi-fa.js`)، غیرفعال‌سازی بافرینگ برای `/api/v1/client/subscribe` و `/music/t/`، هدر `X-Request-Id`، زنجیرهٔ `X-Forwarded-For` و محدودیت آپلود `128M` است.
 
 ## بررسی و مدیریت
 

@@ -82,6 +82,7 @@ pub fn routes(route: &mut Router) {
     route.get("/v1/user/reserved-plans", api_user::reserved_plans);
     route.get("/v1/user/wallet/history", api_user::wallet_history);
     route.get("/v1/user/comm/config", api_user::comm_config);
+    route.get("/v1/user/comm/getStripePublicKey", api_user::comm_stripe_pk);
     route.get("/v1/user/stat/getTrafficLog", api_user::traffic_log);
     route.get("/v1/user/stat/getDeviceLog", api_user::device_log);
 
@@ -142,6 +143,7 @@ pub fn routes(route: &mut Router) {
     route.post("/v1/user/ticket/withdraw", api_user::ticket_withdraw);
     route.get("/v1/user/notice/fetch", api_user::notice_fetch);
     route.get("/v1/user/knowledge/fetch", api_user::knowledge_fetch);
+    route.get("/v1/user/tutorial/fetch", api_user::tutorial_fetch);
     route.get("/v1/user/knowledge/getCategory", api_user::knowledge_categories);
     route.get("/v1/user/telegram/getBotInfo", api_user::telegram_bot_info);
     route.post("/v1/user/telegram/link", api_user::telegram_link);
@@ -185,6 +187,8 @@ pub fn routes(route: &mut Router) {
     route.post("/v1/admin/botSetting/save", api_admin::bot_setting_save);
     route.get("/v1/admin/smartbot/get", api_admin::smartbot_get);
     route.post("/v1/admin/smartbot/save", api_admin::smartbot_save);
+    route.get("/v1/admin/server-config/status", api_admin::server_config_status);
+    route.post("/v1/admin/server-config/apply", api_admin::server_config_apply);
     route.get("/v1/admin/exchange-rate/current", api_admin::exchange_rate_current);
     route.post("/v1/admin/exchange-rate/refresh", api_admin::exchange_rate_refresh);
 
@@ -211,6 +215,7 @@ pub fn routes(route: &mut Router) {
     route.post("/v1/admin/server/{proto}/{action}", api_admin::server_proto_action);
     route.get("/v1/admin/tunnel/status", api_admin::tunnel_status);
     route.post("/v1/admin/tunnel/register", api_admin::tunnel_register);
+    route.post("/v1/admin/tunnel/save", api_admin::tunnel_register);
     route.post("/v1/admin/tunnel/toggle", api_admin::tunnel_toggle);
     route.post("/v1/admin/tunnel/unregister", api_admin::tunnel_unregister);
 
@@ -301,6 +306,9 @@ pub fn routes(route: &mut Router) {
     route.post("/v1/admin/appstore/save-app", api_admin::appstore_save_app);
     route.post("/v1/admin/appstore/delete-app", api_admin::appstore_delete_app);
     route.post("/v1/admin/appstore/probe-url", api_admin::appstore_probe_url);
+    route
+        .post("/v1/admin/appstore/upload-app", api_admin::appstore_upload_app)
+        .middleware(LimitBody::bytes(128 * 1024 * 1024));
     route.post("/v1/admin/appstore/save-banner", api_admin::appstore_save_banner);
     route.post("/v1/admin/appstore/delete-banner", api_admin::appstore_delete_banner);
     route.get("/v1/admin/music/fetch", api_admin::music_admin_fetch);

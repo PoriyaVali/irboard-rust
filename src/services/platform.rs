@@ -2530,3 +2530,145 @@ pub async fn drop_user(admin_id: u64, target_id: u64) -> laravel::Result<()> {
     tracing::warn!(target: "irboard::security", admin_id, target_id, "user permanently deleted");
     Ok(())
 }
+
+/// Find (and optionally delete when `apply` is true) non-admin users whose subscription expired
+/// more than `days` ago.
+pub async fn clear_inactive_users(days: i64, apply: bool) -> laravel::Result<Value> {
+    let window = days.max(1);
+    let cutoff = laravel::now().timestamp().as_second() - window * 86_400;
+    let admins: std::collections::BTreeSet<u64> = Administrator::query()
+        .get()
+        .await?
+        .into_iter()
+        .map(|a| a.user_id)
+        .collect();
+    let subs = Subscription::query()
+        .filter(Subscription::expires.gt(0_i64) & Subscription::expires.lt(cutoff))
+        .get()
+        .await?;
+    let mut eligible = Vec::new();
+    for s in subs {
+        if admins.contains(&s.user_id) {
+            continue;
+        }
+        eligible.push(s.user_id);
+    }
+    let mut deleted = 0usize;
+    if apply {
+        for uid in &eligible {
+            if drop_user(0, *uid).await.is_ok() {
+                deleted += 1;
+            }
+        }
+    }
+    Ok(json!({
+        "days": window,
+        "apply": apply,
+        "eligible": eligible.len(),
+        "deleted": deleted,
+    }))
+}
+
+/// Reset a user's traffic counters and/or access token/UUID.
+pub async fn reset_user_account(email: &str, reset_traffic: bool, reset_secret: bool) -> laravel::Result<Value> {
+    let normalized = email.trim().to_ascii_lowercase();
+    let user = User::first_where(User::email.eq(&normalized))
+        .await?
+        .ok_or_else(|| laravel::abort_with(404, "کاربر یافت نشد."))?;
+    let mut traffic_reset = false;
+    let mut secret_reset = false;
+    if reset_traffic && let Some(mut sub) = Subscription::first_where(Subscription::user_id.eq(user.id)).await? {
+        update!(sub {
+            used_bytes: 0_i64,
+            uploaded: 0_i64,
+        })
+        .await?;
+        traffic_reset = true;
+    }
+    if reset_secret {
+        access::issue(user.id, true).await?;
+        secret_reset = true;
+    }
+    Ok(json!({
+        "user_id": user.id,
+        "email": user.email,
+        "traffic_reset": traffic_reset,
+        "secret_reset": secret_reset,
+    }))
+}
+
+/// Summarize auto-renewal health across opted-in users.
+pub async fn renewal_health_report() -> laravel::Result<Value> {
+    let now = laravel::now().timestamp().as_second();
+    let profiles = UserProfile::query()
+        .filter(UserProfile::auto_renewal.eq(true) & UserProfile::banned.eq(false))
+        .get()
+        .await?;
+    let mut due_soon = 0usize;
+    let mut low_balance = 0usize;
+    for prof in &profiles {
+        let Some(sub) = Subscription::first_where(Subscription::user_id.eq(prof.user_id)).await? else {
+            continue;
+        };
+        let low_quota = sub.quota_bytes - sub.used_bytes < 200 * 1_048_576;
+        let near_expiry = sub.expires <= now + 86_400 && sub.expires >= now - 7 * 86_400;
+        if low_quota || near_expiry {
+            due_soon += 1;
+            if let Some(plan) = Plan::find(sub.plan_id).await?
+                && billing::balance(prof.user_id).await? < plan.price
+            {
+                low_balance += 1;
+            }
+        }
+    }
+    Ok(json!({
+        "opted_in": profiles.len(),
+        "due_soon": due_soon,
+        "insufficient_balance": low_balance,
+        "healthy": low_balance == 0,
+    }))
+}
+
+/// Snapshot current per-user active device counts into `stat_user_devices` for today (UTC).
+pub async fn sample_user_devices() -> laravel::Result<Value> {
+    use crate::models::StatUserDevice;
+    let now = laravel::now().timestamp().as_second();
+    let day = now - now.rem_euclid(86_400);
+    let profiles = UserProfile::query()
+        .filter(UserProfile::device_count.gt(0_i32))
+        .get()
+        .await?;
+    let mut sampled = 0usize;
+    for prof in profiles {
+        let count = prof.device_count.max(0);
+        if let Some(mut row) = StatUserDevice::query()
+            .filter(StatUserDevice::user_id.eq(prof.user_id) & StatUserDevice::day.eq(day))
+            .first()
+            .await?
+        {
+            let next_peak = row.peak.max(count);
+            let next_samples = row.samples.saturating_add(1);
+            let next_total = row.total_count.saturating_add(i64::from(count));
+            update!(row {
+                peak: next_peak,
+                samples: next_samples,
+                total_count: next_total,
+            })
+            .await?;
+        } else {
+            create!(StatUserDevice {
+                user_id: prof.user_id,
+                day,
+                peak: count,
+                samples: 1_i32,
+                total_count: i64::from(count),
+            })
+            .await?;
+        }
+        sampled += 1;
+    }
+    Ok(json!({
+        "day": day,
+        "sampled_users": sampled,
+    }))
+}

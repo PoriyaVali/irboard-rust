@@ -397,7 +397,11 @@ pub async fn admin_show(
     user: Authenticated<User>,
     UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
 ) -> laravel::Result<Page> {
-    require_web_admin(user.id).await?;
+    render_admin_page(user.id, q).await
+}
+
+pub async fn render_admin_page(user_id: u64, q: BTreeMap<String, String>) -> laravel::Result<Page> {
+    require_web_admin(user_id).await?;
     let active_tab = q.get("tab").cloned().unwrap_or_else(|| "overview".to_owned());
     let overview = platform::stat_overview().await?;
     let system_status = logging::queue_and_system_metrics().await?;

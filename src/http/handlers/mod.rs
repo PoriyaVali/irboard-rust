@@ -7,4 +7,5 @@ pub mod dashboard;
 pub mod node;
 pub mod shop;
 pub mod tickets;
+pub mod umi;
 pub mod web_pages;

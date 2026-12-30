@@ -19,6 +19,19 @@ fn q_auth(q: &BTreeMap<String, String>) -> Option<&str> {
     q.get("auth_data").map(String::as_str)
 }
 
+fn j_bool(v: &Value) -> Option<bool> {
+    match v {
+        Value::Bool(b) => Some(*b),
+        Value::Number(n) => n.as_i64().map(|i| i != 0).or_else(|| n.as_f64().map(|f| f != 0.0)),
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Some(true),
+            "0" | "false" | "no" | "off" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 pub async fn info(headers: HeaderMap, UrlQuery(q): UrlQuery<BTreeMap<String, String>>) -> laravel::Result<Json<Value>> {
     let auth = auth_api::authenticate(&headers, q_auth(&q)).await?;
     let bal = billing::balance(auth.user.id).await?;
@@ -437,7 +450,7 @@ pub async fn plan_custom_quote(
     let volume = body.get("volume_gb").and_then(Value::as_i64).unwrap_or(0);
     let days = body.get("duration_days").and_then(Value::as_i64).unwrap_or(0) as i32;
     let coupon = body.get("coupon_code").and_then(Value::as_str);
-    let is_gift = body.get("is_gift").and_then(Value::as_bool).unwrap_or(false);
+    let is_gift = body.get("is_gift").and_then(j_bool).unwrap_or(false);
     let q = commerce::custom_plan_quote(auth.user.id, volume, days, coupon, is_gift).await?;
     Ok(Json(json!({ "data": q })))
 }
@@ -450,7 +463,7 @@ pub async fn order_save(headers: HeaderMap, axum::Json(body): axum::Json<Value>)
     let period = body.get("period").and_then(Value::as_str).unwrap_or("month_price");
     let coupon = body.get("coupon_code").and_then(Value::as_str);
     let deposit_amount = body.get("deposit_amount").and_then(Value::as_i64);
-    let is_gift = body.get("is_gift").and_then(Value::as_bool).unwrap_or(false);
+    let is_gift = body.get("is_gift").and_then(j_bool).unwrap_or(false);
     let source = body.get("source").and_then(Value::as_str).unwrap_or("api");
     let (_order, extra) =
         commerce::create_api_order(auth.user.id, plan_id, period, coupon, deposit_amount, is_gift, source).await?;
@@ -474,8 +487,8 @@ pub async fn order_save_custom(
         .get("quote_token")
         .and_then(Value::as_str)
         .ok_or_else(|| laravel::abort_with(422, "توکن قیمت‌گذاری الزامی است."))?;
-    let use_wallet = body.get("use_wallet").and_then(Value::as_bool).unwrap_or(false);
-    let is_gift = body.get("is_gift").and_then(Value::as_bool).unwrap_or(false);
+    let use_wallet = body.get("use_wallet").and_then(j_bool).unwrap_or(false);
+    let is_gift = body.get("is_gift").and_then(j_bool).unwrap_or(false);
     let source = body.get("source").and_then(Value::as_str).unwrap_or("api");
     let (_order, extra) = commerce::create_custom_order(auth.user.id, token, use_wallet, is_gift, source).await?;
     Ok(Json(json!({ "data": extra.trade_no })))
@@ -505,7 +518,7 @@ pub async fn order_checkout(headers: HeaderMap, axum::Json(body): axum::Json<Val
     if order.status == "paid" {
         return Ok(Json(json!({ "type": -1, "data": true })));
     }
-    let use_wallet = body.get("use_wallet").and_then(Value::as_bool).unwrap_or(false);
+    let use_wallet = body.get("use_wallet").and_then(j_bool).unwrap_or(false);
     let method_id = body.get("method").and_then(Value::as_u64);
     if order.amount == 0
         || ((use_wallet || method_id.is_none()) && billing::balance(auth.user.id).await? >= order.amount)
@@ -1331,4 +1344,54 @@ pub async fn telegram_link(headers: HeaderMap) -> laravel::Result<Json<Value>> {
         Some(format!("https://t.me/{username}?start=bind_{code}"))
     };
     Ok(Json(json!({ "data": { "code": code, "link": link } })))
+}
+
+pub async fn comm_stripe_pk(
+    headers: HeaderMap,
+    UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
+) -> laravel::Result<Json<Value>> {
+    let _auth = auth_api::authenticate(&headers, q_auth(&q)).await?;
+    let pk = if let Some(id) = q.get("id").and_then(|s| s.parse::<u64>().ok())
+        && let Some(pay) = Payment::find(id).await?
+        && let Ok(cfg) = serde_json::from_str::<Value>(&pay.config_json)
+        && let Some(s) = cfg.get("stripe_pk_live").and_then(Value::as_str)
+    {
+        s.to_owned()
+    } else {
+        settings::get_or("stripe_pk_live", "").await?
+    };
+    Ok(Json(json!({ "data": pk })))
+}
+
+pub async fn tutorial_fetch(
+    headers: HeaderMap,
+    UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
+) -> laravel::Result<Json<Value>> {
+    let _auth = auth_api::authenticate(&headers, q_auth(&q)).await?;
+    let lang = q.get("language").map(String::as_str);
+    let rows = KnowledgeArticle::query()
+        .filter(KnowledgeArticle::show.eq(true))
+        .order_by(KnowledgeArticle::sort.asc())
+        .order_by(KnowledgeArticle::id.desc())
+        .get()
+        .await?;
+    let out: Vec<Value> = rows
+        .into_iter()
+        .filter(|a| lang.is_none_or(|l| l.is_empty() || a.language.eq_ignore_ascii_case(l)))
+        .map(|a| {
+            json!({
+                "id": a.id,
+                "category_id": 0,
+                "category": a.category,
+                "language": a.language,
+                "title": a.title,
+                "body": a.body,
+                "sort": a.sort,
+                "show": a.show,
+                "created_at": a.created_at.as_second(),
+                "updated_at": a.updated_at.as_second(),
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "data": out })))
 }

@@ -7,10 +7,10 @@
 ### ۱. احراز هویت، مسیر امن ادمین و هویت دستگاه
 - احراز هویت سشن وب (`/register`، `/login`، `/logout`) و API کامل Passport (`/api/v1/passport/auth/*`) با توکن JWT امضاشده (HS256) و مدیریت چنددستگاهی نشست‌ها (`getActiveSession`، `removeActiveSession`، `logout`).
 - **مسیر امن پویا و یکپارچه (`secure_path`)**: میان‌افزار سراسری `SecurePathRewrite` امکان تغییر هم‌زمان مسیر API ادمین (`/api/v1/{secure_path}/*`) و پنل وب مدیریت (`/{secure_path}[/*]`) در زمان اجرا با کش ۵دقیقه‌ای (باطل‌سازی آنی هنگام ذخیره) و مخفی‌سازی خودکار `/admin` و `/api/v1/admin/*` با پاسخ `404` را فراهم می‌کند.
-- تأیید ایمیل و بازیابی رمز عبور ۶رقمی (`sendEmailVerify`، `forget`) با محدودسازی نرخ خطا، ارسال مستقیم بومی SMTP/TLS (`src/services/smtp.rs` با پشتیبانی implicit TLS، `STARTTLS`، `AUTH PLAIN`/`LOGIN` و هدر/بدنهٔ UTF-8 Base64) و صف Redis (`SendMailJob`) به‌همراه ثبت `mail_logs`.
+- تأیید ایمیل و بازیابی رمز عبور ۶رقمی (`sendEmailVerify`، `forget`) با محدودسازی نرخ خطا، ارسال مستقیم بومی SMTP/TLS (`src/services/smtp.rs` با پشتیبانی implicit TLS، `STARTTLS`، `AUTH PLAIN`/`LOGIN` و هدر/بدنهٔ UTF-8 Base64)، **قالب‌های ایمیل HTML واکنش‌گرا و راست‌چین (`src/services/mail_templates.rs`: `default` و `classic` به‌صورت `multipart/alternative`)** و صف Redis (`SendMailJob`) به‌همراه ثبت `mail_logs`.
 - ورود سریع (`getQuickLoginUrl` / `token2Login`)، ورود با Google OAuth، ورود یکپارچه با تلگرام (HMAC SSO) و بازیابی ایمیل از توکن (`email-by-token`).
 - سرویس تشخیص هویت دستگاه (`X-Device-Ids` با فرمت `kind:sha256` و `X-Network`)، کشف دستگاه‌های مشترک میان چند حساب، مسدودسازی دسته‌ای و بازگردانی (`device-identity/shared|ban|revert|forget`).
-- پوشش کامل **۲۱۹/۲۱۹ مسیر API مدیریت** (`/v1/admin/*` از جمله `user/allDel`، `user/setInviteUser`، `music/track/probe|change`، `notice/update`، `stat/getRanking|getStatRecord` و `theme/getThemes|getThemeConfig|saveThemeConfig`).
+- **اتصال کامل رابط کاربری اصلی Umi آیاربرد (بخش کاربر و ادمین)** از طریق `ApiCompatMiddleware` (تبدیل `application/x-www-form-urlencoded` و آرایه‌های براکتی PHP به JSON، نرمال‌سازی `Accept: application/json` و بدنهٔ خالی POST)، پشتیبانی کامل `1`/`0` برای فیلدهای بولین، `server-config/status|apply`، `appstore/upload-app` (multipart)، `tunnel/save`، `user/comm/getStripePublicKey` و `user/tutorial/fetch` همراه با **پوشش ۲۱۹+/۲۱۹+ مسیر API مدیریت**.
 
 ### ۲. ۲۶ پروتکل سرور، UniProxy، ۲۲ فرمت اشتراک کلاینت و تانل Hedioum
 - پشتیبانی کامل از ۱۱ پروتکل هسته (`shadowsocks`, `vmess`, `vless`, `trojan`, `hysteria`, `hysteria2`, `tuic`, `anytls`, `v2node`, `mdns`, `trusttunnel`) و ۱۵ پروتکل بومی Mihomo (`ssr`, `socks5`, `http`, `snell`, `wireguard` شامل `amnezia-wg-option`, `shadowquic`, `gostrelay`, `ssh`, `mieru`, `sudoku`, `masque`, `openvpn`, `tailscale`, `zerotier`, `easytier`).
@@ -40,18 +40,20 @@
 - API رلهٔ آینهٔ ایران (`/api/v1/mirror/*`) با ساخت اسنپ‌شات (`mirror:build`) و خروجی صفحه‌بندی‌شده با کرسر (`X-Mirror-Secret`).
 - **سیستم لاگینگ و ممیزی یکپارچه**: کانال دوگانهٔ `stderr,daily` (JSON چرخان ۱۴روزه در `storage/logs/laravel.YYYY-MM-DD.log`)، میان‌افزار `AuditLogMiddleware` با پنهان‌سازی کلیدهای حساس (Redaction) و محدودیت ۶۴ کیلوبایت، لاگ ایمیل (`mail_logs`)، ضربان قلب زمان‌بند (`schedule:heartbeat`) و پاکسازی خودکار (`log:prune` / `reset:log`).
 
-## صفحات وب (Inertia + React)
+## صفحات وب (Umi اصلی + React Inertia)
 
 | مسیر | کاربرد |
 | --- | --- |
-| `/` و `/register` | ورود و ثبت‌نام فارسی |
+| `/` | پنل کاربری **Umi آیاربرد** (پیش‌فرض با `frontend_theme=default` و زبان پیش‌فرض `fa-IR`؛ با `frontend_theme=irboard` به صفحهٔ React/Inertia می‌رود) |
+| `/admin` (یا `/{secure_path}`) | پنل مدیریت **Umi آیاربرد** (ورود مستقیم با JWT؛ کاربران غیرمدیر وب `403` می‌گیرند؛ با `frontend_theme=irboard` به پنل React می‌رود) |
+| `/panel` و `/register` | ورود و ثبت‌نام مستقیم نسخهٔ React/Inertia فارسی |
+| `/admin/react` (یا `/{secure_path}/react`) | پنل مدیریت کل ۱۰تب ماژولار React/Inertia |
 | `/dashboard` و `/tickets/{id}` | پشتیبانی و گفتگوی تیکت‌ها (همراه با دسترسی نماینده به زیرمجموعه‌ها) |
 | `/shop` | اشتراک، کیف پول، لینک اتصال و نمودار مصرف |
 | `/store` | فروشگاه دیجیتال، اپ‌استور و کتابخانه موسیقی |
 | `/invites` | کدهای دعوت، پورسانت، کارت هدیه، وفاداری، افزونه‌ها و سفارش پلن سفارشی |
 | `/account` | تغییر رمز، تمدید خودکار، اتصال تلگرام، نشست‌های فعال، اشتراک‌های رزروشده، اطلاعیه‌ها و پایگاه دانش |
 | `/reseller` | پنل نمایندگی (برای نماینده و مدیر) |
-| `/admin` (یا `/{secure_path}`) | پنل مدیریت کل ۱۰تب ماژولار: نمای کلی و زیرساخت، کاربران و نمایندگان، پلن‌ها و سفارشی، نودها (۲۶ پروتکل) و گروه‌ها، مالی و سفارش و کارت‌به‌کارت، فروشگاه و اپ و موزیک، ایجنت هوشمند، محتوا و تیکت‌ها، لاگ‌ها و ممیزی، تنظیمات و امنیت |
 
 ## دستورهای خط فرمان (CLI)
 
@@ -66,9 +68,11 @@ cargo run --locked -- setting:set secure_path my-admin-path        # تغییر 
 cargo run --locked -- reserved:activate                            # فعال‌سازی اشتراک‌های رزروشده
 cargo run --locked -- orders:expire                                # لغو سفارش‌های منقضی‌شده
 cargo run --locked -- renewal:check                                # بررسی تمدید خودکار از کیف پول
+cargo run --locked -- renewal:health                               # پایش سلامت تمدید خودکار و موجودی کاربران
 cargo run --locked -- renewal:daily-report                         # گزارش روزانه تمدید خودکار به مدیران
 cargo run --locked -- check:commission                             # تسویه پورسانت‌های معوق سفارش‌های پرداخت‌شده
 cargo run --locked -- loyalty:backfill --user 1                    # پیش‌نمایش امتیاز وفاداری معوق (با --apply اعمال می‌شود)
+cargo run --locked -- device:sample                                # ثبت نمونه روزانه تعداد دستگاه کاربران
 cargo run --locked -- exchange:sync                                # همگام‌سازی نرخ دلار و قیمت پلن‌ها
 cargo run --locked -- payment:proxy-check                          # بررسی سلامت پروکسی پرداخت ایران
 cargo run --locked -- payment:check-pending                        # استعلام و تسویه تراکنش‌های معلق زیبال
@@ -86,6 +90,8 @@ cargo run --locked -- log:prune --log-days 30 --stat-days 60       # پاکسا�
 cargo run --locked -- schedule:heartbeat                           # ثبت ضربان سلامت زمان‌بند در کش
 cargo run --locked -- agent:run                                    # اجرای منابع عامل‌های هوش مصنوعی
 cargo run --locked -- user:reset-password user@example.org NewPass123
+cargo run --locked -- user:reset user@example.org --traffic --secret  # ریست ترافیک و/یا توکن اشتراک کاربر
+cargo run --locked -- user:clear --days 90                         # پیش‌نمایش حذف کاربران منقضی‌شده (با --apply حذف می‌شوند)
 cargo run --locked -- irboard:import dump.json --dry-run           # شبیه‌سازی مهاجرت از PHP
 cargo run --locked -- irboard:import dump.json                     # اجرای مهاجرت از نسخهٔ PHP
 cargo run --locked -- irboard:status                               # وضعیت کلی سامانه

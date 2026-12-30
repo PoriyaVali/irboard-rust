@@ -123,11 +123,14 @@ build() {
 }
 
 snapshot() {
-    local files=(.env "$bin" public/build "$db") suffix
+    local files=(.env "$bin" public/build "$db") suffix dir
     if [[ $install_mode == artifact ]]; then
         files+=("$rev_file")
         if [[ -d resources ]]; then files+=(resources); fi
         if [[ -d database/schema ]]; then files+=(database/schema); fi
+        for dir in public/assets public/theme public/fonts; do
+            if [[ -d $dir ]]; then files+=("$dir"); fi
+        done
     fi
     for suffix in -wal -shm -journal; do
         if [[ -e $db$suffix ]]; then files+=("$db$suffix"); fi
@@ -146,7 +149,7 @@ restore() {
     app rm -f -- "$db-wal" "$db-shm" "$db-journal" || return 1
     app rm -rf -- public/build || return 1
     if [[ $install_mode == artifact ]]; then
-        app rm -rf -- resources/rules resources/views database/schema || return 1
+        app rm -rf -- resources/rules resources/views database/schema public/assets public/theme public/fonts || return 1
     fi
     app tar -xf - < "$backup/runtime.tar" || return 1
     systemctl start "${services[@]}" || return 1
@@ -184,7 +187,8 @@ healthy() {
 }
 
 deploy_artifact_runtime() {
-    app mkdir -p resources database
+    local dir
+    app mkdir -p resources database public
     if [[ -d $stage/resources/rules ]]; then
         app rm -rf -- resources/rules
         app cp -a "$stage/resources/rules" resources/rules
@@ -197,6 +201,12 @@ deploy_artifact_runtime() {
         app rm -rf -- database/schema
         app cp -a "$stage/database/schema" database/schema
     fi
+    for dir in assets theme fonts; do
+        if [[ -d $stage/public/$dir ]]; then
+            app rm -rf -- "public/$dir"
+            app cp -a "$stage/public/$dir" "public/$dir"
+        fi
+    done
     printf '%s\n' "$target" | app bash -c 'umask 022; cat > "$1"' _ "$rev_file"
     app chmod 0644 "$rev_file"
 }

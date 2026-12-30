@@ -35,6 +35,10 @@ const RESERVED_PREFIXES: &[&str] = &[
     "credit",
     "music",
     "payment",
+    "assets",
+    "theme",
+    "fonts",
+    "panel",
 ];
 
 pub fn sanitize_secure_path(raw: &str) -> String {
@@ -76,7 +80,11 @@ impl Middleware for SecurePathRewrite {
 
             // Protect & rewrite Admin REST API: /api/v1/{secure_path}/* -> /api/v1/admin/*
             if let Some(rest_v1) = path.strip_prefix("/api/v1/") {
-                if rest_v1 == "admin" || rest_v1.starts_with("admin/") {
+                // Admin Umi's embedded Server Config script calls these two paths literally;
+                // both handlers still enforce `require_admin`.
+                let is_server_config_literal =
+                    matches!(rest_v1, "admin/server-config/status" | "admin/server-config/apply");
+                if !is_server_config_literal && (rest_v1 == "admin" || rest_v1.starts_with("admin/")) {
                     return Err(laravel::abort(404));
                 }
                 let custom_prefix = format!("{active_path}/");

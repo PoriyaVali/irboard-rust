@@ -1,4 +1,4 @@
-use crate::http::handlers::{api_guest, auth, dashboard, shop, tickets, web_pages};
+use crate::http::handlers::{api_guest, auth, dashboard, shop, tickets, umi, web_pages};
 use laravel::auth::{Authenticate, RedirectIfAuthenticated};
 use laravel::http::middleware::Throttle;
 use laravel::prelude::*;
@@ -11,8 +11,13 @@ pub fn routes(route: &mut Router) {
         .post("/payment/notify/{method}/{uuid}", api_guest::payment_notify)
         .without_middleware::<laravel::http::middleware::PreventRequestForgery>();
 
+    // Umi User & Admin entrypoints (falls back to React Inertia when `X-Inertia` or `frontend_theme=irboard`)
+    route.get("/", umi::user_entry);
+    route.get("/admin", umi::admin_entry);
+    route.get("/assets/admin/umi-fa.js", umi::admin_umi_fa_alias);
+
     route.middleware(RedirectIfAuthenticated).group(|route| {
-        route.get("/", auth::show);
+        route.get("/panel", auth::show);
         route.get("/register", auth::signup);
         route
             .post("/register", auth::register)
@@ -67,8 +72,8 @@ pub fn routes(route: &mut Router) {
         route.post("/reseller/users", web_pages::reseller_create_user_web);
         route.post("/reseller/assign", web_pages::reseller_assign_web);
 
-        // Full Admin Console (10 Tabs; protected & rewritten by SecurePathRewrite)
-        route.get("/admin", web_pages::admin_show);
+        // Full React Inertia Admin Console (10 Tabs; protected & rewritten by SecurePathRewrite)
+        route.get("/admin/react", web_pages::admin_show);
         route.post("/admin/cache/clear", web_pages::admin_cache_clear);
         route.post("/admin/logs/clear", web_pages::admin_logs_clear);
         route.post("/admin/logs/prune", web_pages::admin_logs_prune);

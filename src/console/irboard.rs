@@ -300,3 +300,45 @@ async fn renewal_daily_report(console: &mut Console) -> laravel::Result<()> {
     console.line(serde_json::to_string_pretty(&report).unwrap_or_default());
     Ok(())
 }
+
+/// Find or delete non-admin users whose subscriptions expired more than `--days` ago (dry-run by default).
+#[command("user:clear")]
+async fn clear_users(
+    #[arg(long, default_value_t = 90)] days: i64,
+    #[arg(long)] apply: bool,
+    console: &mut Console,
+) -> laravel::Result<()> {
+    let report = platform::clear_inactive_users(days, apply).await?;
+    console.line(serde_json::to_string_pretty(&report).unwrap_or_default());
+    Ok(())
+}
+
+/// Reset a user's traffic counters and/or access token/UUID.
+#[command("user:reset")]
+async fn reset_user(
+    email: String,
+    #[arg(long)] traffic: bool,
+    #[arg(long)] secret: bool,
+    console: &mut Console,
+) -> laravel::Result<()> {
+    let do_traffic = traffic || !secret;
+    let report = platform::reset_user_account(&email, do_traffic, secret).await?;
+    console.line(serde_json::to_string_pretty(&report).unwrap_or_default());
+    Ok(())
+}
+
+/// Check auto-renewal readiness and flag opted-in users with insufficient balance.
+#[command("renewal:health")]
+async fn renewal_health(console: &mut Console) -> laravel::Result<()> {
+    let report = platform::renewal_health_report().await?;
+    console.line(serde_json::to_string_pretty(&report).unwrap_or_default());
+    Ok(())
+}
+
+/// Snapshot current active per-user device counts into `stat_user_devices` for today.
+#[command("device:sample")]
+async fn sample_devices(console: &mut Console) -> laravel::Result<()> {
+    let report = platform::sample_user_devices().await?;
+    console.line(serde_json::to_string_pretty(&report).unwrap_or_default());
+    Ok(())
+}

@@ -31,6 +31,46 @@ fn b_auth(b: &Value) -> Option<&str> {
     b.get("auth_data").and_then(Value::as_str)
 }
 
+fn j_bool(v: &Value) -> Option<bool> {
+    match v {
+        Value::Bool(b) => Some(*b),
+        Value::Number(n) => n.as_i64().map(|i| i != 0).or_else(|| n.as_f64().map(|f| f != 0.0)),
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Some(true),
+            "0" | "false" | "no" | "off" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Parse Umi/PHP `filter[i][key]`, `filter[i][condition]`, `filter[i][value]` query parameters.
+fn parse_query_filters(q: &BTreeMap<String, String>) -> Vec<(String, String, String)> {
+    let mut by_idx: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
+    for (k, v) in q {
+        let Some(rest) = k.strip_prefix("filter[") else {
+            continue;
+        };
+        let Some((idx_s, field_rest)) = rest.split_once("][") else {
+            continue;
+        };
+        let Ok(idx) = idx_s.parse::<usize>() else {
+            continue;
+        };
+        let field = field_rest.trim_end_matches(']');
+        let entry = by_idx
+            .entry(idx)
+            .or_insert_with(|| (String::new(), "=".to_owned(), String::new()));
+        match field {
+            "key" => entry.0 = v.trim().to_owned(),
+            "condition" => entry.1 = v.trim().to_owned(),
+            "value" => entry.2 = v.trim().to_owned(),
+            _ => {}
+        }
+    }
+    by_idx.into_values().filter(|(k, _, _)| !k.is_empty()).collect()
+}
+
 // ── Config, Exchange Rate, Bot Settings & SmartBot ─────────────────────────
 
 pub async fn config_fetch(
@@ -106,7 +146,7 @@ pub async fn config_theme_templates(
     UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
 ) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
-    Ok(Json(json!({ "data": ["default"] })))
+    Ok(Json(json!({ "data": ["default", "irboard"] })))
 }
 
 pub async fn config_test_mail(headers: HeaderMap, body: Option<axum::Json<Value>>) -> laravel::Result<Json<Value>> {
@@ -346,8 +386,8 @@ pub async fn plan_save(headers: HeaderMap, axum::Json(body): axum::Json<Value>) 
         .get("reset_traffic_method")
         .and_then(Value::as_i64)
         .map(|v| v as i32);
-    let renew = body.get("renew").and_then(Value::as_bool).unwrap_or(true);
-    let carry = body.get("carry_over_days").and_then(Value::as_bool).unwrap_or(false);
+    let renew = body.get("renew").and_then(j_bool).unwrap_or(true);
+    let carry = body.get("carry_over_days").and_then(j_bool).unwrap_or(false);
     let qp = body.get("quarter_price").and_then(Value::as_i64);
     let hp = body.get("half_year_price").and_then(Value::as_i64);
     let yp = body.get("year_price").and_then(Value::as_i64);
@@ -635,7 +675,7 @@ pub async fn server_group_save(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| laravel::abort_with(422, "نام گروه الزامی است."))?;
-    let addon_enabled = body.get("addon_enabled").and_then(Value::as_bool).unwrap_or(false);
+    let addon_enabled = body.get("addon_enabled").and_then(j_bool).unwrap_or(false);
     let price_per_gb = body.get("price_per_gb").and_then(Value::as_i64).unwrap_or(0).max(0);
     let addon_note = body.get("addon_note").and_then(Value::as_str).unwrap_or("");
     let group = if let Some(id) = body.get("id").and_then(Value::as_u64) {
@@ -741,7 +781,7 @@ pub async fn tunnel_register(headers: HeaderMap, axum::Json(body): axum::Json<Va
 pub async fn tunnel_toggle(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
     let id = body.get("id").and_then(Value::as_u64).unwrap_or(0);
-    let enable = body.get("enable").or_else(|| body.get("on")).and_then(Value::as_bool);
+    let enable = body.get("enable").or_else(|| body.get("on")).and_then(j_bool);
     let is_on = protocols::toggle_tunnel(id, enable).await?;
     Ok(Json(json!({ "data": { "id": id, "is_on": is_on } })))
 }
@@ -752,7 +792,7 @@ pub async fn tunnel_unregister(
 ) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
     let id = body.get("id").and_then(Value::as_u64).unwrap_or(0);
-    let force = body.get("force").and_then(Value::as_bool).unwrap_or(false);
+    let force = body.get("force").and_then(j_bool).unwrap_or(false);
     if let Some(map) = TunnelMap::first_where(TunnelMap::node_id.eq(id)).await?
         && let Some(mut node) = Node::find(id).await?
         && node.host == map.tunnel_ip
@@ -809,6 +849,7 @@ pub async fn user_fetch(
         .map(|a| a.user_id)
         .collect();
     let balances = load_balance_map().await?;
+    let query_filters = parse_query_filters(&q);
     let mut rows = Vec::new();
     for u in users {
         if let Some(ref s) = search
@@ -833,6 +874,35 @@ pub async fn user_fetch(
         }
         let sub = subs.get(&u.id);
         let bal = *balances.get(&u.id).unwrap_or(&0);
+        if !query_filters.is_empty() {
+            let mut ok_all = true;
+            for (fk, fc, fv) in &query_filters {
+                let fv_i64 = fv.parse::<i64>().ok();
+                let matches = match fk.as_str() {
+                    "id" => fv_i64.is_some_and(|n| cmp_i64(u.id as i64, fc, n)),
+                    "email" => cmp_str(&u.email, fc, fv),
+                    "remarks" => cmp_str(p.map(|x| x.remarks.as_str()).unwrap_or(""), fc, fv),
+                    "banned" => fv_i64.is_some_and(|n| cmp_i64(i64::from(banned), fc, n)),
+                    "is_admin" => fv_i64.is_some_and(|n| cmp_i64(i64::from(is_admin), fc, n)),
+                    "is_staff" => fv_i64.is_some_and(|n| cmp_i64(i64::from(is_staff), fc, n)),
+                    "plan_id" => fv_i64.is_some_and(|n| cmp_i64(sub.map(|s| s.plan_id as i64).unwrap_or(0), fc, n)),
+                    "balance" => fv_i64.is_some_and(|n| cmp_i64(bal, fc, n)),
+                    "expired_at" => fv_i64.is_some_and(|n| cmp_i64(sub.map(|s| s.expires).unwrap_or(0), fc, n)),
+                    "invite_user_id" => {
+                        fv_i64.is_some_and(|n| cmp_i64(p.and_then(|x| x.invite_user_id).unwrap_or(0), fc, n))
+                    }
+                    "telegram_id" => fv_i64.is_some_and(|n| cmp_i64(p.and_then(|x| x.telegram_id).unwrap_or(0), fc, n)),
+                    _ => true,
+                };
+                if !matches {
+                    ok_all = false;
+                    break;
+                }
+            }
+            if !ok_all {
+                continue;
+            }
+        }
         let plan_name = sub.and_then(|s| plans.get(&s.plan_id)).cloned();
         rows.push(json!({
             "id": u.id,
@@ -946,11 +1016,11 @@ pub async fn user_update(headers: HeaderMap, axum::Json(body): axum::Json<Value>
         update!(user { password: hashed }).await?;
         auth_api::revoke_all_sessions(id).await?;
     }
-    let banned = body.get("banned").and_then(Value::as_bool).unwrap_or(prof.banned);
+    let banned = body.get("banned").and_then(j_bool).unwrap_or(prof.banned);
     if id == admin.user.id && banned {
         return Err(laravel::abort_with(422, "نمی‌توانید حساب خودتان را مسدود کنید."));
     }
-    let is_staff = body.get("is_staff").and_then(Value::as_bool).unwrap_or(prof.is_staff);
+    let is_staff = body.get("is_staff").and_then(j_bool).unwrap_or(prof.is_staff);
     let demoted_staff = prof.is_staff && !is_staff;
     let discount = body
         .get("discount")
@@ -1016,7 +1086,7 @@ pub async fn user_update(headers: HeaderMap, axum::Json(body): axum::Json<Value>
             .await?;
         }
     }
-    if let Some(is_adm) = body.get("is_admin").and_then(Value::as_bool) {
+    if let Some(is_adm) = body.get("is_admin").and_then(j_bool) {
         if id == admin.user.id && !is_adm {
             return Err(laravel::abort_with(422, "نمی‌توانید دسترسی مدیریت خودتان را بردارید."));
         }
@@ -1134,7 +1204,7 @@ pub async fn user_ban(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -
     }
     let _user = User::find_or_fail(id).await?;
     let mut prof = auth_api::ensure_profile(id).await?;
-    let next = body.get("banned").and_then(Value::as_bool).unwrap_or(!prof.banned);
+    let next = body.get("banned").and_then(j_bool).unwrap_or(!prof.banned);
     update!(prof { banned: next }).await?;
     if next {
         auth_api::revoke_all_sessions(id).await?;
@@ -1309,7 +1379,7 @@ pub async fn user_group_save(headers: HeaderMap, axum::Json(body): axum::Json<Va
         return Ok(Json(json!({ "data": true })));
     }
     let gid = body.get("group_id").and_then(Value::as_u64).unwrap_or(0);
-    let remove = body.get("remove").and_then(Value::as_bool).unwrap_or(false);
+    let remove = body.get("remove").and_then(j_bool).unwrap_or(false);
     if remove {
         UserGroup::query()
             .filter(UserGroup::user_id.eq(uid) & UserGroup::group_id.eq(gid))
@@ -1390,10 +1460,7 @@ pub async fn group_pricing_save(
         .filter(|s| !s.is_empty())
         .unwrap_or(&g.name)
         .to_owned();
-    let addon_enabled = body
-        .get("addon_enabled")
-        .and_then(Value::as_bool)
-        .unwrap_or(g.addon_enabled);
+    let addon_enabled = body.get("addon_enabled").and_then(j_bool).unwrap_or(g.addon_enabled);
     let price_per_gb = body
         .get("price_per_gb")
         .and_then(Value::as_i64)
@@ -1710,6 +1777,7 @@ pub async fn order_fetch(
         .map(|u| (u.id, u.email))
         .collect();
     let plans: BTreeMap<u64, String> = Plan::query().get().await?.into_iter().map(|p| (p.id, p.name)).collect();
+    let query_filters = parse_query_filters(&q);
     let rows: Vec<Value> = orders
         .into_iter()
         .filter(|o| {
@@ -1725,6 +1793,27 @@ pub async fn order_fetch(
                     || email.to_ascii_lowercase().contains(s)
                     || o.name.to_ascii_lowercase().contains(s)
                     || o.id.to_string().contains(s)
+            })
+        })
+        .filter(|o| {
+            if query_filters.is_empty() {
+                return true;
+            }
+            let ex = extras.get(&o.id);
+            let tno = ex.map(|e| e.trade_no.as_str()).unwrap_or("");
+            let email = users.get(&o.user_id).map(String::as_str).unwrap_or("");
+            query_filters.iter().all(|(fk, fc, fv)| {
+                let fv_i64 = fv.parse::<i64>().ok();
+                match fk.as_str() {
+                    "id" => fv_i64.is_some_and(|n| cmp_i64(o.id as i64, fc, n)),
+                    "user_id" => fv_i64.is_some_and(|n| cmp_i64(o.user_id as i64, fc, n)),
+                    "plan_id" => fv_i64.is_some_and(|n| cmp_i64(o.plan_id as i64, fc, n)),
+                    "trade_no" => cmp_str(tno, fc, fv),
+                    "email" => cmp_str(email, fc, fv),
+                    "status" => cmp_str(&o.status, fc, fv),
+                    "total_amount" => fv_i64.is_some_and(|n| cmp_i64(o.amount, fc, n)),
+                    _ => true,
+                }
             })
         })
         .map(|o| {
@@ -1846,7 +1935,7 @@ pub async fn order_assign(headers: HeaderMap, axum::Json(body): axum::Json<Value
         invite_user_id: None::<i64>,
     })
     .await?;
-    if body.get("mark_paid").and_then(Value::as_bool).unwrap_or(true) {
+    if body.get("mark_paid").and_then(j_bool).unwrap_or(true) {
         commerce::open_order(order.id, Some("admin_assign"), false).await?;
     }
     Ok(Json(json!({ "data": trade_no, "order_id": order.id })))
@@ -1964,7 +2053,7 @@ pub async fn payment_show(headers: HeaderMap, axum::Json(body): axum::Json<Value
     let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
     let id = body.get("id").and_then(Value::as_u64).unwrap_or(0);
     let mut row = Payment::find_or_fail(id).await?;
-    let next = body.get("enable").and_then(Value::as_bool).unwrap_or(!row.enable);
+    let next = body.get("enable").and_then(j_bool).unwrap_or(!row.enable);
     update!(row { enable: next }).await?;
     Ok(Json(json!({ "data": true, "enable": next })))
 }
@@ -1988,7 +2077,7 @@ pub async fn payment_save(headers: HeaderMap, axum::Json(body): axum::Json<Value
     let name = body.get("name").and_then(Value::as_str).unwrap_or("درگاه پرداخت");
     let payment = body.get("payment").and_then(Value::as_str).unwrap_or("ZibalPayment");
     let cfg = body.get("config").map(Value::to_string).unwrap_or_else(|| "{}".into());
-    let enable = body.get("enable").and_then(Value::as_bool).unwrap_or(true);
+    let enable = body.get("enable").and_then(j_bool).unwrap_or(true);
     let sort = body.get("sort").and_then(Value::as_i64).unwrap_or(0) as i32;
     let row = if let Some(id) = body.get("id").and_then(Value::as_u64) {
         let mut p = Payment::find_or_fail(id).await?;
@@ -2176,7 +2265,7 @@ pub async fn coupon_show(headers: HeaderMap, axum::Json(body): axum::Json<Value>
     let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
     let id = body.get("id").and_then(Value::as_u64).unwrap_or(0);
     let mut row = Coupon::find_or_fail(id).await?;
-    let next = body.get("show").and_then(Value::as_bool).unwrap_or(!row.show);
+    let next = body.get("show").and_then(j_bool).unwrap_or(!row.show);
     update!(row { show: next }).await?;
     Ok(Json(json!({ "data": true, "show": next })))
 }
@@ -2204,7 +2293,7 @@ pub async fn coupon_generate(headers: HeaderMap, axum::Json(body): axum::Json<Va
         .unwrap_or_else(|| "[]".into());
     if let Some(id) = body.get("id").and_then(Value::as_u64) {
         let mut c = Coupon::find_or_fail(id).await?;
-        let show = body.get("show").and_then(Value::as_bool).unwrap_or(c.show);
+        let show = body.get("show").and_then(j_bool).unwrap_or(c.show);
         update!(c {
             name,
             coupon_type: ctype,
@@ -2418,7 +2507,7 @@ pub async fn product_save(headers: HeaderMap, axum::Json(body): axum::Json<Value
     } else {
         None
     };
-    let show = body.get("show").and_then(Value::as_bool).unwrap_or(true);
+    let show = body.get("show").and_then(j_bool).unwrap_or(true);
     let sort = body.get("sort").and_then(Value::as_i64).unwrap_or(0) as i32;
     let prod = if let Some(id) = body.get("id").and_then(Value::as_u64) {
         let mut p = Product::find_or_fail(id).await?;
@@ -2617,7 +2706,7 @@ pub async fn appstore_save_app(
     let show = body
         .get("show")
         .or_else(|| body.get("enabled"))
-        .and_then(Value::as_bool)
+        .and_then(j_bool)
         .unwrap_or(true);
     let sort = body
         .get("sort")
@@ -2706,7 +2795,7 @@ pub async fn appstore_save_banner(
     let show = body
         .get("show")
         .or_else(|| body.get("enabled"))
-        .and_then(Value::as_bool)
+        .and_then(j_bool)
         .unwrap_or(true);
     let sort = body.get("sort").and_then(Value::as_i64).unwrap_or(0) as i32;
     let banner = if let Some(id) = body.get("id").and_then(Value::as_u64) {
@@ -2769,10 +2858,10 @@ pub async fn music_admin_settings(
     axum::Json(body): axum::Json<Value>,
 ) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
-    if let Some(en) = body.get("enabled").and_then(Value::as_bool) {
+    if let Some(en) = body.get("enabled").and_then(j_bool) {
         settings::set("music_enabled", if en { "1" } else { "0" }).await?;
     }
-    if let Some(ao) = body.get("active_only").and_then(Value::as_bool) {
+    if let Some(ao) = body.get("active_only").and_then(j_bool) {
         settings::set("music_active_only", if ao { "1" } else { "0" }).await?;
     }
     if let Some(dl) = body.get("daily_limit").and_then(Value::as_i64) {
@@ -2797,7 +2886,7 @@ pub async fn music_section_save(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| laravel::abort_with(422, "نام بخش الزامی است."))?;
     let icon = body.get("icon").and_then(Value::as_str).unwrap_or("music");
-    let show = body.get("show").and_then(Value::as_bool).unwrap_or(true);
+    let show = body.get("show").and_then(j_bool).unwrap_or(true);
     let sort = body.get("sort").and_then(Value::as_i64).unwrap_or(0) as i32;
     let sec = if let Some(id) = body.get("id").and_then(Value::as_u64) {
         let mut s = MusicSection::find_or_fail(id).await?;
@@ -3058,8 +3147,8 @@ pub async fn agent_source_save(
     let name = body.get("name").and_then(Value::as_str).unwrap_or("منبع جدید");
     let address = content::validate_public_https_url(body.get("address").and_then(Value::as_str).unwrap_or(""), true)?;
     let wanted = body.get("wanted").and_then(Value::as_str).unwrap_or("");
-    let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-    let auto = body.get("auto").and_then(Value::as_bool).unwrap_or(false);
+    let enabled = body.get("enabled").and_then(j_bool).unwrap_or(true);
+    let auto = body.get("auto").and_then(j_bool).unwrap_or(false);
     let every = body
         .get("every")
         .and_then(Value::as_i64)
@@ -3183,7 +3272,7 @@ pub async fn agent_item_refuse(
 
 pub async fn agent_item_again(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
-    let publish_now = body.get("publish").and_then(Value::as_bool).unwrap_or(false);
+    let publish_now = body.get("publish").and_then(j_bool).unwrap_or(false);
     let mut out = Vec::new();
     if let Some(arr) = body.get("ids").and_then(Value::as_array) {
         for v in arr {
@@ -3238,7 +3327,7 @@ pub async fn notice_save(headers: HeaderMap, axum::Json(body): axum::Json<Value>
     let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
     let title = body.get("title").and_then(Value::as_str).unwrap_or("اطلاعیه");
     let content = body.get("content").and_then(Value::as_str).unwrap_or("");
-    let show = body.get("show").and_then(Value::as_bool).unwrap_or(true);
+    let show = body.get("show").and_then(j_bool).unwrap_or(true);
     let target_email = body
         .get("target_email")
         .and_then(Value::as_str)
@@ -3299,7 +3388,7 @@ pub async fn knowledge_save(headers: HeaderMap, axum::Json(body): axum::Json<Val
     let category = body.get("category").and_then(Value::as_str).unwrap_or("عمومی");
     let language = body.get("language").and_then(Value::as_str).unwrap_or("fa-IR");
     let body_text = body.get("body").and_then(Value::as_str).unwrap_or("");
-    let show = body.get("show").and_then(Value::as_bool).unwrap_or(true);
+    let show = body.get("show").and_then(j_bool).unwrap_or(true);
     let sort = body.get("sort").and_then(Value::as_i64).unwrap_or(0) as i32;
     let art = if let Some(id) = body.get("id").and_then(Value::as_u64) {
         let mut a = KnowledgeArticle::find_or_fail(id).await?;
@@ -3596,7 +3685,7 @@ pub async fn notice_show(headers: HeaderMap, axum::Json(body): axum::Json<Value>
     let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
     let id = body.get("id").and_then(Value::as_u64).unwrap_or(0);
     let mut n = Notice::find_or_fail(id).await?;
-    let next = body.get("show").and_then(Value::as_bool).unwrap_or(!n.show);
+    let next = body.get("show").and_then(j_bool).unwrap_or(!n.show);
     update!(n { show: next }).await?;
     Ok(Json(json!({ "data": true, "show": next })))
 }
@@ -3615,7 +3704,7 @@ pub async fn knowledge_show(headers: HeaderMap, axum::Json(body): axum::Json<Val
     let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
     let id = body.get("id").and_then(Value::as_u64).unwrap_or(0);
     let mut a = KnowledgeArticle::find_or_fail(id).await?;
-    let next = body.get("show").and_then(Value::as_bool).unwrap_or(!a.show);
+    let next = body.get("show").and_then(j_bool).unwrap_or(!a.show);
     update!(a { show: next }).await?;
     Ok(Json(json!({ "data": true, "show": next })))
 }
@@ -3719,7 +3808,7 @@ pub async fn music_track_save(headers: HeaderMap, axum::Json(body): axum::Json<V
         .and_then(Value::as_str)
         .unwrap_or(&track.album)
         .to_owned();
-    let show = body.get("show").and_then(Value::as_bool).unwrap_or(track.show);
+    let show = body.get("show").and_then(j_bool).unwrap_or(track.show);
     let lyrics = if body.get("lyrics").is_some() {
         body.get("lyrics").and_then(Value::as_str).map(ToOwned::to_owned)
     } else {
@@ -3775,7 +3864,7 @@ pub async fn agent_settings_save(
             settings::set(key, s).await?;
         }
     }
-    if body.get("reset_brain").and_then(Value::as_bool).unwrap_or(false) {
+    if body.get("reset_brain").and_then(j_bool).unwrap_or(false) {
         let _ = settings::set("agent_brain_music", "{}").await;
         let _ = settings::set("agent_brain_apps", "{}").await;
     }
@@ -3874,7 +3963,7 @@ pub async fn bot_channel_save(headers: HeaderMap, axum::Json(body): axum::Json<V
         .ok_or_else(|| laravel::abort_with(422, "شناسه کانال الزامی است."))?;
     let title = body.get("title").and_then(Value::as_str).unwrap_or("کانال").trim();
     let invite_link = body.get("invite_link").and_then(Value::as_str).unwrap_or("").trim();
-    let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+    let enabled = body.get("enabled").and_then(j_bool).unwrap_or(true);
     let ch = if let Some(id) = body.get("id").and_then(Value::as_u64) {
         let mut row = BotChannel::find_or_fail(id).await?;
         update!(row {
@@ -3959,7 +4048,7 @@ pub async fn music_track_change(
     if ids.is_empty() {
         return Err(laravel::abort_with(422, "لیست شناسه‌های ترک الزامی است."));
     }
-    let show = body.get("show").and_then(Value::as_bool);
+    let show = body.get("show").and_then(j_bool);
     let add_section = body.get("add_section").and_then(Value::as_u64).filter(|&s| s > 0);
     let remove_section = body.get("remove_section").and_then(Value::as_u64).filter(|&s| s > 0);
     let mut updated = 0usize;
@@ -4073,8 +4162,30 @@ pub async fn stat_record(
     Ok(Json(json!({ "data": out })))
 }
 
+fn load_default_theme_config() -> Value {
+    if let Ok(raw) = std::fs::read_to_string("public/theme/default/config.json")
+        && let Ok(val) = serde_json::from_str::<Value>(&raw)
+        && val.get("configs").and_then(Value::as_array).is_some()
+    {
+        return val;
+    }
+    json!({
+        "name": "default",
+        "description": "پوسته پیش‌فرض Umi آیاربرد",
+        "version": "1.7.5",
+        "configs": [
+            { "field_name": "theme_color", "field_type": "select", "label": "رنگ قالب", "default_value": "default" },
+            { "field_name": "background_url", "field_type": "input", "label": "نشانی پس‌زمینه", "default_value": "" },
+            { "field_name": "theme_sidebar", "field_type": "select", "label": "حالت منو", "default_value": "light" },
+            { "field_name": "theme_header", "field_type": "select", "label": "حالت هدر", "default_value": "dark" },
+            { "field_name": "custom_html", "field_type": "textarea", "label": "HTML سفارشی", "default_value": "" }
+        ]
+    })
+}
+
 fn known_themes() -> BTreeMap<&'static str, Value> {
     let mut map = BTreeMap::new();
+    map.insert("default", load_default_theme_config());
     map.insert(
         "irboard",
         json!({
@@ -4109,6 +4220,7 @@ fn known_themes() -> BTreeMap<&'static str, Value> {
 
 fn validate_theme_name(name: &str) -> laravel::Result<&'static str> {
     match name.trim() {
+        "default" => Ok("default"),
         "irboard" => Ok("irboard"),
         "v2board" => Ok("v2board"),
         _ => Err(laravel::abort_with(422, "نام قالب معتبر نیست.")),
@@ -4120,7 +4232,7 @@ pub async fn theme_get_themes(
     UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
 ) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
-    let active = settings::get_or("frontend_theme", "irboard").await?;
+    let active = settings::get_or("frontend_theme", "default").await?;
     let themes = known_themes();
     Ok(Json(json!({
         "data": {
@@ -4134,8 +4246,26 @@ pub async fn theme_get_config(headers: HeaderMap, axum::Json(body): axum::Json<V
     let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
     let name = validate_theme_name(body.get("name").and_then(Value::as_str).unwrap_or(""))?;
     let raw = settings::get_or(&format!("theme_config:{name}"), "{}").await?;
-    let parsed: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
-    Ok(Json(json!({ "data": parsed })))
+    let mut merged = serde_json::Map::new();
+    if let Some(schema) = known_themes().get(name)
+        && let Some(fields) = schema.get("configs").and_then(Value::as_array)
+    {
+        for field in fields {
+            if let Some(fname) = field.get("field_name").and_then(Value::as_str) {
+                let def = field
+                    .get("default_value")
+                    .cloned()
+                    .unwrap_or_else(|| Value::String(String::new()));
+                merged.insert(fname.to_owned(), def);
+            }
+        }
+    }
+    if let Ok(Value::Object(saved)) = serde_json::from_str::<Value>(&raw) {
+        for (k, v) in saved {
+            merged.insert(k, v);
+        }
+    }
+    Ok(Json(json!({ "data": Value::Object(merged) })))
 }
 
 pub async fn theme_save_config(
@@ -4325,4 +4455,332 @@ pub async fn user_set_invite(headers: HeaderMap, axum::Json(body): axum::Json<Va
     })
     .await?;
     Ok(Json(json!({ "data": true })))
+}
+
+pub async fn server_config_status(
+    headers: HeaderMap,
+    UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
+) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
+    let force_https = settings::get_or("force_https", "0").await?;
+    let proxy_enable = settings::get_bool("payment_proxy_enable", false).await?;
+    let proxy_url = settings::get_or("payment_proxy_url", "").await?;
+    let proxy_secret = settings::get_or("payment_proxy_secret", "").await?;
+    let trusted = std::env::var("TRUSTED_PROXIES").unwrap_or_else(|_| "127.0.0.1,::1".to_owned());
+    let has_trusted = !trusted.trim().is_empty();
+    let cfg = laravel::config();
+    let db_ok = cfg.database.default.eq_ignore_ascii_case("sqlite");
+    let redis_ok = cfg.cache.default.eq_ignore_ascii_case("redis");
+    let masked_secret = if proxy_secret.len() > 4 {
+        format!("***{}", &proxy_secret[proxy_secret.len() - 4..])
+    } else if !proxy_secret.is_empty() {
+        "***".to_owned()
+    } else {
+        String::new()
+    };
+
+    let items = json!({
+        "force_https": {
+            "current": force_https,
+            "expected": "0",
+            "ok": force_https == "0",
+            "label": "Force HTTPS",
+            "desc": "برای کارکرد API پشت Nginx/تونل باید 0 باشد",
+        },
+        "trust_proxies": {
+            "current": trusted,
+            "expected": "127.0.0.1,::1",
+            "ok": has_trusted,
+            "label": "Trust Proxies",
+            "desc": "لیست پروکسی‌های مورد اعتماد برای هدرهای X-Forwarded",
+        },
+        "sqlite_wal": {
+            "current": cfg.database.default,
+            "expected": "sqlite",
+            "ok": db_ok,
+            "label": "SQLite WAL",
+            "desc": "دیتابیس بومی SQLite در حالت WAL با foreign_keys فعال",
+        },
+        "redis_stack": {
+            "current": format!("cache={} queue={}", cfg.cache.default, cfg.queue.default),
+            "expected": "redis",
+            "ok": redis_ok,
+            "label": "Redis Cache/Session/Queue",
+            "desc": "پشتهٔ کش، نشست و صف در دیتابیس‌های مجزای Redis",
+        },
+        "payment_proxy": {
+            "enabled": proxy_enable,
+            "url": proxy_url,
+            "secret": masked_secret,
+            "label": "Payment Proxy",
+            "desc": "پروکسی پرداخت برای محافظت از نشانی سرور اصلی",
+        },
+    });
+    let all_ok = force_https == "0" && has_trusted && db_ok;
+    Ok(Json(json!({
+        "data": {
+            "status": if all_ok { "ok" } else { "needs_fix" },
+            "agent_alive": true,
+            "agent_updated": laravel::now().timestamp().as_second(),
+            "items": items,
+        }
+    })))
+}
+
+pub async fn server_config_apply(
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<Value>,
+) -> laravel::Result<Json<Value>> {
+    let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
+    let target = body.get("target").and_then(Value::as_str).unwrap_or("all");
+    let mut results = serde_json::Map::new();
+    if target == "all" || target == "force_https" {
+        settings::set("force_https", "0").await?;
+        results.insert("force_https".into(), json!("applied"));
+    }
+    if target == "all" || target == "payment_proxy" {
+        if let Some(url) = body.get("proxy_url").and_then(Value::as_str) {
+            settings::set("payment_proxy_url", url.trim()).await?;
+        }
+        if let Some(enable) = body.get("proxy_enable").and_then(j_bool) {
+            settings::set("payment_proxy_enable", if enable { "1" } else { "0" }).await?;
+        }
+        results.insert("payment_proxy".into(), json!("applied"));
+    }
+    let _ = cache::forget(crate::http::middleware::secure_path::SECURE_PATH_CACHE_KEY).await;
+    results.insert("cache".into(), json!("cleared"));
+    Ok(Json(json!({
+        "data": {
+            "results": Value::Object(results),
+            "agent_pending": false,
+            "message": "تنظیمات با موفقیت اعمال شد.",
+        }
+    })))
+}
+
+struct MultipartPart {
+    name: String,
+    filename: Option<String>,
+    data: Vec<u8>,
+}
+
+fn parse_multipart_boundary(content_type: &str) -> Option<String> {
+    for part in content_type.split(';') {
+        let trimmed = part.trim();
+        if let Some(val) = trimmed
+            .strip_prefix("boundary=")
+            .or_else(|| trimmed.strip_prefix("BOUNDARY="))
+        {
+            let cleaned = val.trim().trim_matches('"');
+            if !cleaned.is_empty() {
+                return Some(cleaned.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn parse_multipart_body(body: &[u8], boundary: &str) -> Vec<MultipartPart> {
+    let delim = format!("--{boundary}").into_bytes();
+    let mut parts = Vec::new();
+    let mut pos = 0usize;
+    while let Some(idx) = find_bytes(&body[pos..], &delim) {
+        let start = pos + idx + delim.len();
+        if body[start..].starts_with(b"--") {
+            break;
+        }
+        let content_start = if body[start..].starts_with(b"\r\n") {
+            start + 2
+        } else if body[start..].starts_with(b"\n") {
+            start + 1
+        } else {
+            start
+        };
+        let Some(next_idx) = find_bytes(&body[content_start..], &delim) else {
+            break;
+        };
+        let mut chunk = &body[content_start..content_start + next_idx];
+        if chunk.ends_with(b"\r\n") {
+            chunk = &chunk[..chunk.len() - 2];
+        } else if chunk.ends_with(b"\n") {
+            chunk = &chunk[..chunk.len() - 1];
+        }
+        let (hdr_bytes, data_bytes, _) = if let Some(h) = find_bytes(chunk, b"\r\n\r\n") {
+            (&chunk[..h], &chunk[h + 4..], 4)
+        } else if let Some(h) = find_bytes(chunk, b"\n\n") {
+            (&chunk[..h], &chunk[h + 2..], 2)
+        } else {
+            pos = content_start + next_idx;
+            continue;
+        };
+        let headers_str = String::from_utf8_lossy(hdr_bytes);
+        let mut name = String::new();
+        let mut filename = None;
+        for line in headers_str.lines() {
+            let lower = line.to_ascii_lowercase();
+            if lower.starts_with("content-disposition:") {
+                for kv in line.split(';') {
+                    let kv = kv.trim();
+                    if let Some(v) = kv.strip_prefix("name=") {
+                        name = v.trim_matches('"').to_owned();
+                    } else if let Some(v) = kv.strip_prefix("filename=") {
+                        filename = Some(v.trim_matches('"').to_owned());
+                    }
+                }
+            }
+        }
+        if !name.is_empty() {
+            parts.push(MultipartPart {
+                name,
+                filename,
+                data: data_bytes.to_vec(),
+            });
+        }
+        pos = content_start + next_idx;
+    }
+    parts
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn sanitize_slug(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+        } else if !out.ends_with('-') && !out.is_empty() {
+            out.push('-');
+        }
+        if out.len() >= 40 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty() {
+        "app".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn format_human_size(bytes: usize) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.0} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+pub async fn appstore_upload_app(request: laravel::http::Request) -> laravel::Result<Json<Value>> {
+    let http_req = request.into_http();
+    let (parts, body) = http_req.into_parts();
+    let _admin = auth_api::require_admin(&parts.headers, None).await?;
+    let ct = parts
+        .headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let boundary = parse_multipart_boundary(ct)
+        .ok_or_else(|| laravel::abort_with(422, "درخواست باید از نوع multipart/form-data باشد."))?;
+    let raw = axum::body::to_bytes(body, 128 * 1024 * 1024)
+        .await
+        .map_err(|_| laravel::abort_with(413, "حجم فایل ارسالی بیش از حد مجاز است."))?;
+    let fields = parse_multipart_body(&raw, &boundary);
+    let file_part = fields
+        .iter()
+        .find(|p| p.name == "file")
+        .ok_or_else(|| laravel::abort_with(422, "فایل نصبی معتبر ارسال نشد."))?;
+    if file_part.data.is_empty() {
+        return Err(laravel::abort_with(422, "فایل ارسالی خالی است."));
+    }
+    let parsed = media_meta::parse_package_bytes(&file_part.data)
+        .ok_or_else(|| laravel::abort_with(422, "این فایل نصب‌کنندهٔ معتبر APK، EXE یا MSI نیست."))?;
+    if parsed.kind == "apk" && parsed.signer_sha256.is_none() {
+        return Err(laravel::abort_with(
+            422,
+            "این فایل APK امضای دیجیتال ندارد و روی گوشی نصب نمی‌شود.",
+        ));
+    }
+
+    let orig_name = file_part.filename.as_deref().unwrap_or("app");
+    let display_name = parsed.name.clone().unwrap_or_else(|| orig_name.to_owned());
+    let version = parsed.version.clone().unwrap_or_else(|| {
+        if parsed.version_code > 0 {
+            parsed.version_code.to_string()
+        } else {
+            "1.0.0".to_owned()
+        }
+    });
+    let platform = if parsed.kind == "apk" { "android" } else { "windows" };
+    use sha2::{Digest, Sha256};
+    let digest: String = Sha256::digest(&file_part.data)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let safe_slug = sanitize_slug(&display_name);
+    let safe_ver: String = version
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '.')
+        .take(24)
+        .collect();
+    let short_hash = &digest[..10];
+    let file_name = if safe_ver.is_empty() {
+        format!("{safe_slug}-{short_hash}.{}", parsed.kind)
+    } else {
+        format!("{safe_slug}-{safe_ver}-{short_hash}.{}", parsed.kind)
+    };
+    let rel_dir = std::path::Path::new("public/store");
+    tokio::fs::create_dir_all(rel_dir)
+        .await
+        .map_err(|e| laravel::abort_with(500, format!("ایجاد پوشه ذخیره ناموفق بود: {e}")))?;
+    let dest = rel_dir.join(&file_name);
+    tokio::fs::write(&dest, &file_part.data)
+        .await
+        .map_err(|e| laravel::abort_with(500, format!("ذخیره فایل ناموفق بود: {e}")))?;
+
+    let download_url = format!("/store/{file_name}");
+    let size_text = format_human_size(file_part.data.len());
+    let app_id = fields
+        .iter()
+        .find(|p| p.name == "app_id")
+        .and_then(|p| std::str::from_utf8(&p.data).ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let apply_now = fields
+        .iter()
+        .find(|p| p.name == "apply")
+        .and_then(|p| std::str::from_utf8(&p.data).ok())
+        .is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
+    let mut updated = false;
+    if app_id > 0
+        && apply_now
+        && let Some(mut item) = AppCatalogItem::find(app_id).await?
+    {
+        update!(item {
+            download_url: &download_url,
+            version: &version,
+            size: &size_text,
+        })
+        .await?;
+        updated = true;
+    }
+
+    Ok(Json(json!({
+        "data": {
+            "download_url": download_url,
+            "name": display_name,
+            "version": version,
+            "platform": platform,
+            "size": size_text,
+            "hash": digest,
+            "updated": updated,
+        }
+    })))
 }

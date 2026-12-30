@@ -350,6 +350,9 @@ pub async fn send_plain_mail(email: &str, subject: &str, body: &str, template: &
             from_address
         };
         let from_name = settings::get_or("app_name", "Irboard").await?;
+        let app_url = settings::get_or("app_url", &laravel::config().app.url).await?;
+        let email_theme = settings::get_or("email_template", "default").await?;
+        let html = crate::services::mail_templates::render(template, &email_theme, &from_name, &app_url, subject, body);
         let cfg = crate::services::smtp::SmtpConfig {
             host: smtp_host,
             port,
@@ -359,7 +362,7 @@ pub async fn send_plain_mail(email: &str, subject: &str, body: &str, template: &
             from_address,
             from_name,
         };
-        crate::services::smtp::send_mail(&cfg, email, subject, body).await
+        crate::services::smtp::send_mail_html(&cfg, email, subject, body, Some(&html)).await
     } else {
         mail::to(email)
             .send(VerificationMail {

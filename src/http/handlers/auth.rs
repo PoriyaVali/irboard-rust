@@ -5,7 +5,6 @@ use laravel::inertia::{self, Inertia, Page, props};
 use laravel::model::create;
 use laravel::prelude::*;
 
-#[laravel::auth::page(login)]
 pub async fn show() -> Page {
     inertia::render("Welcome", props! { registering => false })
 }

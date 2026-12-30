@@ -35,7 +35,7 @@ irboard-update --apply panel.example.com
 
 ۲. اسکریپت نسخهٔ هدف را با کاربر `irboard` در پوشهٔ موقت `~irboard/update.*` و کش مجزای `CARGO_TARGET_DIR=~irboard/update-target` می‌سازد (`npm ci && npm run build && cargo build --release --locked -j 1`). در حالت آرتیفکتی، فایل‌ها از mirror خصوصی `/home/irboard/repo.git` استخراج می‌شوند.
 
-۳. پس از ساخت موفق و توقف کوتاه سرویس‌ها، بکاپ کامل در `/root/irboard-backups/update-*/runtime.tar` شامل باینری، `public/build`، فایل محرمانهٔ `.env`، SQLite و فایل‌های `-wal`/`-shm`/`-journal` (و در حالت آرتیفکتی همچنین `.irboard-revision`، `resources` و `database/schema`) ذخیره می‌شود.
+۳. پس از ساخت موفق و توقف کوتاه سرویس‌ها، بکاپ کامل در `/root/irboard-backups/update-*/runtime.tar` شامل باینری، `public/build`، فایل محرمانهٔ `.env`، SQLite و فایل‌های `-wal`/`-shm`/`-journal` (و در حالت آرتیفکتی همچنین `.irboard-revision`، `resources`، `database/schema`، `public/assets`، `public/theme` و `public/fonts`) ذخیره می‌شود.
 
 ۴. فایل‌های جدید جایگزین شده، `migrate --force` و `irboard:status` اجرا می‌شوند و مقدار `APP_KEY`، تنظیمات Nginx و systemd دست‌نخورده باقی می‌مانند.
 
