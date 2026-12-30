@@ -227,10 +227,17 @@ async fn clean_music(console: &mut Console) -> laravel::Result<()> {
     Ok(())
 }
 
-/// Export a portable JSON snapshot backup to storage and notify admins on Telegram.
+/// Export a database backup (SQLite snapshot + JSON) and upload it to Telegram via `sendDocument`.
 #[command("backup:send")]
-async fn send_backup(console: &mut Console) -> laravel::Result<()> {
-    let report = platform::send_scheduled_backup().await?;
+async fn send_backup(
+    #[arg(long, default_value_t = false)] scheduled: bool,
+    console: &mut Console,
+) -> laravel::Result<()> {
+    let report = if scheduled {
+        platform::run_scheduled_backup_if_due().await?
+    } else {
+        platform::send_scheduled_backup().await?
+    };
     console.line(serde_json::to_string_pretty(&report).unwrap_or_default());
     Ok(())
 }

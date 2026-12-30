@@ -6,7 +6,7 @@ use crate::models::{
     Product, ProductDelivery, ProductItem, ResellerLog, ReservedPlan, ServerGroup, ServerRoute, Subscription, Ticket,
     TicketMessage, TunnelMap, User, UserGroupUsage, UserNetwork, UserProfile,
 };
-use crate::services::{access, auth_api, billing, commerce, content, device, logging, platform, protocols, settings};
+use crate::services::{auth_api, billing, commerce, content, device, logging, platform, protocols, settings};
 use axum::extract::Query as UrlQuery;
 use axum::http::header;
 use axum::response::{IntoResponse, Response as AxumResponse};
@@ -1878,22 +1878,22 @@ pub async fn admin_config_telegram_webhook(user: Authenticated<User>, session: S
         flash(&session, "ابتدا توکن ربات تلگرام را ذخیره کنید.");
         return Ok(admin_redirect("settings").await);
     };
-    let base = settings::get_or("app_url", &laravel::config().app.url).await?;
-    let hook = format!(
-        "{}/api/v1/guest/telegram/webhook?access_token={}",
-        base.trim_end_matches('/'),
-        access::hash(&token)
-    );
-    let url = format!("https://api.telegram.org/bot{token}/setWebhook");
-    match laravel::http::client::post(&url)
-        .json(json!({ "url": hook }))
-        .accept_json()
-        .await
-    {
-        Ok(resp) if resp.successful() => flash(&session, format!("وب‌هوک تلگرام با موفقیت ثبت شد: {hook}")),
-        Ok(resp) => flash(
+    match platform::setup_telegram_webhook(&token).await {
+        Ok(res) if res["ok"].as_bool().unwrap_or(false) => {
+            let hook = res["webhook_url"].as_str().unwrap_or("");
+            let uname = res["username"].as_str().unwrap_or("");
+            if uname.is_empty() {
+                flash(&session, format!("وب‌هوک تلگرام با موفقیت ثبت شد: {hook}"));
+            } else {
+                flash(&session, format!("وب‌هوک ربات @{uname} با موفقیت ثبت شد: {hook}"));
+            }
+        }
+        Ok(res) => flash(
             &session,
-            format!("ثبت وب‌هوک تلگرام ناموفق بود (HTTP {}).", resp.status().as_u16()),
+            format!(
+                "ثبت وب‌هوک تلگرام ناموفق بود (HTTP {}).",
+                res["status"].as_u64().unwrap_or(0)
+            ),
         ),
         Err(err) => flash(&session, format!("خطای ارتباط با تلگرام: {err}")),
     }
@@ -3214,6 +3214,7 @@ pub async fn admin_ticket_reply(
         message: form.message.trim(),
     })
     .await?;
+    let _ = platform::notify_user_ticket_reply(&ticket, form.message.trim()).await;
     flash(&session, format!("پاسخ تیکت #{id} ارسال شد."));
     Ok(admin_redirect("content").await)
 }

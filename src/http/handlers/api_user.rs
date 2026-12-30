@@ -805,6 +805,9 @@ pub async fn card_receipt(headers: HeaderMap, axum::Json(body): axum::Json<Value
         receipt_path: Some(path),
     })
     .await?;
+    if cp.status == "claimed" {
+        let _ = platform::notify_admins_card_receipt_attached(&cp).await;
+    }
     Ok(Json(json!({ "data": true })))
 }
 
@@ -1300,6 +1303,9 @@ pub async fn ticket_save(headers: HeaderMap, axum::Json(body): axum::Json<Value>
         Ok(t.id)
     })
     .await?;
+    if let Some(ticket) = Ticket::find(id).await? {
+        let _ = platform::notify_admins_ticket(&ticket, auth.user.id, message, false).await;
+    }
     Ok(Json(json!({ "data": id })))
 }
 
@@ -1325,6 +1331,7 @@ pub async fn ticket_reply(headers: HeaderMap, axum::Json(body): axum::Json<Value
         message,
     })
     .await?;
+    let _ = platform::notify_admins_ticket(&ticket, auth.user.id, message, true).await;
     Ok(Json(json!({ "data": true })))
 }
 

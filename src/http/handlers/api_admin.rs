@@ -212,33 +212,14 @@ pub async fn config_set_telegram_webhook(
         .map(ToOwned::to_owned)
         .or(settings::get("telegram_bot_token").await?)
         .ok_or_else(|| laravel::abort_with(422, "توکن ربات تلگرام الزامی است."))?;
-    settings::set("telegram_bot_token", &token).await?;
-    let base = settings::get_or("app_url", &laravel::config().app.url).await?;
-    let hook = format!(
-        "{}/api/v1/guest/telegram/webhook?access_token={}",
-        base.trim_end_matches('/'),
-        access::hash(&token)
-    );
-    let url = format!("https://api.telegram.org/bot{token}/setWebhook");
-    let (ok, status_code) = match laravel::http::client::post(&url)
-        .json(json!({ "url": hook }))
-        .accept_json()
-        .await
-    {
-        Ok(resp) => {
-            let code = resp.status().as_u16();
-            let success = resp.successful();
-            if !success {
-                tracing::warn!(target: "irboard::telegram", status = code, "setWebhook returned non-2xx");
-            }
-            (success, code)
-        }
-        Err(err) => {
-            tracing::warn!(target: "irboard::telegram", error = %err, "setWebhook request failed");
-            (false, 0)
-        }
-    };
-    Ok(Json(json!({ "data": ok, "webhook_url": hook, "status": status_code })))
+    let res = platform::setup_telegram_webhook(&token).await?;
+    Ok(Json(json!({
+        "data": res["ok"],
+        "webhook_url": res["webhook_url"],
+        "status": res["status"],
+        "username": res["username"],
+        "description": res["description"],
+    })))
 }
 
 pub async fn exchange_rate_current(
@@ -3233,7 +3214,11 @@ pub async fn card_list(
                 "status_label": status_label,
                 "reject_reason": cp.reject_reason,
                 "receipt_path": cp.receipt_path,
-                "receipt_file_id": cp.receipt_path.as_ref().map(|_| cp.id),
+                "receipt_file_id": cp
+                    .receipt_file_id
+                    .clone()
+                    .or_else(|| cp.receipt_path.as_ref().map(|_| cp.id.to_string())),
+                "has_receipt": cp.receipt_path.is_some() || cp.receipt_file_id.is_some(),
                 "created_at": cp.created_at.as_second(),
                 "updated_at": cp.updated_at.as_second(),
             })
@@ -4966,6 +4951,7 @@ pub async fn ticket_reply(headers: HeaderMap, axum::Json(body): axum::Json<Value
         message: msg,
     })
     .await?;
+    let _ = platform::notify_user_ticket_reply(&ticket, msg).await;
     Ok(Json(json!({ "data": true })))
 }
 
@@ -5533,12 +5519,19 @@ pub async fn card_receipt_download(
     let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
     let id = q.get("id").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
     let cp = CardPayment::find_or_fail(id).await?;
-    let path = cp.receipt_path.ok_or_else(|| laravel::abort(404))?;
-    let bytes = storage::get(&path)
-        .await
-        .map_err(|_| laravel::abort(404))?
-        .as_ref()
-        .to_vec();
+    let bytes = if let Some(path) = cp.receipt_path.as_deref().filter(|p| !p.is_empty()) {
+        storage::get(path)
+            .await
+            .map_err(|_| laravel::abort(404))?
+            .as_ref()
+            .to_vec()
+    } else if let Some(fid) = cp.receipt_file_id.as_deref().filter(|f| !f.is_empty()) {
+        platform::fetch_telegram_file_bytes(fid)
+            .await?
+            .ok_or_else(|| laravel::abort(404))?
+    } else {
+        return Err(laravel::abort(404));
+    };
     let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         "image/png"
     } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {

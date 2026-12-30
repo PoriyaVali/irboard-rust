@@ -97,7 +97,10 @@ pub fn configure() -> ApplicationBuilder {
                 .without_overlapping();
             schedule.command("music:clean").daily_at("03:00").without_overlapping();
             schedule.command("log:prune").daily_at("03:30").without_overlapping();
-            schedule.command("backup:send").daily_at("04:00").without_overlapping();
+            schedule
+                .command("backup:send --scheduled")
+                .every_minute()
+                .without_overlapping();
         })
 }
 

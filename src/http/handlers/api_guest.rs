@@ -500,12 +500,13 @@ pub struct TelegramAuthQuery {
     uid: u64,
     exp: i64,
     sig: String,
+    redirect: Option<String>,
 }
 
 pub async fn telegram_sso_auth(
     headers: HeaderMap,
     UrlQuery(q): UrlQuery<TelegramAuthQuery>,
-) -> laravel::Result<Json<Value>> {
+) -> laravel::Result<laravel::http::Response> {
     if !platform::verify_telegram_sso_signature(q.uid, q.exp, &q.sig) {
         return Err(laravel::abort_with(403, "امضای ورود تلگرام نامعتبر یا منقضی است."));
     }
@@ -515,13 +516,37 @@ pub async fn telegram_sso_auth(
         return Err(laravel::abort_with(403, "حساب کاربری مسدود شده است."));
     }
     let (auth_data, key, is_admin) = auth_api::issue_session(&user, &headers).await?;
-    Ok(Json(json!({
+    if let Some(raw_redirect) = q.redirect.as_deref() {
+        let trimmed = raw_redirect.trim().trim_start_matches('/');
+        let safe_redirect = if !trimmed.is_empty()
+            && trimmed.len() <= 64
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'/' || b == b'_' || b == b'-')
+        {
+            trimmed
+        } else {
+            "dashboard"
+        };
+        let base = settings::get_or("app_url", &laravel::config().app.url).await?;
+        let encoded_auth =
+            percent_encoding::utf8_percent_encode(&auth_data, percent_encoding::NON_ALPHANUMERIC).to_string();
+        let location = format!(
+            "{}/?auth_data={encoded_auth}#/{safe_redirect}",
+            base.trim_end_matches('/')
+        );
+        return Ok(laravel::http::IntoResponse::into_response((
+            axum::http::StatusCode::FOUND,
+            [(axum::http::header::LOCATION, location)],
+        )));
+    }
+    Ok(laravel::http::IntoResponse::into_response(Json(json!({
         "data": {
             "token": key.token,
             "is_admin": is_admin,
             "auth_data": auth_data,
         }
-    })))
+    }))))
 }
 
 pub async fn payment_notify(

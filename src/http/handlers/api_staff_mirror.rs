@@ -92,6 +92,7 @@ pub async fn staff_ticket_reply(
         message: msg,
     })
     .await?;
+    let _ = platform::notify_user_ticket_reply(&ticket, msg).await;
     Ok(Json(json!({ "data": true })))
 }
 

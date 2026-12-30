@@ -2109,6 +2109,16 @@ pub async fn card_payment_claim(
     tracking_number: Option<&str>,
     receipt_path: Option<&str>,
 ) -> laravel::Result<CardPayment> {
+    card_payment_claim_with_receipt(user_id, trade_no, tracking_number, receipt_path, None).await
+}
+
+pub async fn card_payment_claim_with_receipt(
+    user_id: u64,
+    trade_no: &str,
+    tracking_number: Option<&str>,
+    receipt_path: Option<&str>,
+    receipt_file_id: Option<&str>,
+) -> laravel::Result<CardPayment> {
     let now = laravel::now().timestamp().as_second();
     let mut cp = CardPayment::query()
         .filter(CardPayment::trade_no.eq(trade_no) & CardPayment::user_id.eq(user_id))
@@ -2122,11 +2132,13 @@ pub async fn card_payment_claim(
         return Err(laravel::abort_with(422, "مهلت پرداخت کارت به کارت تمام شده است."));
     }
     let clean_track = tracking_number.map(str::trim).filter(|s| !s.is_empty());
-    let has_receipt = receipt_path.is_some() || cp.receipt_path.is_some();
+    let clean_file_id = receipt_file_id.map(str::trim).filter(|s| !s.is_empty());
+    let has_receipt =
+        receipt_path.is_some() || cp.receipt_path.is_some() || clean_file_id.is_some() || cp.receipt_file_id.is_some();
     if clean_track.is_none() && !has_receipt {
         return Err(laravel::abort_with(422, "شماره پیگیری یا تصویر رسید الزامی است."));
     }
-    let track_fp = clean_track.map(access::hash);
+    let track_fp = clean_track.filter(|t| *t != "receipt_photo").map(access::hash);
     if let Some(ref fp) = track_fp
         && CardPayment::query()
             .filter(CardPayment::tracking_fingerprint.eq(Some(fp.clone())) & CardPayment::id.ne(cp.id))
@@ -2143,16 +2155,19 @@ pub async fn card_payment_claim(
         .await?
         .is_some();
     let final_receipt = receipt_path.map(ToOwned::to_owned).or(cp.receipt_path.clone());
+    let final_file_id = clean_file_id.map(ToOwned::to_owned).or(cp.receipt_file_id.clone());
     update!(cp {
         tracking_number: clean_track.map(ToOwned::to_owned),
         tracking_fingerprint: track_fp,
         amount_fingerprint: Some(amt_fp),
         receipt_path: final_receipt,
+        receipt_file_id: final_file_id,
         duplicate_warning: dup_warn,
         status: "claimed",
         claimed_at: Some(now),
     })
     .await?;
+    let _ = crate::services::platform::notify_admins_card_claim(&cp).await;
     Ok(cp)
 }
 
@@ -2172,6 +2187,7 @@ pub async fn card_verify_full(admin_id: u64, card_payment_id: u64) -> laravel::R
         verified_by: Some(admin_id as i64),
     })
     .await?;
+    let _ = crate::services::platform::notify_user_card_decision(&cp, "verified", None).await;
     Ok(())
 }
 
@@ -2221,6 +2237,11 @@ pub async fn card_verify_different(admin_id: u64, card_payment_id: u64, actual_a
     } else {
         let _ = cancel_order_by_id(order_id.1, order_id.0, true).await;
     }
+    if let Some(cp) = CardPayment::find(card_payment_id).await? {
+        let kind = if order_id.2 { "excess" } else { "partial" };
+        let actual_s = actual_amount.to_string();
+        let _ = crate::services::platform::notify_user_card_decision(&cp, kind, Some(&actual_s)).await;
+    }
     tracing::info!(
         target: "irboard::payment",
         admin_id,
@@ -2237,13 +2258,15 @@ pub async fn card_reject(admin_id: u64, card_payment_id: u64, reason: &str) -> l
     if cp.status != "claimed" && cp.status != "pending" {
         return Err(laravel::abort_with(422, "این درخواست قبلاً تعیین تکلیف شده است."));
     }
+    let clean_reason = reason.trim();
     update!(cp {
         status: "rejected",
-        reject_reason: Some(reason.trim().to_owned()),
+        reject_reason: Some(clean_reason.to_owned()),
         verified_at: Some(now),
         verified_by: Some(admin_id as i64),
     })
     .await?;
+    let _ = crate::services::platform::notify_user_card_decision(&cp, "rejected", Some(clean_reason)).await;
     tracing::info!(
         target: "irboard::payment",
         admin_id,
