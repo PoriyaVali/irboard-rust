@@ -129,6 +129,7 @@ export default function Admin(props: AdminProps) {
                     plans={props.plans}
                     groups={props.groups}
                     customPlan={props.custom_plan}
+                    packageReasons={props.custom_plan_reasons}
                 />
             )}
 

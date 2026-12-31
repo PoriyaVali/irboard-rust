@@ -50,6 +50,12 @@ pub fn iso8601(at: i64) -> Option<String> {
     Some(at.strftime("%Y-%m-%dT%H:%M:%S%:z").to_string())
 }
 
+/// `2026-12-31T09:20:00.000000Z`, as PHP Irboard's models write a date for an app.
+pub fn zulu(at: i64) -> Option<String> {
+    let at = Timestamp::from_second(at).ok()?;
+    Some(at.strftime("%Y-%m-%dT%H:%M:%S.000000Z").to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -60,6 +66,7 @@ mod tests {
         let last_second = 1_798_732_799;
         assert_eq!(iso8601(last_second).as_deref(), Some("2026-12-31T23:59:59+08:00"));
         assert_eq!(iso8601(last_second + 1).as_deref(), Some("2027-01-01T00:00:00+08:00"));
+        assert_eq!(zulu(last_second).as_deref(), Some("2026-12-31T15:59:59.000000Z"));
         assert_eq!(day_start(last_second), last_second + 1 - DAY);
         assert_eq!(day_start(last_second + 1), last_second + 1);
         for at in [0, 1_000_000_007, last_second, 2_147_483_647] {

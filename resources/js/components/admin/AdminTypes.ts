@@ -1,3 +1,5 @@
+import type { PackageModel } from '../../packages';
+
 export type AdminTabKey =
     | 'overview'
     | 'users'
@@ -110,15 +112,34 @@ export interface AdminPlan {
     subscriber_count?: number;
 }
 
+export type QuotaType = 'unknown' | 'finite_total' | 'unlimited_fup';
+export type PackagePeriod = 'month_price' | 'quarter_price' | 'half_year_price' | 'year_price';
+
+/** The price of a plan for one period, and why it cannot be a reference for packages. */
+export interface PackageOffer {
+    period: PackagePeriod;
+    price_usd: number | null;
+    price_toman: number | null;
+    reasons: string[];
+}
+
+/** What tailored packages are priced by. */
 export interface CustomPlanConfig {
-    enabled: boolean;
-    exchange_rate: number;
-    min_gb: number;
-    max_gb: number;
-    min_days: number;
-    max_days: number;
-    cohort?: { group_id?: number | null };
-    model?: { base_usd?: number };
+    settings_revision: string;
+    source_revision: string;
+    configuration: {
+        enabled: boolean;
+        references: Array<{ plan_id: number; period: PackagePeriod }>;
+    };
+    candidates: Array<{
+        plan_id: number;
+        plan_name: string;
+        volume_gb: number;
+        quota_type: QuotaType;
+        periods: PackageOffer[];
+    }>;
+    validation: { errors: Array<{ code: string; plan_id?: number; period?: PackagePeriod }> };
+    preview: { enabled: false } | { enabled: true; model: PackageModel; exchange_rate: number };
 }
 
 export interface AdminNode {
@@ -496,6 +517,7 @@ export interface AdminProps {
     staff_tree: StaffRow[];
     plans: AdminPlan[];
     custom_plan: CustomPlanConfig;
+    custom_plan_reasons: Record<string, string>;
     nodes: AdminNode[];
     groups: ServerGroup[];
     group_usage: GroupUsageRow[];

@@ -5,7 +5,7 @@ use crate::models::{
 };
 use crate::services::{
     access, auth_api, billing, calendar, commissions,
-    delivery::{self, PACKAGE_PERIOD, wait_for_plan},
+    delivery::{self, wait_for_plan},
     exchange,
     gifts::{self, FixedGift},
     loyalty,
@@ -14,11 +14,10 @@ use crate::services::{
 };
 use icu_calendar::{Date, cal::Persian};
 use laravel::{
-    crypt, db,
+    db,
     model::{create, update},
     time::{Timestamp, ToSpan},
 };
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, ops::RangeInclusive, pin::Pin};
 use uuid::Uuid;
@@ -219,209 +218,6 @@ pub async fn plan_to_api_json(plan: &Plan, extra: Option<&PlanExtra>) -> Value {
     data
 }
 
-// ── Custom / Tailored Plans ────────────────────────────────────────────────
-
-pub fn custom_factor(volume_gb: i64, days: i32) -> f64 {
-    (((volume_gb as f64) + 150.0) / 185.0).powf(1.13) * ((days as f64) / 30.0).powf(0.20)
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CustomQuotePayload {
-    pub kind: String,
-    pub user_id: u64,
-    pub trade_no: String,
-    pub expires_at: i64,
-    pub volume_gb: i64,
-    pub duration_days: i32,
-    pub price_usd: f64,
-    pub tariff_amount: i64,
-    pub discount_amount: i64,
-    pub total_amount: i64,
-    pub exchange_rate: i64,
-    pub is_gift: bool,
-    pub coupon_code: String,
-    pub group_id: Option<i64>,
-    pub device_limit: i32,
-    pub speed_limit: i32,
-}
-
-pub async fn custom_plan_catalogue() -> laravel::Result<Value> {
-    let enabled = settings::get_bool("custom_plan_enabled", true).await?;
-    let base_usd: f64 = settings::get_or("custom_plan_base_usd", "1.5")
-        .await?
-        .parse()
-        .unwrap_or(1.5);
-    let min_gb = settings::get_i64("custom_plan_min_gb", 5).await?.clamp(1, 1024);
-    let max_gb = settings::get_i64("custom_plan_max_gb", 500).await?.clamp(min_gb, 1024);
-    let min_days = settings::get_i64("custom_plan_min_days", 7).await?.clamp(1, 365);
-    let max_days = settings::get_i64("custom_plan_max_days", 365)
-        .await?
-        .clamp(min_days, 365);
-    let group_id = settings::get_i64("custom_plan_group_id", 0).await?;
-    let device_limit = settings::get_i64("custom_plan_device_limit", 0).await?;
-    let speed_limit = settings::get_i64("custom_plan_speed_limit", 0).await?;
-    let rate = exchange::current().await?;
-    let rev = access::hash(&format!(
-        "{enabled}:{base_usd:.6}:{rate}:{min_gb}:{max_gb}:{min_days}:{max_days}:{group_id}"
-    ));
-    Ok(json!({
-        "enabled": enabled,
-        "supports_custom_gift": true,
-        "exchange_rate": rate,
-        "pricing_revision": rev,
-        "min_gb": min_gb,
-        "max_gb": max_gb,
-        "min_days": min_days,
-        "max_days": max_days,
-        "model": { "base_usd": base_usd },
-        "cohort": {
-            "group_id": (group_id > 0).then_some(group_id),
-            "device_limit": device_limit,
-            "speed_limit": speed_limit,
-        }
-    }))
-}
-
-pub async fn custom_plan_quote(
-    user_id: u64,
-    volume_gb: i64,
-    days: i32,
-    coupon_code: Option<&str>,
-    is_gift: bool,
-) -> laravel::Result<Value> {
-    let cat = custom_plan_catalogue().await?;
-    if !cat["enabled"].as_bool().unwrap_or(false) {
-        return Err(laravel::abort_with(503, "بستهٔ دست‌دوز غیرفعال است."));
-    }
-    let min_gb = cat["min_gb"].as_i64().unwrap_or(1);
-    let max_gb = cat["max_gb"].as_i64().unwrap_or(1024);
-    let min_days = cat["min_days"].as_i64().unwrap_or(1) as i32;
-    let max_days = cat["max_days"].as_i64().unwrap_or(365) as i32;
-    if !(min_gb..=max_gb).contains(&volume_gb) || !(min_days..=max_days).contains(&days) {
-        return Err(laravel::abort_with(422, "حجم یا مدت انتخابی خارج از محدوده است."));
-    }
-    if is_gift && coupon_code.is_some_and(|c| !c.trim().is_empty()) {
-        return Err(laravel::abort_with(
-            422,
-            "برای خرید هدیه نمی‌توان از کد تخفیف استفاده کرد.",
-        ));
-    }
-
-    let base_usd = cat["model"]["base_usd"].as_f64().unwrap_or(1.5);
-    let rate = cat["exchange_rate"].as_i64().unwrap_or(80_000);
-    let usd = base_usd * custom_factor(volume_gb, days);
-    let tariff = (((usd * rate as f64) / 1000.0).floor() as i64 * 1000).max(1000);
-    let profile = auth_api::ensure_profile(user_id).await?;
-
-    let mut discount = 0_i64;
-    if !is_gift {
-        if let Some(code) = coupon_code.map(str::trim).filter(|s| !s.is_empty()) {
-            let coupon = validate_coupon(code, user_id, None, Some(PACKAGE_PERIOD)).await?;
-            if coupon.is_gift {
-                return Err(laravel::abort_with(422, "کد هدیه روی بسته دست‌دوز قابل استفاده نیست."));
-            }
-            discount = coupon_value(&coupon, tariff).round() as i64;
-        }
-        if profile.discount > 0 {
-            let vip = ((tariff as f64) * (profile.discount.min(100) as f64) / 100.0).round() as i64;
-            discount = discount.saturating_add(vip);
-        }
-    }
-    discount = discount.min(tariff);
-    let total = tariff - discount;
-    let wallet = billing::balance(user_id).await?.max(0);
-    let balance_amount = if profile.is_staff { 0 } else { wallet.min(total) };
-    let expires_at = laravel::now().timestamp().as_second() + 900;
-    let payload = CustomQuotePayload {
-        kind: "custom-quote-v1".into(),
-        user_id,
-        trade_no: generate_trade_no(),
-        expires_at,
-        volume_gb,
-        duration_days: days,
-        price_usd: usd,
-        tariff_amount: tariff,
-        discount_amount: discount,
-        total_amount: total,
-        exchange_rate: rate,
-        is_gift,
-        coupon_code: coupon_code.unwrap_or("").trim().to_owned(),
-        group_id: cat["cohort"]["group_id"].as_i64(),
-        device_limit: cat["cohort"]["device_limit"].as_i64().unwrap_or(0) as i32,
-        speed_limit: cat["cohort"]["speed_limit"].as_i64().unwrap_or(0) as i32,
-    };
-    let token =
-        crypt::encrypt_string(&serde_json::to_string(&payload).unwrap_or_default()).map_err(|_| laravel::abort(500))?;
-    let sub = Subscription::first_where(Subscription::user_id.eq(user_id)).await?;
-    let will_reserve = !is_gift && sub.as_ref().is_some_and(wait_for_plan);
-
-    Ok(json!({
-        "quote_token": token,
-        "expires_at": expires_at,
-        "volume_gb": volume_gb,
-        "duration_days": days,
-        "price_usd": (usd * 10000.0).round() / 10000.0,
-        "tariff_amount": tariff,
-        "discount_amount": discount,
-        "total_amount": total,
-        "balance_amount": balance_amount,
-        "payable_amount": total - balance_amount,
-        "wallet_balance": wallet,
-        "wallet_eligible": !profile.is_staff,
-        "pricing_revision": cat["pricing_revision"],
-        "is_gift": is_gift,
-        "purpose": if is_gift { "gift" } else { "self" },
-        "will_reserve": will_reserve,
-    }))
-}
-
-async fn ensure_custom_template_plan(
-    group_id: Option<i64>,
-    device_limit: i32,
-    speed_limit: i32,
-) -> laravel::Result<Plan> {
-    let key = access::hash(&format!("custom:{group_id:?}:{device_limit}:{speed_limit}"));
-    if let Some(pe) = PlanExtra::first_where(PlanExtra::custom_key.eq(&key)).await?
-        && let Some(p) = Plan::find(pe.plan_id).await?
-    {
-        return Ok(p);
-    }
-    let plan = create!(Plan {
-        name: "تعرفه دست‌دوز",
-        quota_gib: 1_i64,
-        months: 1_i32,
-        price: 0_i64,
-        enabled: false,
-    })
-    .await?;
-    create!(PlanExtra {
-        plan_id: plan.id,
-        group_id,
-        content: "تعرفه اختصاصی",
-        sort: 999_i32,
-        capacity_limit: None::<i32>,
-        speed_limit: (speed_limit > 0).then_some(speed_limit),
-        device_limit: (device_limit > 0).then_some(device_limit),
-        reset_traffic_method: Some(2_i32),
-        renew: false,
-        show: false,
-        carry_over_days: false,
-        month_price: None::<i64>,
-        quarter_price: None::<i64>,
-        half_year_price: None::<i64>,
-        year_price: None::<i64>,
-        two_year_price: None::<i64>,
-        three_year_price: None::<i64>,
-        onetime_price: None::<i64>,
-        reset_price: None::<i64>,
-        usd_prices_json: "{}",
-        last_exchange_rate: 0_i64,
-        custom_key: Some(key),
-    })
-    .await?;
-    Ok(plan)
-}
-
 async fn ensure_system_zero_plan() -> laravel::Result<Plan> {
     let key = "system_zero_plan";
     if let Some(pe) = PlanExtra::first_where(PlanExtra::custom_key.eq(key)).await?
@@ -516,7 +312,7 @@ pub async fn validate_coupon(
 }
 
 /// What a coupon takes off this price. It is rounded together with the customer's own discount.
-fn coupon_value(coupon: &Coupon, price: i64) -> f64 {
+pub(super) fn coupon_value(coupon: &Coupon, price: i64) -> f64 {
     let value = coupon.value.max(0) as f64;
     match coupon.coupon_type {
         1 => value,
@@ -686,33 +482,33 @@ async fn release_coupon(order_id: u64, coupon_id: u64) -> laravel::Result<()> {
 
 /// An order about to be written.
 #[derive(Default)]
-struct NewOrder<'a> {
-    user_id: u64,
-    plan_id: u64,
-    name: &'a str,
-    period: &'a str,
-    order_type: i32,
+pub(super) struct NewOrder<'a> {
+    pub user_id: u64,
+    pub plan_id: u64,
+    pub name: &'a str,
+    pub period: &'a str,
+    pub order_type: i32,
     /// What is to be paid, from the wallet or from outside.
-    due: i64,
-    discount: i64,
-    coupon: Option<Coupon>,
+    pub due: i64,
+    pub discount: i64,
+    pub coupon: Option<Coupon>,
     /// What is left of the current plan and was taken off the price.
-    credit: Option<Credit>,
+    pub credit: Option<Credit>,
     /// The part of it the price did not need: it goes into the wallet when the order is paid.
-    refund: i64,
-    is_gift: bool,
+    pub refund: i64,
+    pub is_gift: bool,
     /// The terms that were bought, where they are not simply those of the plan.
-    snapshot: Option<String>,
-    product: Option<(u64, String)>,
-    exchange_rate: i64,
-    source: &'a str,
-    use_wallet: bool,
-    trade_no: Option<String>,
+    pub snapshot: Option<String>,
+    pub product: Option<(u64, String)>,
+    pub exchange_rate: i64,
+    pub source: &'a str,
+    pub use_wallet: bool,
+    pub trade_no: Option<String>,
 }
 
 /// Write an order, take the wallet's part of it, and note what it will earn whoever invited the
 /// customer.
-async fn place(new: NewOrder<'_>) -> laravel::Result<(Order, OrderExtra)> {
+pub(super) async fn place(new: NewOrder<'_>) -> laravel::Result<(Order, OrderExtra)> {
     // What staff have in their wallet is the money they sell with.
     let wallet = if new.use_wallet && new.due > 0 && !auth_api::ensure_profile(new.user_id).await?.is_staff {
         billing::balance(new.user_id).await?.clamp(0, new.due)
@@ -769,7 +565,7 @@ async fn place(new: NewOrder<'_>) -> laravel::Result<(Order, OrderExtra)> {
     Ok((order, extra))
 }
 
-async fn has_open_order(user_id: u64) -> laravel::Result<bool> {
+pub(super) async fn has_open_order(user_id: u64) -> laravel::Result<bool> {
     Order::query()
         .filter(Order::user_id.eq(user_id) & Order::status.is_in(["pending", "processing"]))
         .exists()
@@ -997,52 +793,6 @@ pub async fn assign_order(
             due: amount.max(0),
             exchange_rate,
             source: "admin",
-            ..NewOrder::default()
-        })
-        .await
-    })
-    .await
-}
-
-pub async fn create_custom_order(
-    user_id: u64,
-    quote_token: &str,
-    use_wallet: bool,
-    is_gift: bool,
-    source: &str,
-) -> laravel::Result<(Order, OrderExtra)> {
-    let raw = crypt::decrypt_string(quote_token).map_err(|_| refuse("توکن قیمت‌گذاری نامعتبر است."))?;
-    let quote: CustomQuotePayload = serde_json::from_str(&raw).map_err(|_| refuse("توکن قیمت‌گذاری نامعتبر است."))?;
-    let now = laravel::now().timestamp().as_second();
-    if quote.kind != "custom-quote-v1" || quote.user_id != user_id || quote.expires_at < now || quote.is_gift != is_gift
-    {
-        return Err(refuse("توکن قیمت‌گذاری منقضی یا نامعتبر است."));
-    }
-    db::transaction(async |_| {
-        refuse_second_order(user_id).await?;
-        let current = Subscription::first_where(Subscription::user_id.eq(user_id)).await?;
-        if !is_gift {
-            check_reservations(user_id, PACKAGE_PERIOD, current.as_ref()).await?;
-        }
-        let template = ensure_custom_template_plan(quote.group_id, quote.device_limit, quote.speed_limit).await?;
-        place(NewOrder {
-            user_id,
-            plan_id: template.id,
-            name: &format!("بسته دست‌دوز {}GB / {} روز", quote.volume_gb, quote.duration_days),
-            period: PACKAGE_PERIOD,
-            order_type: match current {
-                _ if is_gift => 8,
-                Some(_) => 3,
-                None => 1,
-            },
-            due: quote.total_amount,
-            discount: quote.discount_amount,
-            is_gift,
-            snapshot: Some(serde_json::to_string(&quote).map_err(|_| laravel::abort(500))?),
-            exchange_rate: quote.exchange_rate,
-            source,
-            use_wallet,
-            trade_no: Some(quote.trade_no.clone()),
             ..NewOrder::default()
         })
         .await

@@ -1,7 +1,11 @@
 //! A customer's orders as the app shows them, PHP Irboard's `User\OrderController`.
 
-use crate::models::{Coupon, Order, OrderExtra, Plan, PlanExtra, ProductDelivery};
-use crate::services::{commerce, content, gifts, plan_credit, settings};
+use crate::models::{Coupon, Order, OrderExtra, Plan, PlanExtra, ProductDelivery, ReservedPlan};
+use crate::services::{
+    calendar, commerce, content,
+    delivery::{PACKAGE_NAME, Package},
+    gifts, plan_credit, settings,
+};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
@@ -222,4 +226,35 @@ pub async fn detail(user_id: u64, trade_no: &str) -> laravel::Result<Value> {
         }
     }
     Ok(detail)
+}
+
+/// What waits for the current plan to end, the next one first.
+pub async fn waiting(user_id: u64) -> laravel::Result<Vec<Value>> {
+    let queue = ReservedPlan::query()
+        .filter(ReservedPlan::user_id.eq(user_id) & ReservedPlan::status.eq(0_i32))
+        .order_by(ReservedPlan::id.asc())
+        .get()
+        .await?;
+    let mut shown = Vec::with_capacity(queue.len());
+    for item in queue {
+        let package = item.custom_snapshot.as_deref().and_then(Package::read);
+        let plan = Plan::find(item.plan_id as u64).await?;
+        let (name, volume) = match (&package, &plan) {
+            (Some(package), _) => (PACKAGE_NAME, package.volume_gb),
+            (None, Some(plan)) => (plan.name.as_str(), plan.quota_gib),
+            (None, None) => ("نامشخص", 0),
+        };
+        shown.push(json!({
+            "id": item.id,
+            "plan_name": name,
+            "transfer_enable": volume,
+            "is_custom": package.is_some(),
+            "custom_volume_gb": package.as_ref().map(|package| package.volume_gb),
+            "custom_duration_days": package.as_ref().map(|package| package.duration_days),
+            "period": item.period,
+            "months": commerce::period_months(&item.period).unwrap_or(0),
+            "created_at": calendar::zulu(item.created_at.as_second()),
+        }));
+    }
+    Ok(shown)
 }

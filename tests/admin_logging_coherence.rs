@@ -672,20 +672,5 @@ async fn admin_api_and_web_coherence_actions(app: Application) -> laravel::Resul
     csv_resp.assert_ok();
     assert!(csv_resp.text().contains("full-admin@example.com"));
 
-    // 8. User POST /invites/custom-order
-    settings::set("custom_plan_enable", "1").await?;
-    settings::set("custom_plan_base_usd", "2").await?;
-    settings::set("custom_plan_min_gb", "10").await?;
-    settings::set("custom_plan_max_gb", "500").await?;
-    settings::set("custom_plan_min_days", "7").await?;
-    settings::set("custom_plan_max_days", "365").await?;
-    app.post("/invites/custom-order")
-        .acting_as(&user)
-        .json(json!({ "volume_gb": 50, "days": 30 }))
-        .await
-        .assert_redirect();
-    let custom_orders = Order::query().filter(Order::user_id.eq(user.id)).get().await?;
-    assert!(custom_orders.len() >= 2, "expected assigned + custom order");
-
     Ok(())
 }

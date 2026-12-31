@@ -11,6 +11,7 @@ use crate::services::payments::{
 };
 use crate::services::{
     access, auth_api, billing, commerce, content,
+    custom_plan_pricing::{self, Draft},
     delivery::{self, Lasts},
     device, exchange, logging, loyalty, media_meta, plan_credit, platform, protocols, settings,
 };
@@ -735,187 +736,28 @@ pub async fn plan_sort(headers: HeaderMap, axum::Json(body): axum::Json<Value>) 
     Ok(Json(json!({ "data": true })))
 }
 
-fn sha256_hex_str(input: &str) -> String {
-    use sha2::{Digest, Sha256};
-    Sha256::digest(input.as_bytes())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
-
-async fn build_custom_plan_envelope(override_cfg: Option<&Value>) -> laravel::Result<Value> {
-    let cat = commerce::custom_plan_catalogue().await?;
-    let enabled = override_cfg
-        .and_then(|v| v.get("enabled"))
-        .and_then(j_bool)
-        .unwrap_or_else(|| cat["enabled"].as_bool().unwrap_or(true));
-    let base_usd = override_cfg
-        .and_then(|v| v.get("base_usd"))
-        .and_then(j_f64)
-        .unwrap_or_else(|| cat["model"]["base_usd"].as_f64().unwrap_or(1.5))
-        .max(0.01);
-    let rate = cat["exchange_rate"].as_i64().unwrap_or(80_000).max(1);
-    let stored_cls: Value = serde_json::from_str(&settings::get_or("custom_plan_classifications", "[]").await?)
-        .unwrap_or_else(|_| json!([]));
-    let stored_refs: Value =
-        serde_json::from_str(&settings::get_or("custom_plan_references", "[]").await?).unwrap_or_else(|_| json!([]));
-    let classifications = override_cfg
-        .and_then(|v| v.get("classifications"))
-        .filter(|v| v.is_array())
-        .cloned()
-        .unwrap_or(stored_cls);
-    let references = override_cfg
-        .and_then(|v| v.get("references"))
-        .filter(|v| v.is_array())
-        .cloned()
-        .unwrap_or(stored_refs);
-
-    let plans = Plan::query().order_by(Plan::id.asc()).get().await?;
-    let extras: BTreeMap<u64, PlanExtra> = PlanExtra::query()
-        .get()
-        .await?
-        .into_iter()
-        .map(|e| (e.plan_id, e))
-        .collect();
-    let cls_map: BTreeMap<u64, String> = classifications
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|x| {
-                    let pid = x.get("plan_id").and_then(j_u64)?;
-                    let qt = x.get("quota_type").and_then(Value::as_str)?;
-                    Some((pid, qt.to_owned()))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut candidates = Vec::new();
-    let mut source_points = Vec::new();
-    for p in &plans {
-        let ex = extras.get(&p.id);
-        if ex.is_some_and(|e| e.custom_key.is_some()) {
-            continue;
-        }
-        let quota_type = cls_map.get(&p.id).cloned().unwrap_or_else(|| "finite_total".into());
-        let mut periods = Vec::new();
-        for (period, days, raw_price) in [
-            ("month_price", 30_i32, ex.and_then(|e| e.month_price).or(Some(p.price))),
-            ("quarter_price", 90, ex.and_then(|e| e.quarter_price)),
-            ("half_year_price", 180, ex.and_then(|e| e.half_year_price)),
-            ("year_price", 365, ex.and_then(|e| e.year_price)),
-            ("two_year_price", 730, ex.and_then(|e| e.two_year_price)),
-            ("three_year_price", 1095, ex.and_then(|e| e.three_year_price)),
-        ] {
-            if let Some(price_val) = raw_price.filter(|&v| v > 0) {
-                let usd = (price_val as f64 / rate as f64 * 100.0).round() / 100.0;
-                periods.push(json!({
-                    "period": period,
-                    "duration_days": days,
-                    "price": price_val,
-                    "price_usd": usd,
-                    "eligible": quota_type == "finite_total",
-                    "reasons": if quota_type == "finite_total" { json!([]) } else { json!(["not_finite_total"]) },
-                }));
-                source_points.push(json!({
-                    "plan_id": p.id,
-                    "period": period,
-                    "volume_gb": p.quota_gib,
-                    "duration_days": days,
-                    "price_usd": usd,
-                }));
-            }
-        }
-        candidates.push(json!({
-            "plan_id": p.id,
-            "plan_name": p.name,
-            "volume_gb": p.quota_gib,
-            "quota_type": quota_type,
-            "cohort": {
-                "group_id": ex.and_then(|e| e.group_id),
-                "device_limit": ex.and_then(|e| e.device_limit),
-                "speed_limit": ex.and_then(|e| e.speed_limit),
-            },
-            "periods": periods,
-        }));
-    }
-    let settings_revision = sha256_hex_str(&format!("{enabled}:{base_usd:.6}:{classifications}:{references}"));
-    let source_revision = sha256_hex_str(&format!("{rate}:{}", plans.len()));
-    Ok(json!({
-        "capable": true,
-        "settings_revision": settings_revision,
-        "source_revision": source_revision,
-        "configuration": {
-            "enabled": enabled,
-            "classifications": classifications,
-            "references": references,
-        },
-        "candidates": candidates,
-        "validation": {
-            "valid": true,
-            "errors": [],
-        },
-        "preview": {
-            "enabled": enabled,
-            "exchange_rate": rate,
-            "model": {
-                "base_usd": base_usd,
-                "offset_gb": 150,
-                "reference_gb": 185,
-                "reference_days": 30,
-                "alpha": 1.13,
-                "beta": 0.2,
-            },
-            "source_points": source_points,
-        },
-        "enabled": enabled,
-        "exchange_rate": rate,
-        "min_gb": cat["min_gb"],
-        "max_gb": cat["max_gb"],
-        "min_days": cat["min_days"],
-        "max_days": cat["max_days"],
-        "model": { "base_usd": base_usd },
-        "cohort": cat["cohort"],
-    }))
-}
-
 pub async fn plan_custom_fetch(
     headers: HeaderMap,
     UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
 ) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
-    Ok(Json(json!({ "data": build_custom_plan_envelope(None).await? })))
+    Ok(Json(json!({ "data": custom_plan_pricing::fetch().await? })))
+}
+
+fn pricing_draft(body: &Value) -> laravel::Result<Draft<'_>> {
+    let missing = || laravel::abort_with(422, "فرم تنظیمات بستهٔ دست‌دوز کامل نیست.");
+    let revision = |key: &str| body.get(key).and_then(Value::as_str).ok_or_else(missing);
+    Ok(Draft {
+        configuration: body.get("configuration").ok_or_else(missing)?,
+        settings_revision: revision("settings_revision")?,
+        source_revision: revision("source_revision")?,
+    })
 }
 
 pub async fn plan_custom_save(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
-    let cfg = body.get("configuration").unwrap_or(&body);
-    for (src, dst) in [
-        ("enabled", "custom_plan_enabled"),
-        ("base_usd", "custom_plan_base_usd"),
-        ("min_gb", "custom_plan_min_gb"),
-        ("max_gb", "custom_plan_max_gb"),
-        ("min_days", "custom_plan_min_days"),
-        ("max_days", "custom_plan_max_days"),
-        ("group_id", "custom_plan_group_id"),
-        ("device_limit", "custom_plan_device_limit"),
-        ("speed_limit", "custom_plan_speed_limit"),
-    ] {
-        if let Some(v) = cfg.get(src).or_else(|| body.get(src)) {
-            let s = match v {
-                Value::Bool(b) => if *b { "1" } else { "0" }.into(),
-                Value::String(st) => st.clone(),
-                other => other.to_string(),
-            };
-            settings::set(dst, s).await?;
-        }
-    }
-    if let Some(cls) = cfg.get("classifications").filter(|v| v.is_array()) {
-        settings::set("custom_plan_classifications", cls.to_string()).await?;
-    }
-    if let Some(refs) = cfg.get("references").filter(|v| v.is_array()) {
-        settings::set("custom_plan_references", refs.to_string()).await?;
-    }
-    Ok(Json(json!({ "data": build_custom_plan_envelope(None).await? })))
+    let saved = custom_plan_pricing::save(pricing_draft(&body)?).await?;
+    Ok(Json(json!({ "data": saved })))
 }
 
 pub async fn plan_custom_preview(
@@ -923,23 +765,8 @@ pub async fn plan_custom_preview(
     axum::Json(body): axum::Json<Value>,
 ) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
-    let cfg = body.get("configuration").unwrap_or(&body);
-    let mut env = build_custom_plan_envelope(Some(cfg)).await?;
-    let base_usd = env["preview"]["model"]["base_usd"].as_f64().unwrap_or(1.5);
-    let rate = env["preview"]["exchange_rate"].as_i64().unwrap_or(80_000);
-    let samples = [(20, 30), (50, 30), (100, 30), (100, 90), (200, 180)];
-    let rows: Vec<Value> = samples
-        .into_iter()
-        .map(|(gb, days)| {
-            let usd = base_usd * commerce::custom_factor(gb, days);
-            let toman = ((usd * rate as f64) / 1000.0).floor() as i64 * 1000;
-            json!({ "volume_gb": gb, "duration_days": days, "usd": (usd * 100.0).round() / 100.0, "price": toman })
-        })
-        .collect();
-    if let Some(obj) = env.as_object_mut() {
-        obj.insert("samples".into(), json!(rows));
-    }
-    Ok(Json(json!({ "data": env })))
+    let shown = custom_plan_pricing::preview(pricing_draft(&body)?).await?;
+    Ok(Json(json!({ "data": shown })))
 }
 
 // ── Servers (ALL 25 Protocols), Groups, Routes & Tunnels ───────────────────

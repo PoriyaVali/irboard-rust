@@ -2,6 +2,7 @@ import { Form, Link } from '@inertiajs/react';
 import { useState } from 'react';
 import { money, number } from '../../Panel';
 import type { AdminPlan, CustomPlanConfig, ServerGroup } from './AdminTypes';
+import { PackagePricing } from './PackagePricing';
 
 interface Props {
     basePath: string;
@@ -9,9 +10,10 @@ interface Props {
     plans: AdminPlan[];
     groups: ServerGroup[];
     customPlan: CustomPlanConfig;
+    packageReasons: Record<string, string>;
 }
 
-export function PlansTab({ basePath, currency, plans, groups, customPlan }: Props) {
+export function PlansTab({ basePath, currency, plans, groups, customPlan, packageReasons }: Props) {
     const [editing, setEditing] = useState<AdminPlan | null>(null);
 
     return (
@@ -227,66 +229,14 @@ export function PlansTab({ basePath, currency, plans, groups, customPlan }: Prop
                     </Form>
                 </section>
 
-                <section className="box">
-                    <h2>تنظیمات پلن سفارشی (Custom Plan)</h2>
-                    <Form action={`${basePath}/plans/custom`} method="post">
-                        {({ processing }) => (
-                            <>
-                                <label>
-                                    وضعیت فروش پلن سفارشی
-                                    <select name="enable" defaultValue={customPlan.enabled ? '1' : '0'}>
-                                        <option value="1">فعال</option>
-                                        <option value="0">غیرفعال</option>
-                                    </select>
-                                </label>
-                                <label>
-                                    قیمت پایه دلاری (Base USD)
-                                    <input
-                                        name="base_usd"
-                                        dir="ltr"
-                                        defaultValue={String(customPlan.model?.base_usd ?? 2.5)}
-                                    />
-                                </label>
-                                <label>
-                                    حداقل / حداکثر حجم (GB)
-                                    <div className="flex gap-2">
-                                        <input name="min_gb" type="number" min={1} defaultValue={customPlan.min_gb} />
-                                        <input name="max_gb" type="number" min={1} defaultValue={customPlan.max_gb} />
-                                    </div>
-                                </label>
-                                <label>
-                                    حداقل / حداکثر مدت (روز)
-                                    <div className="flex gap-2">
-                                        <input
-                                            name="min_days"
-                                            type="number"
-                                            min={1}
-                                            defaultValue={customPlan.min_days}
-                                        />
-                                        <input
-                                            name="max_days"
-                                            type="number"
-                                            min={1}
-                                            defaultValue={customPlan.max_days}
-                                        />
-                                    </div>
-                                </label>
-                                <label>
-                                    گروه سرور اختصاصی
-                                    <select name="group_id" defaultValue={customPlan.cohort?.group_id ?? 0}>
-                                        <option value={0}>پیش‌فرض</option>
-                                        {groups.map((g) => (
-                                            <option key={g.id} value={g.id}>
-                                                {g.name}
-                                            </option>
-                                        ))}
-                                    </select>
-                                </label>
-                                <button disabled={processing}>ذخیره تنظیمات سفارشی</button>
-                            </>
-                        )}
-                    </Form>
-                </section>
+                {/* A form filled in on settings that have changed since starts anew. */}
+                <PackagePricing
+                    key={customPlan.settings_revision}
+                    basePath={basePath}
+                    currency={currency}
+                    customPlan={customPlan}
+                    reasons={packageReasons}
+                />
             </div>
         </div>
     );

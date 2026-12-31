@@ -636,8 +636,12 @@ async fn umi_admin_and_user_wire_compatibility_endpoints(app: Application) -> la
     assert_eq!(env_data["capable"].as_bool(), Some(true));
     assert_eq!(env_data["settings_revision"].as_str().unwrap_or("").len(), 64);
     assert_eq!(env_data["source_revision"].as_str().unwrap_or("").len(), 64);
-    assert!(env_data["configuration"]["enabled"].is_boolean());
-    assert!(env_data["preview"]["model"]["offset_gb"].as_i64() == Some(150));
+    assert_eq!(env_data["configuration"]["enabled"], false);
+    assert_eq!(env_data["preview"], json!({ "enabled": false }));
+    let candidate = &env_data["candidates"][0];
+    assert_eq!(candidate["plan_id"].as_u64(), Some(plan_id));
+    assert_eq!(candidate["periods"][0]["price_usd"], 3.0);
+    assert_eq!(candidate["periods"][0]["price_source"], "usd");
 
     // Coupon generate with string value via form-urlencoded
     let coupon = app

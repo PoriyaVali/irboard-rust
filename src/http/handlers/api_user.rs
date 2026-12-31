@@ -5,8 +5,8 @@ use crate::models::{
 };
 use crate::services::payments::{self, Checkout, cards, receipts};
 use crate::services::{
-    access, auth_api, billing, commerce, commissions, content, giftcards, loyalty, order_view, platform, protocols,
-    settings,
+    access, auth_api, billing, commerce, commissions, content, custom_plans, giftcards, loyalty, order_view, platform,
+    protocols, settings,
 };
 use axum::{
     extract::Query as UrlQuery,
@@ -35,6 +35,11 @@ fn j_bool(v: &Value) -> Option<bool> {
         },
         _ => None,
     }
+}
+
+/// A whole number. A fraction is refused, not rounded.
+fn j_whole(v: &Value) -> Option<i64> {
+    v.as_i64().or_else(|| v.as_str()?.trim().parse().ok())
 }
 
 pub async fn info(headers: HeaderMap, UrlQuery(q): UrlQuery<BTreeMap<String, String>>) -> laravel::Result<Json<Value>> {
@@ -375,12 +380,7 @@ pub async fn reserved_plans(
     UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
 ) -> laravel::Result<Json<Value>> {
     let auth = auth_api::authenticate(&headers, q_auth(&q)).await?;
-    let rows = ReservedPlan::query()
-        .filter(ReservedPlan::user_id.eq(auth.user.id))
-        .order_by(ReservedPlan::id.desc())
-        .get()
-        .await?;
-    Ok(Json(json!({ "data": rows })))
+    Ok(Json(json!({ "data": order_view::waiting(auth.user.id).await? })))
 }
 
 pub async fn wallet_history(
@@ -521,7 +521,7 @@ pub async fn plan_custom_catalogue(
     UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
 ) -> laravel::Result<Json<Value>> {
     let _auth = auth_api::authenticate(&headers, q_auth(&q)).await?;
-    Ok(Json(json!({ "data": commerce::custom_plan_catalogue().await? })))
+    Ok(Json(json!({ "data": custom_plans::catalogue().await? })))
 }
 
 pub async fn plan_custom_quote(
@@ -529,12 +529,18 @@ pub async fn plan_custom_quote(
     axum::Json(body): axum::Json<Value>,
 ) -> laravel::Result<Json<Value>> {
     let auth = auth_api::authenticate(&headers, body.get("auth_data").and_then(Value::as_str)).await?;
-    let volume = body.get("volume_gb").and_then(Value::as_i64).unwrap_or(0);
-    let days = body.get("duration_days").and_then(Value::as_i64).unwrap_or(0) as i32;
-    let coupon = body.get("coupon_code").and_then(Value::as_str);
-    let is_gift = body.get("is_gift").and_then(j_bool).unwrap_or(false);
-    let q = commerce::custom_plan_quote(auth.user.id, volume, days, coupon, is_gift).await?;
-    Ok(Json(json!({ "data": q })))
+    let wish = custom_plans::Wish {
+        volume_gb: body.get("volume_gb").and_then(j_whole).unwrap_or(0),
+        duration_days: body.get("duration_days").and_then(j_whole).unwrap_or(0),
+        pricing_revision: body
+            .get("pricing_revision")
+            .and_then(Value::as_str)
+            .ok_or_else(|| laravel::abort_with(422, "نسخهٔ تعرفه‌ها فرستاده نشده است."))?,
+        coupon_code: body.get("coupon_code").and_then(Value::as_str).unwrap_or(""),
+        is_gift: body.get("is_gift").and_then(j_bool).unwrap_or(false),
+    };
+    let quote = custom_plans::quote(auth.user.id, wish).await?;
+    Ok(Json(json!({ "data": quote })))
 }
 
 // ── Orders & Checkout ──────────────────────────────────────────────────────
@@ -544,10 +550,7 @@ pub async fn order_save(headers: HeaderMap, axum::Json(body): axum::Json<Value>)
     let plan_id = body.get("plan_id").and_then(protocols::val_to_u64).unwrap_or(0);
     let period = body.get("period").and_then(Value::as_str).unwrap_or("month_price");
     let coupon = body.get("coupon_code").and_then(Value::as_str);
-    // A fraction of a toman is refused, not rounded.
-    let deposit_amount = body
-        .get("deposit_amount")
-        .and_then(|amount| amount.as_i64().or_else(|| amount.as_str()?.trim().parse().ok()));
+    let deposit_amount = body.get("deposit_amount").and_then(j_whole);
     let is_gift = body.get("is_gift").and_then(j_bool).unwrap_or(false);
     let source = body.get("source").and_then(Value::as_str).unwrap_or("api");
     let use_wallet = body.get("use_wallet").and_then(j_bool).unwrap_or(true);
@@ -576,24 +579,31 @@ pub async fn order_save_custom(
     headers: HeaderMap,
     axum::Json(body): axum::Json<Value>,
 ) -> laravel::Result<Json<Value>> {
-    let auth = auth_api::authenticate(&headers, body.get("auth_data").and_then(Value::as_str)).await?;
-    let token = body
-        .get("quote_token")
-        .and_then(Value::as_str)
-        .ok_or_else(|| laravel::abort_with(422, "توکن قیمت‌گذاری الزامی است."))?;
-    let use_wallet = body.get("use_wallet").and_then(j_bool).unwrap_or(true);
-    let is_gift = body.get("is_gift").and_then(j_bool).unwrap_or(false);
-    let source = body.get("source").and_then(Value::as_str).unwrap_or("api");
-    let (_order, extra) = commerce::create_custom_order(auth.user.id, token, use_wallet, is_gift, source).await?;
-    Ok(Json(json!({ "data": extra.trade_no })))
+    if body.get("is_gift").and_then(j_bool).unwrap_or(false) {
+        return Err(laravel::abort_with(422, "برای هدیه از بخش خرید هدیه استفاده کنید."));
+    }
+    save_custom(headers, body, false).await
 }
 
 pub async fn order_save_custom_gift(
     headers: HeaderMap,
-    axum::Json(mut body): axum::Json<Value>,
+    axum::Json(body): axum::Json<Value>,
 ) -> laravel::Result<Json<Value>> {
-    body["is_gift"] = json!(true);
-    order_save_custom(headers, axum::Json(body)).await
+    save_custom(headers, body, true).await
+}
+
+async fn save_custom(headers: HeaderMap, body: Value, is_gift: bool) -> laravel::Result<Json<Value>> {
+    let auth = auth_api::authenticate(&headers, body.get("auth_data").and_then(Value::as_str)).await?;
+    let text = |key: &str| body.get(key).and_then(Value::as_str);
+    let purchase = custom_plans::Purchase {
+        quote_token: text("quote_token").ok_or_else(|| laravel::abort_with(422, "پیش‌فاکتور فرستاده نشده است."))?,
+        coupon_code: text("coupon_code").unwrap_or(""),
+        is_gift,
+        use_wallet: body.get("use_wallet").and_then(j_bool).unwrap_or(true),
+        source: text("source").unwrap_or("api"),
+    };
+    let (_order, extra) = custom_plans::save(auth.user.id, purchase).await?;
+    Ok(Json(json!({ "data": extra.trade_no })))
 }
 
 pub async fn order_checkout(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {

@@ -12,8 +12,12 @@ use crate::services::payments::{
 };
 use crate::services::{
     auth_api, billing, commerce, commissions, content,
+    custom_plan_pricing::{self, Draft},
+    custom_plans::{self, Purchase, Wish},
     delivery::{self, Lasts},
-    device, exchange, giftcards, logging, loyalty, platform, protocols, settings,
+    device, exchange, giftcards, logging, loyalty, platform, protocols,
+    refusal::Refusal,
+    settings,
 };
 use axum::extract::Query as UrlQuery;
 use axum::http::header;
@@ -49,6 +53,15 @@ async fn admin_redirect(tab: &str) -> Redirect {
 
 fn flash(session: &Session, msg: impl Into<String>) {
     session.put("status", msg.into());
+}
+
+/// Say why something was refused on the page it was asked for.
+fn refused_on_page(session: &Session, error: laravel::Error, page: &str) -> laravel::Result<Redirect> {
+    if !error.is::<Refusal>() && !error.status().is_client_error() {
+        return Err(error);
+    }
+    flash(session, error.to_string());
+    Ok(Redirect::to(page))
 }
 
 // ── Storefront, App Store & Music Page (/store) ────────────────────────────
@@ -110,7 +123,7 @@ pub async fn invites_show(user: Authenticated<User>) -> laravel::Result<Page> {
     let loyalty = loyalty::info(uid).await?;
     let loyalty_logs = loyalty::history(uid, 1, None).await?["data"].take();
     let addons = commerce::addon_list(uid).await?;
-    let custom_plan = commerce::custom_plan_catalogue().await?;
+    let custom_plan = custom_plans::catalogue().await?;
     Ok(inertia::render(
         "Invites",
         props! {
@@ -187,8 +200,9 @@ pub async fn addon_disable_web(user: Authenticated<User>, Params(gid): Params<u6
 #[validate(anyone)]
 pub struct CustomOrderInput {
     volume_gb: i64,
-    days: Option<i64>,
-    duration_days: Option<i64>,
+    duration_days: i64,
+    #[validate(required, max_length(64))]
+    pricing_revision: String,
 }
 
 pub async fn invites_custom_order_web(
@@ -196,13 +210,28 @@ pub async fn invites_custom_order_web(
     session: Session,
     Valid(form): Valid<CustomOrderInput>,
 ) -> laravel::Result<Redirect> {
-    let days = form.duration_days.or(form.days).unwrap_or(30) as i32;
-    let quote = commerce::custom_plan_quote(user.id, form.volume_gb, days, None, false).await?;
-    let token = quote
-        .get("quote_token")
-        .and_then(Value::as_str)
-        .ok_or_else(|| laravel::abort(500))?;
-    let (order, _extra) = commerce::create_custom_order(user.id, token, true, false, "web").await?;
+    let wish = Wish {
+        volume_gb: form.volume_gb,
+        duration_days: form.duration_days,
+        pricing_revision: &form.pricing_revision,
+        coupon_code: "",
+        is_gift: false,
+    };
+    let quote = match custom_plans::quote(user.id, wish).await {
+        Ok(quote) => quote,
+        Err(error) => return refused_on_page(&session, error, "/invites"),
+    };
+    let purchase = Purchase {
+        quote_token: quote["quote_token"].as_str().unwrap_or_default(),
+        coupon_code: "",
+        is_gift: false,
+        use_wallet: true,
+        source: "web",
+    };
+    let order = match custom_plans::save(user.id, purchase).await {
+        Ok((order, _)) => order,
+        Err(error) => return refused_on_page(&session, error, "/invites"),
+    };
     if order.status == "paid" {
         flash(&session, "اشتراک سفارشی خریداری و فعال شد.");
     } else if billing::balance(user.id).await? >= order.amount {
@@ -492,7 +521,8 @@ pub async fn render_admin_page(user_id: u64, q: BTreeMap<String, String>) -> lar
         v["subscriber_count"] = json!(active_count);
         plans.push(v);
     }
-    let custom_plan = commerce::custom_plan_catalogue().await?;
+    let custom_plan = custom_plan_pricing::fetch().await?;
+    let custom_plan_reasons = BTreeMap::from(custom_plan_pricing::REASONS);
 
     let nodes: Vec<Value> = protocols::load_full_nodes()
         .await?
@@ -734,6 +764,7 @@ pub async fn render_admin_page(user_id: u64, q: BTreeMap<String, String>) -> lar
             staff_tree,
             plans,
             custom_plan,
+            custom_plan_reasons,
             nodes,
             groups,
             group_usage,
@@ -2310,13 +2341,11 @@ pub async fn admin_plan_drop(
 #[laravel::input]
 #[validate(anyone)]
 pub struct AdminCustomPlanInput {
-    enable: Option<String>,
-    base_usd: Option<String>,
-    min_gb: Option<i64>,
-    max_gb: Option<i64>,
-    min_days: Option<i64>,
-    max_days: Option<i64>,
-    group_id: Option<i64>,
+    configuration: Value,
+    #[validate(required, max_length(64))]
+    settings_revision: String,
+    #[validate(required, max_length(64))]
+    source_revision: String,
 }
 
 pub async fn admin_custom_plan_save(
@@ -2325,29 +2354,16 @@ pub async fn admin_custom_plan_save(
     Valid(form): Valid<AdminCustomPlanInput>,
 ) -> laravel::Result<Redirect> {
     require_web_admin(user.id).await?;
-    if let Some(en) = form.enable.as_deref() {
-        let flag = if matches!(en, "1" | "true" | "on") { "1" } else { "0" };
-        settings::set("custom_plan_enable", flag).await?;
+    let draft = Draft {
+        configuration: &form.configuration,
+        settings_revision: &form.settings_revision,
+        source_revision: &form.source_revision,
+    };
+    match custom_plan_pricing::save(draft).await {
+        Ok(_) => flash(&session, "تنظیمات تعرفه دست‌دوز ذخیره شد."),
+        Err(error) if error.is::<Refusal>() => flash(&session, error.to_string()),
+        Err(error) => return Err(error),
     }
-    if let Some(v) = form.base_usd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        settings::set("custom_plan_base_usd", v).await?;
-    }
-    if let Some(v) = form.min_gb {
-        settings::set("custom_plan_min_gb", v.max(1).to_string()).await?;
-    }
-    if let Some(v) = form.max_gb {
-        settings::set("custom_plan_max_gb", v.max(1).to_string()).await?;
-    }
-    if let Some(v) = form.min_days {
-        settings::set("custom_plan_min_days", v.max(1).to_string()).await?;
-    }
-    if let Some(v) = form.max_days {
-        settings::set("custom_plan_max_days", v.max(1).to_string()).await?;
-    }
-    if let Some(v) = form.group_id {
-        settings::set("custom_plan_group_id", v.max(0).to_string()).await?;
-    }
-    flash(&session, "تنظیمات پلن سفارشی ذخیره شد.");
     Ok(admin_redirect("plans").await)
 }
 

@@ -23,7 +23,6 @@ async fn custom_plan_gift_reserved_coupons_giftcards_invites_and_loyalty(app: Ap
     settings::set("loyalty_enable", "1").await?;
     settings::set("loyalty_toman_per_point", "100").await?;
     settings::set("loyalty_gb_points", "10").await?;
-    settings::set("custom_plan_enable", "1").await?;
     settings::set("invite_commission", "10").await?;
 
     // Link buyer under referrer
@@ -154,10 +153,54 @@ async fn custom_plan_gift_reserved_coupons_giftcards_invites_and_loyalty(app: Ap
     assert_eq!(sub_after.plan_id, plan2.id);
 
     // 3. Custom tailored plan quote -> gift order -> friend redeems gift coupon!
+    let priced = app
+        .post("/api/v1/admin/plan/save")
+        .header("Authorization", &admin_jwt)
+        .json(json!({
+            "name": "35 GB",
+            "transfer_enable": 35,
+            "month_price": 90_000,
+            "group_id": 1,
+            "reset_traffic_method": 2,
+            "show": 1,
+        }))
+        .await;
+    priced.assert_ok();
+    let priced = priced.json()["data"].clone();
+    let page = app
+        .get("/api/v1/admin/plan/custom/fetch")
+        .header("Authorization", &admin_jwt)
+        .await
+        .json()["data"]
+        .clone();
+    app.post("/api/v1/admin/plan/custom/save")
+        .header("Authorization", &admin_jwt)
+        .json(json!({
+            "settings_revision": page["settings_revision"],
+            "source_revision": page["source_revision"],
+            "configuration": {
+                "enabled": true,
+                "classifications": [{ "plan_id": priced, "quota_type": "finite_total" }],
+                "references": [{ "plan_id": priced, "period": "month_price" }],
+            },
+        }))
+        .await
+        .assert_ok();
+    let chart = app
+        .get("/api/v1/user/plan/custom")
+        .header("Authorization", &buyer_jwt)
+        .await
+        .json()["data"]
+        .clone();
     let quote = app
         .post("/api/v1/user/plan/custom/quote")
         .header("Authorization", &buyer_jwt)
-        .json(json!({ "volume_gb": 40, "duration_days": 30, "is_gift": true }))
+        .json(json!({
+            "volume_gb": 40,
+            "duration_days": 30,
+            "is_gift": true,
+            "pricing_revision": chart["pricing_revision"],
+        }))
         .await;
     quote.assert_ok();
     let qtoken = quote.json()["data"]["quote_token"].as_str().unwrap().to_owned();

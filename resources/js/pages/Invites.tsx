@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Form, Link } from '@inertiajs/react';
 import { Panel, money, number } from '../Panel';
+import { packagePrice, type PackageModel } from '../packages';
 
 interface InviteCode {
     id: number;
@@ -57,15 +58,72 @@ interface Props {
     };
     loyalty_logs: LoyaltyLog[];
     addons: Addon[];
-    custom_plan: {
-        enabled: boolean;
-        exchange_rate: number;
-        min_gb: number;
-        max_gb: number;
-        min_days: number;
-        max_days: number;
-        model?: { base_usd?: number };
-    };
+    custom_plan: { enabled: false } | PackageOffer;
+}
+
+/** What tailored packages cost now, and how large and long they can be. */
+interface PackageOffer {
+    enabled: true;
+    exchange_rate: number;
+    pricing_revision: string;
+    model: PackageModel;
+    bounds: Record<'volume_gb' | 'duration_days', { min: number; max: number }>;
+}
+
+function PackageOrder({ offer }: { offer: PackageOffer }) {
+    const { volume_gb: volume, duration_days: duration } = offer.bounds;
+    const [gb, setGb] = useState(50);
+    const [days, setDays] = useState(30);
+
+    return (
+        <section className="box">
+            <h2>تعرفه دست‌دوز</h2>
+            <p>
+                حجم از {number(volume.min)} تا {number(volume.max)} گیگابایت · مدت از {number(duration.min)} تا{' '}
+                {number(duration.max)} روز
+            </p>
+            <Form action="/invites/custom-order" method="post" className="grid gap-3 mt-3">
+                {({ processing, errors }) => (
+                    <>
+                        <input type="hidden" name="pricing_revision" value={offer.pricing_revision} />
+                        <label>
+                            حجم (گیگابایت): {number(gb)}
+                            <input
+                                name="volume_gb"
+                                type="range"
+                                min={volume.min}
+                                max={volume.max}
+                                value={gb}
+                                onChange={(e) => setGb(Number(e.target.value))}
+                            />
+                        </label>
+                        <label>
+                            مدت (روز): {number(days)}
+                            <input
+                                name="duration_days"
+                                type="range"
+                                min={duration.min}
+                                max={duration.max}
+                                value={days}
+                                onChange={(e) => setDays(Number(e.target.value))}
+                            />
+                        </label>
+                        <p>
+                            قیمت: <strong>{money(packagePrice(offer.model, offer.exchange_rate, gb, days))}</strong>
+                            <br />
+                            <small>تخفیف شما و موجودی کیف پول هنگام ثبت سفارش حساب می‌شود.</small>
+                        </p>
+                        {Object.values(errors).map((msg, i) => (
+                            <small key={i} role="alert">
+                                {msg}
+                            </small>
+                        ))}
+                        <button disabled={processing}>ثبت سفارش</button>
+                    </>
+                )}
+            </Form>
+        </section>
+    );
 }
 
 const rewardName = (r: Reward) =>
@@ -110,18 +168,6 @@ export default function Invites({
     addons,
     custom_plan,
 }: Props) {
-    const [gb, setGb] = useState(Math.max(50, custom_plan.min_gb || 10));
-    const [days, setDays] = useState(Math.max(30, custom_plan.min_days || 30));
-    const baseUsd = custom_plan.model?.base_usd ?? 0.03;
-    const estIrr =
-        Math.floor(
-            (baseUsd *
-                Math.pow((gb + 150) / 185, 1.13) *
-                Math.pow(days / 30, 0.2) *
-                (custom_plan.exchange_rate || 600000)) /
-                1000,
-        ) * 1000;
-
     return (
         <Panel title="دعوت، وفاداری و افزونه‌ها">
             <div className="intro">
@@ -303,52 +349,7 @@ export default function Invites({
                         ))}
                     </section>
 
-                    {custom_plan.enabled && (
-                        <section className="box">
-                            <h2>سفارش اشتراک سفارشی</h2>
-                            <p>
-                                بازه حجم: {number(custom_plan.min_gb)} تا {number(custom_plan.max_gb)} گیگابایت · بازه
-                                مدت: {number(custom_plan.min_days)} تا {number(custom_plan.max_days)} روز
-                            </p>
-                            <Form action="/invites/custom-order" method="post" className="grid gap-3 mt-3">
-                                {({ processing, errors }) => (
-                                    <>
-                                        <label>
-                                            حجم (گیگابایت): {number(gb)}
-                                            <input
-                                                name="volume_gb"
-                                                type="range"
-                                                min={custom_plan.min_gb || 10}
-                                                max={custom_plan.max_gb || 1000}
-                                                value={gb}
-                                                onChange={(e) => setGb(Number(e.target.value))}
-                                            />
-                                        </label>
-                                        <label>
-                                            مدت (روز): {number(days)}
-                                            <input
-                                                name="days"
-                                                type="range"
-                                                min={custom_plan.min_days || 7}
-                                                max={custom_plan.max_days || 365}
-                                                value={days}
-                                                onChange={(e) => setDays(Number(e.target.value))}
-                                            />
-                                        </label>
-                                        <p>
-                                            برآورد تقریبی: <strong>{money(estIrr)}</strong>
-                                        </p>
-                                        {Object.values(errors).map((msg, i) => (
-                                            <small key={i} role="alert">
-                                                {msg}
-                                            </small>
-                                        ))}
-                                        <button disabled={processing}>ثبت سفارش سفارشی</button>
-                                    </>
-                                )}
-                            </Form>
-                        </section>
-                    )}
+                    {custom_plan.enabled && <PackageOrder offer={custom_plan} />}
                 </div>
             </div>
         </Panel>

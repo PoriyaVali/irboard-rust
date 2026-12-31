@@ -332,7 +332,8 @@ pub fn toman(usd: f64, rate: i64) -> i64 {
     ((usd * rate as f64) as i64).div_euclid(1000) * 1000
 }
 
-fn usd_prices(extra: &PlanExtra) -> BTreeMap<String, f64> {
+/// The prices a plan has in dollars, by period.
+pub(super) fn usd_prices(extra: &PlanExtra) -> BTreeMap<String, f64> {
     serde_json::from_str::<BTreeMap<String, Value>>(&extra.usd_prices_json)
         .unwrap_or_default()
         .into_iter()

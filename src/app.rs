@@ -1,9 +1,10 @@
 use laravel::foundation::ApplicationBuilder;
-use laravel::{Application, inertia, model, time::ToSpan};
+use laravel::{Application, inertia, model, prelude::*, time::ToSpan};
 
 use crate::http::middleware::{ApiCompatMiddleware, AuditLogMiddleware, HandleInertiaRequests, SecurePathRewrite};
 use crate::models::User;
 use crate::routes;
+use crate::services::refusal::Refusal;
 
 laravel::db::migrations!(fn migrations = "database/migrations");
 
@@ -45,6 +46,12 @@ pub fn configure() -> ApplicationBuilder {
         })
         .with_errors(|errors, config| {
             errors.capture_backtraces(!config.app.env.is_production());
+            // The app goes by the code in the answer; a page shows the message like any other.
+            errors.dont_report::<Refusal>();
+            errors.render(|error: &Refusal, request, status| {
+                let api = request.wants_json() || request.path().starts_with("/api/");
+                api.then(|| (status, Json(error.answer())).into_response())
+            });
             errors.report_all(|err| {
                 tracing::error!(target: "irboard::error", error = %err, "unhandled application error");
             });
