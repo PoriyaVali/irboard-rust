@@ -317,7 +317,7 @@ async fn zibal_gateway_late_refund_and_card_to_card_flows(app: Application) -> l
     let o3 = app
         .post("/api/v1/user/order/save")
         .header("Authorization", &user_jwt)
-        .json(json!({ "plan_id": plan.id, "period": "month_price" }))
+        .json(json!({ "plan_id": plan.id, "period": "month_price", "use_wallet": false }))
         .await;
     o3.assert_ok();
     let trade3 = o3.json()["data"].as_str().unwrap().to_owned();

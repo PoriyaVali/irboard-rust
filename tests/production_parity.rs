@@ -246,6 +246,7 @@ async fn dynamic_secure_path_hides_default_admin_prefix(app: Application) -> lar
 
 #[laravel::test]
 async fn payment_proxy_and_all_maintenance_cron_jobs(app: Application) -> laravel::Result<()> {
+    let _disk = storage::fake("local")?;
     let admin = User::factory().create().await?;
     create!(Administrator { user_id: admin.id }).await?;
     let user = User::factory().create().await?;

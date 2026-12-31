@@ -830,12 +830,7 @@ pub async fn activate_telegram_trial(from_id: i64, user_id: u64) -> laravel::Res
         data_json: "{}",
     })
     .await?;
-    let base = settings::get_or("app_url", &laravel::config().app.url).await?;
-    let sub_url = format!(
-        "{}/api/v1/client/subscribe?token={}",
-        base.trim_end_matches('/'),
-        key.token
-    );
+    let sub_url = super::subscription_links::url(&key).await?;
     Ok((
         true,
         format!(
@@ -1022,12 +1017,10 @@ async fn telegram_help_platform(
         && let Some(user) = User::find(prof.user_id).await?
     {
         let key = auth_api::ensure_access_key(prof.user_id).await?;
-        let base = settings::get_or("app_url", &laravel::config().app.url).await?;
+        let link = super::subscription_links::url(&key).await?;
         text.push_str(&format!(
-            "\n\n🔐 اطلاعات اشتراک شما:\nایمیل: {}\nلینک اشتراک:\n{}/api/v1/client/subscribe?token={}",
-            user.email,
-            base.trim_end_matches('/'),
-            key.token
+            "\n\n🔐 اطلاعات اشتراک شما:\nایمیل: {}\nلینک اشتراک:\n{link}",
+            user.email
         ));
     }
     let mut rows = Vec::new();
@@ -1230,12 +1223,7 @@ async fn telegram_create_order(from_id: i64, plan_id: u64, period: &str) -> lara
     if order.amount == 0 || bal >= order.amount {
         commerce::open_order(order.id, Some("telegram_wallet"), order.amount > 0).await?;
         let key = auth_api::ensure_access_key(prof.user_id).await?;
-        let base = settings::get_or("app_url", &laravel::config().app.url).await?;
-        let sub_url = format!(
-            "{}/api/v1/client/subscribe?token={}",
-            base.trim_end_matches('/'),
-            key.token
-        );
+        let sub_url = super::subscription_links::url(&key).await?;
         return Ok((
             format!(
                 "سفارش {} با موفقیت از کیف پول پرداخت و اشتراک فعال شد.\nلینک اشتراک:\n{sub_url}",
@@ -1518,15 +1506,7 @@ async fn handle_telegram_webhook_inner(payload: &Value) -> laravel::Result<Value
         "/getlatesturl" => {
             if let Some(prof) = UserProfile::first_where(UserProfile::telegram_id.eq(Some(from_id))).await? {
                 let key = auth_api::ensure_access_key(prof.user_id).await?;
-                let base = settings::get_or("app_url", &laravel::config().app.url).await?;
-                (
-                    format!(
-                        "{}/api/v1/client/subscribe?token={}",
-                        base.trim_end_matches('/'),
-                        key.token
-                    ),
-                    None,
-                )
+                (super::subscription_links::url(&key).await?, None)
             } else {
                 ("ابتدا حساب خود را متصل کنید.".into(), None)
             }
@@ -2708,7 +2688,7 @@ async fn filter_users_for_tg(filter: &str) -> laravel::Result<Vec<User>> {
                 }
                 "active" => {
                     if let Some(s) = Subscription::first_where(Subscription::user_id.eq(u.id)).await?
-                        && s.expires > now
+                        && (s.expires == 0 || s.expires > now)
                     {
                         out.push(u);
                     }
@@ -2928,7 +2908,7 @@ pub async fn reseller_dashboard(staff_id: u64) -> laravel::Result<Value> {
     let mut active_users = 0usize;
     for sp in &sub_profiles {
         if let Some(sub) = Subscription::first_where(Subscription::user_id.eq(sp.user_id)).await?
-            && sub.expires > now
+            && (sub.expires == 0 || sub.expires > now)
             && sub.used_bytes < sub.quota_bytes
         {
             active_users += 1;
@@ -3183,7 +3163,7 @@ pub async fn stat_overview() -> laravel::Result<Value> {
         .await?
         .len();
     let active_subs = Subscription::query()
-        .filter(Subscription::expires.gt(now))
+        .filter(Subscription::expires.gt(now) | Subscription::expires.eq(0_i64))
         .get()
         .await?
         .into_iter()
@@ -3417,6 +3397,29 @@ pub async fn aggregate_daily_stats(day: i64) -> laravel::Result<DailyStat> {
 
 // ── MariaDB Legacy Export -> SQLite Atomic Importer ────────────────────────
 
+fn remap_legacy_id(old: u64, ids: &BTreeMap<u64, u64>) -> laravel::Result<u64> {
+    if ids.is_empty() || old == 0 {
+        return Ok(old);
+    }
+    ids.get(&old)
+        .copied()
+        .ok_or_else(|| laravel::abort_with(422, format!("شناسهٔ وابسته در فایل انتقال پیدا نشد: {old}")))
+}
+
+fn remap_legacy_list(value: &mut Value, ids: &BTreeMap<u64, u64>) -> laravel::Result<()> {
+    if let Some(items) = value.as_array_mut() {
+        for item in items {
+            let old = protocols::val_to_u64(item).ok_or_else(|| laravel::abort(422))?;
+            *item = json!(remap_legacy_id(old, ids)?);
+        }
+    } else if let Some(old) = protocols::val_to_u64(value) {
+        *value = json!([remap_legacy_id(old, ids)?]);
+    } else if !value.is_null() {
+        return Err(laravel::abort_with(422, "فهرست شناسه‌ها معتبر نیست."));
+    }
+    Ok(())
+}
+
 pub async fn import_legacy_json(data: &Value, dry_run: bool) -> laravel::Result<Value> {
     let plans_in = data.get("plans").and_then(Value::as_array).cloned().unwrap_or_default();
     let users_in = data.get("users").and_then(Value::as_array).cloned().unwrap_or_default();
@@ -3439,6 +3442,56 @@ pub async fn import_legacy_json(data: &Value, dry_run: bool) -> laravel::Result<
 
     db::transaction(async |_| {
         settings::save_bulk(&settings_in).await?;
+        let mut group_ids = BTreeMap::new();
+        let mut route_ids = BTreeMap::new();
+        let mut imported_groups = 0usize;
+        if let Some(arr) = data.get("groups").and_then(Value::as_array) {
+            for g in arr {
+                let name = g.get("name").and_then(Value::as_str).unwrap_or("گروه");
+                let price_per_gb = g.get("price_per_gb").and_then(Value::as_i64).unwrap_or(0).max(0);
+                let addon_enabled = g
+                    .get("addon_enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(price_per_gb > 0);
+                let note = g.get("addon_note").and_then(Value::as_str).unwrap_or("");
+                let group = create!(ServerGroup {
+                    name,
+                    addon_enabled,
+                    price_per_gb,
+                    addon_note: note,
+                })
+                .await?;
+                if let Some(old) = g.get("id").and_then(protocols::val_to_u64) {
+                    group_ids.insert(old, group.id);
+                }
+                imported_groups += 1;
+            }
+        }
+
+        let mut imported_routes = 0usize;
+        if let Some(arr) = data.get("routes").and_then(Value::as_array) {
+            for r in arr {
+                let remarks = r.get("remarks").and_then(Value::as_str).unwrap_or("قانون");
+                let match_rules = r
+                    .get("match")
+                    .map(|v| v.as_str().map(ToOwned::to_owned).unwrap_or_else(|| v.to_string()))
+                    .unwrap_or_else(|| "[]".into());
+                let action = r.get("action").and_then(Value::as_str).unwrap_or("block");
+                let action_value = r.get("action_value").and_then(Value::as_str);
+                let route = create!(ServerRoute {
+                    remarks,
+                    match_rules: &match_rules,
+                    action,
+                    action_value,
+                })
+                .await?;
+                if let Some(old) = r.get("id").and_then(protocols::val_to_u64) {
+                    route_ids.insert(old, route.id);
+                }
+                imported_routes += 1;
+            }
+        }
+
         let mut plan_id_map: BTreeMap<u64, u64> = BTreeMap::new();
         let mut imported_plans = 0usize;
         for p in &plans_in {
@@ -3465,17 +3518,25 @@ pub async fn import_legacy_json(data: &Value, dry_run: bool) -> laravel::Result<
             .await?;
             create!(PlanExtra {
                 plan_id: created.id,
-                group_id: p.get("group_id").and_then(Value::as_i64),
+                group_id: p
+                    .get("group_id")
+                    .and_then(protocols::val_to_u64)
+                    .map(|id| remap_legacy_id(id, &group_ids))
+                    .transpose()?
+                    .map(|id| id as i64),
                 content: p.get("content").and_then(Value::as_str).unwrap_or(""),
                 sort: p.get("sort").and_then(Value::as_i64).unwrap_or(0) as i32,
                 capacity_limit: p.get("capacity_limit").and_then(Value::as_i64).map(|v| v as i32),
                 speed_limit: p.get("speed_limit").and_then(Value::as_i64).map(|v| v as i32),
                 device_limit: p.get("device_limit").and_then(Value::as_i64).map(|v| v as i32),
                 reset_traffic_method: p.get("reset_traffic_method").and_then(Value::as_i64).map(|v| v as i32),
-                renew: true,
+                renew: p.get("renew").and_then(protocols::val_to_bool).unwrap_or(true),
                 show,
-                carry_over_days: false,
-                month_price: p.get("month_price").and_then(Value::as_i64),
+                carry_over_days: p
+                    .get("carry_over_days")
+                    .and_then(protocols::val_to_bool)
+                    .unwrap_or(false),
+                month_price: p.get("month_price").or_else(|| p.get("price")).and_then(Value::as_i64),
                 quarter_price: p.get("quarter_price").and_then(Value::as_i64),
                 half_year_price: p.get("half_year_price").and_then(Value::as_i64),
                 year_price: p.get("year_price").and_then(Value::as_i64),
@@ -3485,7 +3546,11 @@ pub async fn import_legacy_json(data: &Value, dry_run: bool) -> laravel::Result<
                 reset_price: p.get("reset_price").and_then(Value::as_i64),
                 usd_prices_json: "{}",
                 last_exchange_rate: 0_i64,
-                custom_key: None::<String>,
+                custom_key: p
+                    .get("custom_key")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
             })
             .await?;
             if legacy_id > 0 {
@@ -3515,7 +3580,11 @@ pub async fn import_legacy_json(data: &Value, dry_run: bool) -> laravel::Result<
             let pw_hash = if pw_raw.starts_with("$2y$") || pw_raw.starts_with("$2a$") || pw_raw.starts_with("$2b$") {
                 laravel::hash::PasswordHash::from(pw_raw)
             } else {
-                hash::make(if pw_raw.is_empty() { "ChangeMe123!" } else { pw_raw }).await?
+                if pw_raw.is_empty() {
+                    hash::make(&access::secret()).await?
+                } else {
+                    hash::make(pw_raw).await?
+                }
             };
             let user = create!(User {
                 name,
@@ -3523,14 +3592,41 @@ pub async fn import_legacy_json(data: &Value, dry_run: bool) -> laravel::Result<
                 password: pw_hash,
             })
             .await?;
-            let is_admin = u.get("is_admin").and_then(Value::as_i64).unwrap_or(0) != 0;
+            let is_admin = u.get("is_admin").and_then(protocols::val_to_bool).unwrap_or(false);
             if is_admin {
                 create!(Administrator { user_id: user.id }).await?;
             }
             let mut prof = auth_api::ensure_profile(user.id).await?;
+            let device_limit = u
+                .get("device_limit")
+                .and_then(Value::as_i64)
+                .unwrap_or(i64::from(prof.device_limit)) as i32;
+            let speed_limit = u
+                .get("speed_limit")
+                .and_then(Value::as_i64)
+                .unwrap_or(i64::from(prof.speed_limit)) as i32;
+            let remind_expire = u
+                .get("remind_expire")
+                .and_then(protocols::val_to_bool)
+                .unwrap_or(prof.remind_expire);
+            let remind_traffic = u
+                .get("remind_traffic")
+                .and_then(protocols::val_to_bool)
+                .unwrap_or(prof.remind_traffic);
             update!(prof {
-                banned: u.get("banned").and_then(Value::as_i64).unwrap_or(0) != 0,
-                is_staff: u.get("is_staff").and_then(Value::as_i64).unwrap_or(0) != 0,
+                device_limit,
+                speed_limit,
+                remind_expire,
+                remind_traffic,
+                group_id: u
+                    .get("group_id")
+                    .and_then(protocols::val_to_u64)
+                    .map(|id| remap_legacy_id(id, &group_ids))
+                    .transpose()?
+                    .map(|id| id as i64),
+                auto_renewal: u.get("auto_renewal").and_then(protocols::val_to_bool).unwrap_or(false),
+                banned: u.get("banned").and_then(protocols::val_to_bool).unwrap_or(false),
+                is_staff: u.get("is_staff").and_then(protocols::val_to_bool).unwrap_or(false),
                 discount: u.get("discount").and_then(Value::as_i64).unwrap_or(0) as i32,
                 commission_balance: u.get("commission_balance").and_then(Value::as_i64).unwrap_or(0),
                 telegram_id: u.get("telegram_id").and_then(Value::as_i64),
@@ -3538,7 +3634,7 @@ pub async fn import_legacy_json(data: &Value, dry_run: bool) -> laravel::Result<
             })
             .await?;
             let balance = u.get("balance").and_then(Value::as_i64).unwrap_or(0);
-            if balance > 0 {
+            if balance != 0 {
                 let reference = format!("migration:balance:{}", user.id);
                 create!(Posting {
                     user_id: user.id,
@@ -3567,7 +3663,7 @@ pub async fn import_legacy_json(data: &Value, dry_run: bool) -> laravel::Result<
                 let up = u.get("u").and_then(Value::as_i64).unwrap_or(0);
                 let down = u.get("d").and_then(Value::as_i64).unwrap_or(0);
                 let expires = u.get("expired_at").and_then(Value::as_i64).unwrap_or(0);
-                if transfer > 0 && expires > 0 {
+                if transfer > 0 && (expires > 0 || u.get("expired_at").is_some_and(Value::is_null)) {
                     create!(Subscription {
                         user_id: user.id,
                         plan_id: mapped_pid,
@@ -3589,51 +3685,25 @@ pub async fn import_legacy_json(data: &Value, dry_run: bool) -> laravel::Result<
                 .or_else(|| n.get("protocol"))
                 .and_then(Value::as_str)
                 .unwrap_or("vless");
-            if protocols::save_node(proto, n).await.is_ok() {
-                imported_nodes += 1;
+            let mut payload = n.clone();
+            let fields = payload.as_object_mut().ok_or_else(|| laravel::abort(422))?;
+            // A source row ID is never an update instruction for the destination.
+            fields.remove("id");
+            for (name, map) in [
+                ("group_id", &group_ids),
+                ("group_ids", &group_ids),
+                ("route_id", &route_ids),
+                ("route_ids", &route_ids),
+            ] {
+                if let Some(value) = fields.get_mut(name) {
+                    remap_legacy_list(value, map)?;
+                }
             }
-        }
-
-        let mut imported_groups = 0usize;
-        if let Some(arr) = data.get("groups").and_then(Value::as_array) {
-            for g in arr {
-                let name = g.get("name").and_then(Value::as_str).unwrap_or("گروه");
-                let price_per_gb = g.get("price_per_gb").and_then(Value::as_i64).unwrap_or(0).max(0);
-                let addon_enabled = g
-                    .get("addon_enabled")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(price_per_gb > 0);
-                let note = g.get("addon_note").and_then(Value::as_str).unwrap_or("");
-                create!(ServerGroup {
-                    name,
-                    addon_enabled,
-                    price_per_gb,
-                    addon_note: note,
-                })
-                .await?;
-                imported_groups += 1;
+            if let Some(id) = fields.get("plan_id").and_then(protocols::val_to_u64) {
+                fields.insert("plan_id".into(), json!(remap_legacy_id(id, &plan_id_map)?));
             }
-        }
-
-        let mut imported_routes = 0usize;
-        if let Some(arr) = data.get("routes").and_then(Value::as_array) {
-            for r in arr {
-                let remarks = r.get("remarks").and_then(Value::as_str).unwrap_or("قانون");
-                let match_rules = r
-                    .get("match")
-                    .map(|v| v.as_str().map(ToOwned::to_owned).unwrap_or_else(|| v.to_string()))
-                    .unwrap_or_else(|| "[]".into());
-                let action = r.get("action").and_then(Value::as_str).unwrap_or("block");
-                let action_value = r.get("action_value").and_then(Value::as_str);
-                create!(ServerRoute {
-                    remarks,
-                    match_rules: &match_rules,
-                    action,
-                    action_value,
-                })
-                .await?;
-                imported_routes += 1;
-            }
+            protocols::save_node(proto, &payload).await?;
+            imported_nodes += 1;
         }
 
         let mut imported_coupons = 0usize;
@@ -3646,6 +3716,17 @@ pub async fn import_legacy_json(data: &Value, dry_run: bool) -> laravel::Result<
                 if Coupon::first_where(Coupon::code.eq(code)).await?.is_some() {
                     continue;
                 }
+                let mut limit_plans = c
+                    .get("limit_plan_ids")
+                    .filter(|v| !v.is_null())
+                    .cloned()
+                    .unwrap_or_else(|| json!([]));
+                remap_legacy_list(&mut limit_plans, &plan_id_map)?;
+                let periods = c
+                    .get("limit_period")
+                    .filter(|v| v.is_array())
+                    .cloned()
+                    .unwrap_or_else(|| json!([]));
                 create!(Coupon {
                     code,
                     name: c.get("name").and_then(Value::as_str).unwrap_or("کوپن"),
@@ -3654,8 +3735,8 @@ pub async fn import_legacy_json(data: &Value, dry_run: bool) -> laravel::Result<
                     show: c.get("show").and_then(Value::as_bool).unwrap_or(true),
                     limit_use: c.get("limit_use").and_then(Value::as_i64).map(|v| v as i32),
                     limit_use_with_user: c.get("limit_use_with_user").and_then(Value::as_i64).map(|v| v as i32),
-                    limit_plan_ids: "[]",
-                    limit_period: "[]",
+                    limit_plan_ids: limit_plans.to_string(),
+                    limit_period: periods.to_string(),
                     owner_user_id: None::<i64>,
                     is_gift: c.get("is_gift").and_then(Value::as_bool).unwrap_or(false),
                     gift_plan_id: None::<i64>,

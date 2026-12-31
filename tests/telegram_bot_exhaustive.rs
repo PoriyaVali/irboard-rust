@@ -949,6 +949,7 @@ async fn telegram_two_way_tickets_and_admin_commands(app: Application) -> larave
 
 #[laravel::test]
 async fn telegram_database_backup_upload_scheduler_and_alerts(app: Application) -> laravel::Result<()> {
+    let disk = storage::fake("local")?;
     setup_bot().await?;
     let admin1 = User::factory().create().await?;
     let admin2 = User::factory().create().await?;
@@ -965,15 +966,6 @@ async fn telegram_database_backup_upload_scheduler_and_alerts(app: Application) 
     })
     .await?;
     let admin_jwt = auth_api::issue_session(&admin1, &HeaderMap::new()).await?.0;
-
-    // Clean any old backup files in test storage directory
-    if let Ok(Some(dir)) = storage::path("backups")
-        && let Ok(entries) = std::fs::read_dir(&dir)
-    {
-        for e in entries.flatten() {
-            let _ = std::fs::remove_file(e.path());
-        }
-    }
 
     let fake = client::fake().with(
         "api.telegram.org/*",
@@ -1035,17 +1027,13 @@ async fn telegram_database_backup_upload_scheduler_and_alerts(app: Application) 
         resp.assert_ok();
         assert_eq!(resp.json()["data"]["document_sent"], true);
     }
-    if let Ok(Some(dir)) = storage::path("backups") {
-        let json_count = std::fs::read_dir(&dir)
-            .unwrap()
-            .flatten()
-            .filter(|e| e.file_name().to_string_lossy().ends_with(".json"))
-            .count();
-        assert!(
-            json_count <= 3,
-            "expected <= 3 backup files after pruning, found {json_count}"
-        );
-    }
+    let dir = disk.path("backups")?.expect("local test storage");
+    let json_count = std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".json"))
+        .count();
+    assert_eq!(json_count, 3, "expected only the last three JSON backups");
 
     // Disable backup again
     platform::handle_telegram_webhook(&msg_update(75001, "/backup 0")).await?;

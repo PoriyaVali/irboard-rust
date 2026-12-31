@@ -46,7 +46,9 @@ pub async fn set(key: &str, value: impl Into<String>) -> laravel::Result<()> {
     } else {
         create!(Setting { key, value: &value }).await?;
     }
-    if key == "secure_path" {
+    if key == "subscribe_path" {
+        let _ = cache::forget(super::subscription_links::PATH_CACHE).await;
+    } else if key == "secure_path" {
         let _ = cache::forget(crate::http::middleware::secure_path::SECURE_PATH_CACHE_KEY).await;
     } else if matches!(
         key,
@@ -106,15 +108,14 @@ fn map_json(map: &BTreeMap<String, String>, key: &str, default: Value) -> Value 
         .unwrap_or(default)
 }
 
+pub const DEFAULT_EMAIL_SUFFIXES: &str =
+    "gmail.com,qq.com,163.com,yahoo.com,sina.com,126.com,outlook.com,yeah.net,foxmail.com";
+
 pub async fn guest_config() -> laravel::Result<Value> {
     let m = all_map().await?;
     let email_whitelist_enable = map_i64(&m, "email_whitelist_enable", 0);
     let suffixes = if email_whitelist_enable != 0 {
-        let raw = map_str(
-            &m,
-            "email_whitelist_suffix",
-            "gmail.com,qq.com,163.com,yahoo.com,sina.com,126.com,outlook.com,yeah.net,foxmail.com",
-        );
+        let raw = map_str(&m, "email_whitelist_suffix", DEFAULT_EMAIL_SUFFIXES);
         json!(
             raw.split(',')
                 .map(str::trim)

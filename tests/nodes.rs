@@ -161,3 +161,59 @@ async fn isolated_feed_rotation_and_usage(app: Application) -> laravel::Result<(
     assert_eq!((log.uploaded, log.downloaded), (200, 300));
     Ok(())
 }
+
+#[laravel::test]
+async fn uniproxy_health_and_report_validation(app: Application) -> laravel::Result<()> {
+    use app::services::{protocols, settings};
+    settings::set("server_token", "health-test").await?;
+    let node = protocols::save_node(
+        "vmess",
+        &json!({
+            "name":"Heartbeat","host":"heartbeat.example.org","port":443,"rate":2
+        }),
+    )
+    .await?;
+    let params = format!("token=health-test&node_id={}&node_type=vmess", node.node.id);
+    let path = |action: &str| format!("/api/v1/server/UniProxy/{action}?{params}");
+    app.post(path("status"))
+        .header("User-Agent", "V2bX/v1.12.3")
+        .json(json!({
+            "cpu":12.56,"mem":{"used":10,"other":4},"node":{"serving":true,"users":-4,"error":" port\n\tbusy "}
+        }))
+        .await
+        .assert_ok();
+    app.post(path("status")).json(json!({})).await.assert_ok();
+    let saved = protocols::load_full_nodes().await?.pop().unwrap().to_admin_json();
+    let load = &saved["load_status"];
+    assert_eq!(load["cpu"], 12.6);
+    assert_eq!(load["version"], "v1.12.3");
+    assert_eq!(load["mem"], json!({"used":10,"total":0}));
+    assert_eq!(load["node"], json!({"serving":true,"users":0,"error":"port busy"}));
+    app.post(path("status"))
+        .header("User-Agent", "V2bX/not a version")
+        .json(json!({"cpu":0}))
+        .await
+        .assert_ok();
+    let saved = protocols::load_full_nodes().await?.pop().unwrap().to_admin_json();
+    assert!(saved["load_status"]["version"].is_null());
+    app.post(path("push")).json(json!([])).await.assert_ok();
+    app.post(path("push"))
+        .json(json!({"1":[i64::MAX,0]}))
+        .await
+        .assert_status(422);
+    app.post(path("push"))
+        .json(json!({"1":["3",4]}))
+        .await
+        .assert_status(422);
+    let user = User::factory().create().await?;
+    app.post(path("alive")).json(json!([])).await.assert_ok();
+    app.post(path("alive"))
+        .json(json!({"bad":"ignore","999999":["192.0.2.3"],(user.id.to_string()):["192.0.2.1"]}))
+        .await
+        .assert_ok();
+    assert_eq!(
+        app.get(path("alivelist")).await.json()["alive"],
+        json!({(user.id.to_string()):1})
+    );
+    Ok(())
+}

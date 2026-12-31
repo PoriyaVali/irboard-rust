@@ -1,7 +1,7 @@
 use crate::models::{
-    ApiSession, CardPayment, CommissionLog, InviteCode, KnowledgeArticle, LoyaltyLog, MusicLike, MusicTrack, Notice,
-    Order, OrderExtra, Payment, Plan, PlanExtra, ProductDelivery, ReservedPlan, StatUserDevice, Subscription, Ticket,
-    TicketMessage, TrafficLog, User,
+    ApiSession, CardPayment, CommissionLog, Coupon, InviteCode, KnowledgeArticle, LoyaltyLog, MusicLike, MusicTrack,
+    Notice, Order, OrderExtra, Payment, Plan, PlanExtra, ProductDelivery, ReservedPlan, StatUserDevice, Subscription,
+    Ticket, TicketMessage, TrafficLog, User,
 };
 use crate::services::{access, auth_api, billing, commerce, content, platform, protocols, settings};
 use axum::{extract::Query as UrlQuery, http::HeaderMap};
@@ -54,7 +54,7 @@ pub async fn info(headers: HeaderMap, UrlQuery(q): UrlQuery<BTreeMap<String, Str
             "commission_balance": auth.profile.commission_balance,
             "plan_id": sub.as_ref().map(|s| s.plan_id),
             "transfer_enable": sub.as_ref().map(|s| s.quota_bytes).unwrap_or(0),
-            "expired_at": sub.as_ref().map(|s| s.expires),
+            "expired_at": sub.as_ref().map(|s| s.expires).filter(|&ts|ts!=0),
             "banned": auth.profile.banned,
             "is_admin": auth.is_admin,
             "is_staff": auth.is_staff,
@@ -144,32 +144,47 @@ pub async fn get_subscribe(
     } else {
         None
     };
-    let plan_json = if let Some(ref p) = plan {
-        Some(commerce::plan_to_api_json(p, plan_extra.as_ref()).await)
+    let plan_json = if let (Some(p), Some(sub)) = (plan.as_ref(), sub.as_ref()) {
+        let mut data = commerce::plan_to_api_json(p, plan_extra.as_ref()).await;
+        if plan_extra
+            .as_ref()
+            .and_then(|ex| ex.custom_key.as_deref())
+            .is_some_and(|key| !key.starts_with("gift-"))
+        {
+            data["transfer_enable"] = json!(sub.quota_bytes / protocols::BYTES_PER_GB);
+            data["is_custom"] = json!(true);
+        }
+        Some(data)
     } else {
         None
     };
     let (alive_ip, ips) = protocols::user_alive_ips(auth.user.id).await?;
-    let base = settings::get_or("subscribe_url", &laravel::config().app.url).await?;
-    let sub_url = format!(
-        "{}/api/v1/client/subscribe?token={}",
-        base.trim_end_matches('/'),
-        key.token
-    );
+    let sub_url = crate::services::subscription_links::url(&key).await?;
+    let method = match plan_extra.as_ref().and_then(|pe| pe.reset_traffic_method) {
+        Some(method) => method,
+        None => settings::get_i64("reset_traffic_method", 0).await? as i32,
+    };
+    let reset_day = sub
+        .as_ref()
+        .and_then(|s| commerce::reset_days(laravel::now().timestamp().as_second(), s.expires, method));
     Ok(Json(json!({
         "data": {
             "plan_id": sub.as_ref().map(|s| s.plan_id),
             "plan": plan_json,
+            "email":auth.user.email,
+            "is_staff":auth.profile.is_staff,
+            "auto_renewal":auth.profile.auto_renewal,
             "token": key.token,
             "uuid": key.uuid,
             "u": sub.as_ref().map(|s| s.uploaded).unwrap_or(0),
             "d": sub.as_ref().map(|s| (s.used_bytes - s.uploaded).max(0)).unwrap_or(0),
             "transfer_enable": sub.as_ref().map(|s| s.quota_bytes).unwrap_or(0),
-            "expired_at": sub.as_ref().map(|s| s.expires),
+            "expired_at": sub.as_ref().map(|s| s.expires).filter(|&ts|ts!=0),
             "device_limit": auth.profile.device_limit,
             "alive_ip": alive_ip,
-            "ips": ips,
+            "ips": ips.join(", "),
             "subscribe_url": sub_url,
+            "reset_day":reset_day,
             "allow_new_period": settings::get_bool("allow_new_period", false).await?,
         }
     })))
@@ -234,7 +249,42 @@ pub async fn new_period(headers: HeaderMap) -> laravel::Result<Json<Value>> {
         if sub.expires <= now || sub.used_bytes < sub.quota_bytes {
             return Err(laravel::abort_with(422, "فقط پس از اتمام حجم قابل استفاده است."));
         }
-        let next_exp = (sub.expires - 30 * 86400).max(now + 86400);
+        let method = match PlanExtra::first_where(PlanExtra::plan_id.eq(sub.plan_id))
+            .await?
+            .and_then(|p| p.reset_traffic_method)
+        {
+            Some(m) => m,
+            None => settings::get_i64("reset_traffic_method", 0).await? as i32,
+        };
+        let cycle = match method {
+            0 | 1 => 30_i64,
+            3 | 4 => 365_i64,
+            _ => return Err(laravel::abort_with(422, "این اشتراک بازنشانی ندارد.")),
+        };
+        if sub.expires - now <= (cycle + 1) * 86400 {
+            return Err(laravel::abort_with(
+                422,
+                "زمان باقی‌مانده برای شروع دورهٔ جدید کافی نیست.",
+            ));
+        }
+        let days = if matches!(method, 1 | 4) {
+            commerce::reset_days(now, sub.expires, method)
+                .filter(|&d| d > 0)
+                .unwrap_or(cycle)
+        } else {
+            cycle
+        };
+        let next_exp = sub.expires - days * 86400;
+        for mut grant in crate::models::UserGroup::query()
+            .filter(crate::models::UserGroup::user_id.eq(auth.user.id) & crate::models::UserGroup::is_paid.eq(true))
+            .get()
+            .await?
+        {
+            update!(grant {
+                expired_at: Some(next_exp)
+            })
+            .await?;
+        }
         update!(sub {
             expires: next_exp,
             used_bytes: 0_i64,
@@ -425,17 +475,22 @@ pub async fn plan_fetch(
     headers: HeaderMap,
     UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
 ) -> laravel::Result<Json<Value>> {
-    let _auth = auth_api::authenticate(&headers, q_auth(&q)).await?;
+    let auth = auth_api::authenticate(&headers, q_auth(&q)).await?;
     if let Some(id) = q.get("id").and_then(|s| s.parse::<u64>().ok()) {
         let p = Plan::find_or_fail(id).await?;
         let ex = PlanExtra::first_where(PlanExtra::plan_id.eq(p.id)).await?;
+        let sub = Subscription::first_where(Subscription::user_id.eq(auth.user.id)).await?;
+        if !commerce::visible_to(&p, ex.as_ref(), sub.as_ref()) {
+            return Err(laravel::abort_with(404, "پلن یافت نشد."));
+        }
         return Ok(Json(json!({
+            "gift_purchase_enabled": true,
             "data": commerce::plan_to_api_json(&p, ex.as_ref()).await
         })));
     }
-    let plans = Plan::query()
+    let mut plans = Plan::query()
         .filter(Plan::enabled.eq(true))
-        .order_by(Plan::price.asc())
+        .order_by(Plan::id.asc())
         .get()
         .await?;
     let extras: BTreeMap<u64, PlanExtra> = PlanExtra::query()
@@ -444,15 +499,21 @@ pub async fn plan_fetch(
         .into_iter()
         .map(|e| (e.plan_id, e))
         .collect();
+    plans.sort_by_key(|p| extras.get(&p.id).map_or(0, |e| e.sort));
+    let counts = commerce::plan_counts().await?;
     let mut out = Vec::new();
     for p in &plans {
         let ex = extras.get(&p.id);
         if ex.is_some_and(|e| e.custom_key.is_some() || !e.show) {
             continue;
         }
-        out.push(commerce::plan_to_api_json(p, ex).await);
+        let mut data = commerce::plan_to_api_json(p, ex).await;
+        if let Some(limit) = ex.and_then(|e| e.capacity_limit) {
+            data["capacity_limit"] = json!(i64::from(limit) - counts.get(&p.id).copied().unwrap_or(0));
+        }
+        out.push(data);
     }
-    Ok(Json(json!({ "data": out })))
+    Ok(Json(json!({ "gift_purchase_enabled": true, "data": out })))
 }
 
 pub async fn plan_custom_catalogue(
@@ -486,8 +547,17 @@ pub async fn order_save(headers: HeaderMap, axum::Json(body): axum::Json<Value>)
     let deposit_amount = body.get("deposit_amount").and_then(Value::as_i64);
     let is_gift = body.get("is_gift").and_then(j_bool).unwrap_or(false);
     let source = body.get("source").and_then(Value::as_str).unwrap_or("api");
-    let (_order, extra) =
-        commerce::create_api_order(auth.user.id, plan_id, period, coupon, deposit_amount, is_gift, source).await?;
+    let use_wallet = body.get("use_wallet").and_then(j_bool).unwrap_or(true);
+    let (_order, extra) = commerce::create_order_with_options(
+        auth.user.id,
+        plan_id,
+        period,
+        coupon,
+        deposit_amount,
+        is_gift,
+        commerce::OrderOptions { source, use_wallet },
+    )
+    .await?;
     Ok(Json(json!({ "data": extra.trade_no })))
 }
 
@@ -539,16 +609,24 @@ pub async fn order_checkout(headers: HeaderMap, axum::Json(body): axum::Json<Val
     if order.status == "paid" {
         return Ok(Json(json!({ "type": -1, "data": true })));
     }
+    if order.status != "pending" {
+        return Err(laravel::abort_with(422, "این سفارش قابل پرداخت نیست."));
+    }
     let use_wallet = body.get("use_wallet").and_then(j_bool).unwrap_or(false);
     let method_id = body.get("method").and_then(protocols::val_to_u64);
     if order.amount == 0
-        || ((use_wallet || method_id.is_none()) && billing::balance(auth.user.id).await? >= order.amount)
+        || (extra.period != "deposit"
+            && (use_wallet || (method_id.is_none() && matches!(extra.period.as_str(), "custom_price" | "product")))
+            && billing::balance(auth.user.id).await? >= order.amount)
     {
         commerce::open_order(order.id, Some("wallet"), order.amount > 0).await?;
         return Ok(Json(json!({ "type": -1, "data": true })));
     }
     let payment = if let Some(pid) = method_id {
-        Payment::find_or_fail(pid).await?
+        Payment::query()
+            .filter(Payment::id.eq(pid) & Payment::enable.eq(true))
+            .first_or_fail()
+            .await?
     } else {
         Payment::query()
             .filter(Payment::enable.eq(true))
@@ -562,6 +640,36 @@ pub async fn order_checkout(headers: HeaderMap, axum::Json(body): axum::Json<Val
     }
     let url = commerce::initiate_zibal(&order, &extra, &payment).await?;
     Ok(Json(json!({ "type": 1, "data": url })))
+}
+
+fn gift_receipt<'a>(
+    status: &str,
+    extra: Option<&'a OrderExtra>,
+    coupon: Option<&'a Coupon>,
+) -> (Option<&'a str>, Option<&'static str>, Option<&'static str>) {
+    let Some(extra) = extra.filter(|e| e.is_gift) else {
+        return (None, None, None);
+    };
+    if status == "paid"
+        && extra.gift_coupon_id.is_some()
+        && let Some(code) = extra.gift_code.as_deref().or_else(|| coupon.map(|c| c.code.as_str()))
+    {
+        let state = match coupon {
+            None => "unavailable",
+            Some(c) if c.limit_use.is_some_and(|n| c.used_count >= n) => "redeemed",
+            Some(_) => "available",
+        };
+        return (Some(code), Some("coupon"), Some(state));
+    }
+    (
+        None,
+        None,
+        Some(match status {
+            "cancelled" => "cancelled",
+            "refunded" => "refunded",
+            _ => "pending",
+        }),
+    )
 }
 
 pub async fn order_fetch(
@@ -580,15 +688,29 @@ pub async fn order_fetch(
         .get()
         .await?;
     let extras: BTreeMap<u64, OrderExtra> = OrderExtra::query()
+        .filter(OrderExtra::order_id.is_in(orders.iter().map(|o| o.id).collect::<Vec<_>>()))
         .get()
         .await?
         .into_iter()
         .map(|e| (e.order_id, e))
         .collect();
+    let ids = extras
+        .values()
+        .filter_map(|e| e.gift_coupon_id.map(|id| id as u64))
+        .collect::<Vec<_>>();
+    let coupons: BTreeMap<_, _> = Coupon::query()
+        .filter(Coupon::id.is_in(ids))
+        .get()
+        .await?
+        .into_iter()
+        .map(|c| (c.id as i64, c))
+        .collect();
     let list: Vec<Value> = orders
         .into_iter()
         .filter_map(|o| {
             let ex = extras.get(&o.id);
+            let coupon = ex.and_then(|e| e.gift_coupon_id).and_then(|id| coupons.get(&id));
+            let (code, kind, state) = gift_receipt(&o.status, ex, coupon);
             let status_code = match o.status.as_str() {
                 "pending" => 0,
                 "paid" => 3,
@@ -614,7 +736,9 @@ pub async fn order_fetch(
                 "status": status_code,
                 "status_text": o.status,
                 "is_gift": ex.map(|e| e.is_gift).unwrap_or(false),
-                "gift_code": ex.and_then(|e| e.gift_code.clone()),
+                "gift_code": code,
+                "gift_code_type": kind,
+                "gift_status": state,
                 "created_at": o.created_at.as_second(),
             }))
         })
@@ -637,6 +761,11 @@ pub async fn order_detail(
     if order.user_id != auth.user.id {
         return Err(laravel::abort_with(403, "دسترسی غیرمجاز"));
     }
+    let coupon = match extra.gift_coupon_id {
+        Some(id) => Coupon::find(id as u64).await?,
+        None => None,
+    };
+    let (code, kind, state) = gift_receipt(&order.status, Some(&extra), coupon.as_ref());
     let delivery = if extra.period == "product" {
         content::delivery_view_for_order(order.id, Some(auth.user.id)).await?
     } else {
@@ -673,7 +802,9 @@ pub async fn order_detail(
             "loyalty_amount": extra.loyalty_amount,
             "status": status_code,
             "is_gift": extra.is_gift,
-            "gift_code": extra.gift_code,
+            "gift_code": code,
+            "gift_code_type": kind,
+            "gift_status": state,
             "delivery": delivery,
             "created_at": order.created_at.as_second(),
         }

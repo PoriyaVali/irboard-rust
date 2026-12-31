@@ -17249,7 +17249,7 @@
         document.getElementsByTagName("head")[0].appendChild(l),
         Object(i["e"])("i18n"))
             Object(o["setLocale"])(Object(i["e"])("i18n"));
-        else
+        else if (!window.localStorage.getItem("umi_locale"))
             switch (navigator.language.split("-")[0]) {
             case "ja":
                 Object(o["setLocale"])("ja-JP");
@@ -17843,19 +17843,19 @@
                     type: "comm/config"
                 })
             }
-            getUnitPriceTag(e) {
-                var t = {};
-                return Object.keys(f["a"].periodText).reverse().forEach(n=>{
-                    "reset_price" !== n && (null === e[n] || (t = {
-                        tag: f["a"].periodText[n] && f["a"].periodText[n](),
-                        price: e[n]
-                    }))
-                }
-                ),
-                t
+            getUnitPriceTag(plan) {
+                const periods = f["a"].periodText;
+                const key = Object.keys(periods).find(key => key !== "reset_price" && plan[key] != null);
+                return key && { tag: periods[key](), price: plan[key] };
             }
             render() {
-                var e = this.props.plan.plans
+                var e = this.props.plan.plans.filter(plan => {
+                    if (this.state.tabs === 2) return plan.onetime_price != null;
+                    if (this.state.tabs === 1) return Object.keys(f["a"].periodText).some(
+                        key => key !== "reset_price" && key !== "onetime_price" && plan[key] != null
+                    );
+                    return !!this.getUnitPriceTag(plan);
+                })
                   , t = this.props.comm.config;
                 return a.a.createElement(s["a"], o()({}, this.props, {
                     title: Object(p["formatMessage"])({
@@ -17894,17 +17894,17 @@
                     })
                 }, Object(p["formatMessage"])({
                     id: "\u6309\u6d41\u91cf"
-                })))), e.length <= 0 ? a.a.createElement("div", {
+                })))), this.props.plan.fetchLoading ? a.a.createElement("div", {
                     className: "spinner-grow text-primary",
                     role: "status"
                 }, a.a.createElement("span", {
                     className: "sr-only"
-                }, "Loading...")) : a.a.createElement("div", {
+                }, "Loading...")) : e.length === 0 ? a.a.createElement("div", {
+                    className: "alert alert-dark",
+                    role: "status"
+                }, Object(p["formatMessage"])({ id: "暂无可用套餐" })) : a.a.createElement("div", {
                     className: "row"
-                }, e.filter(e=>{
-                    return !this.state.tabs || (!(1 !== this.state.tabs || !(e.month_price || e.quarter_price || e.half_year_price || e.year_price || e.two_year_price || e.three_year_price)) || (!(2 !== this.state.tabs || !e.onetime_price) || void 0))
-                }
-                ).map(e=>{
+                }, e.map(e=>{
                     var n = this.getUnitPriceTag(e)
                       , r = Object(d["c"])(e.content)
                       , o = null !== e.capacity_limit && e.capacity_limit <= 0
@@ -19954,10 +19954,8 @@
                                     return s["router"].push("/plan"),
                                     n.abrupt("return");
                                 case 16:
-                                    return f || Object.keys(p.data).reverse().map(e=>{
-                                        -1 !== Object.keys(a["a"].periodText).indexOf(e) && null !== p.data[e] && (f = e)
-                                    }
-                                    ),
+                                    const periods = Object.keys(a["a"].periodText).filter(key => key !== "reset_price" && p.data[key] != null);
+                                    return f = periods.includes(f) ? f : periods[0],
                                     n.next = 19,
                                     o({
                                         type: "setState",
@@ -32951,7 +32949,10 @@
                     role: "status"
                 }, f.a.createElement("span", {
                     className: "sr-only"
-                }, "Loading...")) : t.renew || u.plan_id !== t.id ? f.a.createElement("div", {
+                }, "Loading...")) : !n ? f.a.createElement("div", {
+                    className: "alert alert-dark",
+                    role: "status"
+                }, Object(m["formatMessage"])({ id: "暂无可用套餐" })) : t.renew || u.plan_id !== t.id ? f.a.createElement("div", {
                     className: "row",
                     id: "cashier"
                 }, f.a.createElement("div", {
@@ -33009,7 +33010,7 @@
                     className: "block-content p-0"
                 }, Object.keys(h["a"].periodText).map(e=>{
                     if ("reset_price" !== e)
-                        return null !== t[e] ? f.a.createElement("div", {
+                        return t[e] != null ? f.a.createElement("div", {
                             onClick: ()=>this.props.dispatch({
                                 type: "plan/setState",
                                 payload: {

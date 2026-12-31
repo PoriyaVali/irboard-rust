@@ -1,4 +1,5 @@
 window.settings.i18n['vi-VN'] = {
+  '暂无可用套餐': 'Không có gói nào khả dụng.',
   '请求失败': 'Yêu Cầu Thất Bại',
   '月付': 'Tháng',
   '季付': 'Hàng Quý',

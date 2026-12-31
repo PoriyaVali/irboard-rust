@@ -1,16 +1,20 @@
 use crate::models::User;
+use axum::http::HeaderMap;
 use laravel::auth::Auth;
 use laravel::hash::Password;
 use laravel::inertia::{self, Inertia, Page, props};
-use laravel::model::create;
 use laravel::prelude::*;
 
 pub async fn show() -> Page {
     inertia::render("Welcome", props! { registering => false })
 }
 
-pub async fn signup() -> Page {
-    inertia::render("Welcome", props! { registering => true })
+pub async fn signup() -> laravel::Result<Page> {
+    let config = crate::services::settings::guest_config().await?;
+    Ok(inertia::render(
+        "Welcome",
+        props! { registering => true, registration => config },
+    ))
 }
 
 #[laravel::input]
@@ -23,15 +27,20 @@ pub struct Registration {
     email: String,
     #[validate(required, password, confirmed)]
     password: Password,
+    invite_code: Option<String>,
+    email_code: Option<String>,
+    recaptcha_data: Option<String>,
 }
 
-pub async fn register(auth: Auth<User>, Valid(form): Valid<Registration>) -> laravel::Result<Redirect> {
-    let user = create!(User {
-        name: &form.name,
-        email: &form.email,
-        password: &form.password,
-    })
-    .await?;
+pub async fn register(
+    auth: Auth<User>,
+    headers: HeaderMap,
+    axum::Extension(ip): axum::Extension<std::net::IpAddr>,
+    Valid(form): Valid<Registration>,
+) -> laravel::Result<Redirect> {
+    let input = serde_json::json!({"name":form.name,"email":form.email,"password":form.password.as_str(),
+        "invite_code":form.invite_code,"email_code":form.email_code,"recaptcha_data":form.recaptcha_data});
+    let user = super::api_guest::register_account(&headers, ip, &input, false).await?;
     auth.login(&user).await?;
     Ok(Redirect::to("/dashboard"))
 }

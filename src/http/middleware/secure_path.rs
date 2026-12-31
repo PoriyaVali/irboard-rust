@@ -73,6 +73,24 @@ pub struct SecurePathRewrite;
 impl Middleware for SecurePathRewrite {
     async fn handle(&self, mut request: Request, next: Next) -> laravel::Result<Response> {
         let path = request.uri().path().to_owned();
+        if request.method() == axum::http::Method::GET {
+            use crate::services::subscription_links;
+            let feed = subscription_links::path().await?;
+            if feed != subscription_links::DEFAULT_PATH {
+                if path == subscription_links::DEFAULT_PATH {
+                    return Err(laravel::abort(404));
+                }
+                if path == feed {
+                    let query = request.uri().query().unwrap_or_default();
+                    let uri = format!("{}?{query}", subscription_links::DEFAULT_PATH)
+                        .parse::<Uri>()
+                        .map_err(|_| laravel::abort(400))?;
+                    let mut http_req = request.into_http();
+                    *http_req.uri_mut() = uri;
+                    return Ok(next.run(Request::from_http(http_req)).await);
+                }
+            }
+        }
         let active_path = active_secure_path().await;
 
         if active_path != "admin" {

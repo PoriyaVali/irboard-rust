@@ -12,3 +12,4 @@ pub mod platform;
 pub mod protocols;
 pub mod settings;
 pub mod smtp;
+pub mod subscription_links;

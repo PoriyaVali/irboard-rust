@@ -10,26 +10,41 @@ pub fn routes(route: &mut Router) {
 
     // Client & Subscription Feeds
     route.get("/v1/client/subscribe", node::subscribe);
-    route.get("/v1/client/app/getConfig", node::subscribe);
+    route.get("/v1/client/app/getConfig", node::app_config);
     route.get("/v1/client/app/getVersion", node::app_version);
 
     // Node Backend APIs (V2bX / UniProxy V1 + V2)
     for prefix in ["UniProxy", "uniProxy"] {
-        route.get(&format!("/v1/server/{prefix}/config"), node::config);
-        route.get(&format!("/v1/server/{prefix}/user"), node::users);
-        route.get(&format!("/v1/server/{prefix}/alivelist"), node::alivelist);
+        route.any(&format!("/v1/server/{prefix}/config"), node::config);
+        route.any(&format!("/v1/server/{prefix}/user"), node::users);
+        route.any(&format!("/v1/server/{prefix}/alivelist"), node::alivelist);
         route
-            .post(&format!("/v1/server/{prefix}/push"), node::push)
+            .any(&format!("/v1/server/{prefix}/push"), node::push)
             .middleware(LimitBody::bytes(4 * 1024 * 1024));
         route
-            .post(&format!("/v1/server/{prefix}/status"), node::status)
+            .any(&format!("/v1/server/{prefix}/status"), node::status)
             .middleware(LimitBody::bytes(1024 * 1024));
         route
-            .post(&format!("/v1/server/{prefix}/alive"), node::alive)
+            .any(&format!("/v1/server/{prefix}/alive"), node::alive)
             .middleware(LimitBody::bytes(4 * 1024 * 1024));
     }
-    route.get("/v2/server/config", node::config);
-    route.post("/v2/server/config", node::config);
+    for prefix in [
+        "Deepbwork",
+        "deepbwork",
+        "TrojanTidalab",
+        "trojanTidalab",
+        "ShadowsocksTidalab",
+        "shadowsocksTidalab",
+    ] {
+        route.any(&format!("/v1/server/{prefix}/user"), node::legacy);
+        route
+            .any(&format!("/v1/server/{prefix}/submit"), node::legacy)
+            .middleware(LimitBody::bytes(4 * 1024 * 1024));
+        if !prefix.eq_ignore_ascii_case("ShadowsocksTidalab") {
+            route.any(&format!("/v1/server/{prefix}/config"), node::legacy);
+        }
+    }
+    route.any("/v2/server/config", node::v2_config);
 
     // Guest APIs
     route.get("/v1/guest/comm/config", api_guest::guest_config);

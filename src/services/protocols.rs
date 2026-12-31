@@ -401,8 +401,7 @@ impl FullNode {
         let parsed_load = serde_json::from_str::<Value>(load_raw).ok().filter(|v| {
             v.is_object()
                 && !v.as_object().is_some_and(Map::is_empty)
-                && last_check_at > 0
-                && now - last_check_at <= 300
+                && v["updated_at"].as_i64().is_some_and(|ts| now.saturating_sub(ts) < 300)
         });
         let proto = normalize_protocol(&self.node.protocol);
         let ps = self.protocol_settings();
@@ -623,17 +622,17 @@ pub async fn user_reachable_groups(
 ) -> laravel::Result<(BTreeSet<u64>, BTreeSet<u64>)> {
     let mut base_groups = BTreeSet::new();
     let mut paid_groups = BTreeSet::new();
-    if let Some(pe) = PlanExtra::first_where(PlanExtra::plan_id.eq(sub.plan_id)).await?
-        && let Some(gid) = pe.group_id
-        && gid > 0
-    {
-        base_groups.insert(gid as u64);
-    }
-    if let Some(profile) = UserProfile::first_where(UserProfile::user_id.eq(user_id)).await?
-        && let Some(gid) = profile.group_id
-        && gid > 0
-    {
-        base_groups.insert(gid as u64);
+    let profile_group = UserProfile::first_where(UserProfile::user_id.eq(user_id))
+        .await?
+        .and_then(|profile| profile.group_id);
+    let group = match profile_group {
+        Some(id) => Some(id),
+        None => PlanExtra::first_where(PlanExtra::plan_id.eq(sub.plan_id))
+            .await?
+            .and_then(|plan| plan.group_id),
+    };
+    if let Some(id) = group.filter(|id| *id > 0) {
+        base_groups.insert(id as u64);
     }
     let now = laravel::now().timestamp().as_second();
     let balance = crate::services::billing::balance(user_id).await?;
@@ -756,29 +755,126 @@ async fn load_routes_for_node(full: &FullNode) -> laravel::Result<Vec<Value>> {
     Ok(routes)
 }
 
+pub async fn legacy_config(full: &FullNode, api_port: u16) -> laravel::Result<Value> {
+    let port = full.effective_server_port();
+    let ps = full.protocol_settings();
+    let tls = full.tls_settings();
+    if normalize_protocol(&full.node.protocol) == "trojan" {
+        let sni = ps["server_name"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&full.node.host);
+        return Ok(json!({
+            "run_type":"server","local_addr":"0.0.0.0","local_port":port,
+            "remote_addr":"www.taobao.com","remote_port":80,"password":[],
+            "ssl":{"cert":"/root/.cert/server.crt","key":"/root/.cert/server.key","sni":sni},
+            "api":{"enabled":true,"api_addr":"127.0.0.1","api_port":api_port}
+        }));
+    }
+    let level = if settings::get_bool("server_log_enable", false).await? {
+        "debug"
+    } else {
+        "none"
+    };
+    let network = full.network();
+    let mut stream = json!({"network":network});
+    let network_settings = full.network_settings();
+    if network_settings != json!({})
+        && matches!(
+            network.as_str(),
+            "tcp" | "kcp" | "ws" | "http" | "domainsocket" | "quic" | "grpc"
+        )
+    {
+        let key = if network == "domainsocket" {
+            "ds"
+        } else {
+            network.as_str()
+        };
+        stream[format!("{key}Settings")] = network_settings;
+    }
+    if full.tls() != 0 {
+        stream["security"] = json!("tls");
+        let mut options =
+            json!({"certificates":[{"certificateFile":"/root/.cert/server.crt","keyFile":"/root/.cert/server.key"}]});
+        if let Some(name) = tls.get("serverName").or_else(|| tls.get("server_name")) {
+            options["serverName"] = name.clone();
+        }
+        if let Some(allow) = tls
+            .get("allowInsecure")
+            .or_else(|| tls.get("allow_insecure"))
+            .and_then(val_to_bool)
+        {
+            options["allowInsecure"] = json!(allow);
+        }
+        stream["tlsSettings"] = options;
+    }
+    let mut rules = vec![json!({"type":"field","inboundTag":"api","outboundTag":"api"})];
+    for kind in ["domain", "protocol"] {
+        let raw = settings::get_or(&format!("server_v2ray_{kind}"), "").await?;
+        let mut values: Vec<_> = raw.lines().filter(|l| !l.is_empty()).map(|l| json!(l)).collect();
+        if let Some(local) = ps["ruleSettings"][kind].as_array() {
+            values.extend(
+                local
+                    .iter()
+                    .filter(|v| v.as_str().is_some_and(|s| !s.is_empty()))
+                    .cloned(),
+            );
+        }
+        if !values.is_empty() {
+            rules.push(json!({"type":"field",(kind):values,"outboundTag":"block"}));
+        }
+    }
+    let mut dns = ps
+        .get("dnsSettings")
+        .filter(|d| d.is_object())
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    if let Some(servers) = dns.get_mut("servers").and_then(Value::as_array_mut) {
+        servers.extend([json!("1.1.1.1"), json!("localhost")]);
+    }
+    let outbound = if dns == json!({}) {
+        json!({})
+    } else {
+        json!({"domainStrategy":"UseIP"})
+    };
+    Ok(json!({
+        "log":{"loglevel":level,"access":"access.log","error":"error.log"},
+        "api":{"services":["HandlerService","StatsService"],"tag":"api"},"dns":dns,"stats":{},
+        "inbounds":[
+            {"port":port,"protocol":"vmess","settings":{"clients":[]},"sniffing":{"enabled":rules.len()>1,"destOverride":["http","tls"]},"streamSettings":stream,"tag":"proxy"},
+            {"listen":"127.0.0.1","port":api_port,"protocol":"dokodemo-door","settings":{"address":"0.0.0.0"},"tag":"api"}
+        ],
+        "outbounds":[{"protocol":"freedom","settings":outbound},{"protocol":"blackhole","settings":{},"tag":"block"}],
+        "routing":{"rules":rules},
+        "policy":{"levels":{"0":{"handshake":4,"connIdle":300,"uplinkOnly":5,"downlinkOnly":30,"statsUserUplink":true,"statsUserDownlink":true}}}
+    }))
+}
+
+async fn node_interval(key: &str, minimum: i64) -> laravel::Result<i64> {
+    let seconds = settings::get_i64(key, 60).await?;
+    Ok(if seconds <= 0 { 60 } else { seconds.max(minimum) })
+}
+
 pub async fn build_uniproxy_config(full: &FullNode) -> laravel::Result<Value> {
     let proto = normalize_protocol(&full.node.protocol);
     if proto == "v2node" {
         return build_v2node_config(full).await;
     }
 
-    let pull = settings::get_i64("server_pull_interval", 60).await?;
-    let push = settings::get_i64("server_push_interval", 60).await?;
+    let pull = node_interval("server_pull_interval", 5).await?;
+    let push = node_interval("server_push_interval", 10).await?;
     let min_report = settings::get_i64("server_node_report_min_traffic", 0).await?;
     let min_online = settings::get_i64("server_device_online_min_traffic", 0).await?;
     let server_port = full.effective_server_port();
     let net = full.network();
     let mut net_s = full.network_settings();
-    if net == "xhttp" {
+    if net == "xhttp" && matches!(proto.as_str(), "vmess" | "vless") {
         net_s = normalize_xhttp_settings(&net_s, true);
     }
     let ps = full.protocol_settings();
     let created_ts = full.node.created_at.as_second();
 
     let mut payload = json!({
-        "host": full.node.host,
-        "network": net,
-        "networkSettings": net_s,
         "server_port": server_port,
         "base_config": {
             "push_interval": push,
@@ -788,18 +884,27 @@ pub async fn build_uniproxy_config(full: &FullNode) -> laravel::Result<Value> {
         }
     });
 
+    if matches!(
+        proto.as_str(),
+        "vmess" | "vless" | "trojan" | "tuic" | "hysteria" | "anytls"
+    ) {
+        payload["host"] = json!(full.node.host);
+    }
+    if matches!(proto.as_str(), "vmess" | "vless" | "trojan") {
+        payload["network"] = json!(net);
+        payload["networkSettings"] = net_s;
+    }
+    if matches!(proto.as_str(), "trojan" | "tuic" | "hysteria" | "anytls") {
+        let tls = full.tls_settings();
+        payload["server_name"] = ps
+            .get("server_name")
+            .or_else(|| tls.get("server_name"))
+            .cloned()
+            .unwrap_or(Value::Null);
+    }
+
     match proto.as_str() {
-        "trojan" => {
-            let tls_s = full.tls_settings();
-            if let Some(sn) = ps
-                .get("server_name")
-                .or_else(|| tls_s.get("server_name"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                payload["server_name"] = json!(sn);
-            }
-        }
+        "trojan" => {}
         "vless" => {
             payload["tls"] = json!(full.tls());
             payload["tls_settings"] = coerce_tls_settings_for_node(&full.tls_settings());
@@ -810,13 +915,7 @@ pub async fn build_uniproxy_config(full: &FullNode) -> laravel::Result<Value> {
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "none".into());
             payload["encryption"] = json!(enc);
-            if enc != "none" {
-                let mut es = full.encryption_settings();
-                if enc == "mlkem768x25519plus" {
-                    encryption_defaults(&mut es);
-                }
-                payload["encryption_settings"] = es;
-            }
+            payload["encryption_settings"] = full.encryption_settings();
             payload["flow"] = json!(full.extra.as_ref().map(|e| e.flow.clone()).unwrap_or_default());
         }
         "shadowsocks" => {
@@ -827,7 +926,7 @@ pub async fn build_uniproxy_config(full: &FullNode) -> laravel::Result<Value> {
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "aes-256-gcm".into());
             payload["cipher"] = json!(cipher);
-            if cipher.contains("2022-blake3") {
+            if matches!(cipher.as_str(), "2022-blake3-aes-128-gcm" | "2022-blake3-aes-256-gcm") {
                 let key_len = if cipher == "2022-blake3-aes-128-gcm" { 16 } else { 32 };
                 payload["server_key"] = json!(node_crypto::server_key(created_ts, key_len));
             }
@@ -854,7 +953,6 @@ pub async fn build_uniproxy_config(full: &FullNode) -> laravel::Result<Value> {
             payload["version"] = json!(version);
             payload["up_mbps"] = json!(up_mbps);
             payload["down_mbps"] = json!(down_mbps);
-            payload["ignore_client_bandwidth"] = json!(up_mbps == 0 && down_mbps == 0);
             if version == 1 {
                 payload["obfs"] = if obfs_pw.is_empty() {
                     Value::Null
@@ -863,24 +961,11 @@ pub async fn build_uniproxy_config(full: &FullNode) -> laravel::Result<Value> {
                 };
             } else {
                 payload["obfs"] = if obfs.is_empty() { Value::Null } else { json!(obfs) };
-                if !obfs_pw.is_empty() {
-                    payload["obfs-password"] = json!(obfs_pw);
-                }
-            }
-            let tls_s = full.tls_settings();
-            if let Some(sn) = ps
-                .get("server_name")
-                .or_else(|| tls_s.get("server_name"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                payload["server_name"] = json!(sn);
+                payload["ignore_client_bandwidth"] = json!(up_mbps == 0 && down_mbps == 0);
+                payload["obfs-password"] = json!((!obfs_pw.is_empty()).then_some(obfs_pw));
             }
         }
         "tuic" => {
-            let tls_s = full.tls_settings();
-            payload["tls"] = json!(full.tls());
-            payload["tls_settings"] = coerce_tls_settings_for_node(&tls_s);
             payload["congestion_control"] = ps
                 .get("congestion_control")
                 .and_then(Value::as_str)
@@ -888,34 +973,10 @@ pub async fn build_uniproxy_config(full: &FullNode) -> laravel::Result<Value> {
                 .map(|s| json!(s))
                 .unwrap_or_else(|| json!("cubic"));
             payload["zero_rtt_handshake"] = json!(ps.get("zero_rtt_handshake").and_then(val_to_bool).unwrap_or(false));
-            payload["disable_sni"] = json!(ps.get("disable_sni").and_then(val_to_bool).unwrap_or(false));
-            payload["udp_relay_mode"] = ps
-                .get("udp_relay_mode")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(|s| json!(s))
-                .unwrap_or_else(|| json!("native"));
-            if let Some(sn) = ps
-                .get("server_name")
-                .or_else(|| tls_s.get("server_name"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                payload["server_name"] = json!(sn);
-            }
         }
         "anytls" => {
-            let tls_s = full.tls_settings();
             payload["tls"] = json!(full.tls());
-            payload["tls_settings"] = coerce_tls_settings_for_node(&tls_s);
-            if let Some(sn) = ps
-                .get("server_name")
-                .or_else(|| tls_s.get("server_name"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                payload["server_name"] = json!(sn);
-            }
+            payload["tls_settings"] = coerce_tls_settings_for_node(&full.tls_settings());
             let pad = ps
                 .get("padding_scheme")
                 .map(|v| {
@@ -955,20 +1016,11 @@ pub async fn build_uniproxy_config(full: &FullNode) -> laravel::Result<Value> {
                     .unwrap_or("self-signed")
             );
             for k in ["acme_email", "cert_chain_path", "cert_key_path", "upstream_protocol"] {
-                if let Some(v) = ps.get(k) {
-                    payload[k] = v.clone();
-                }
+                payload[k] = ps[k].clone();
             }
             payload["has_ipv6"] = json!(ps.get("has_ipv6").and_then(val_to_bool).unwrap_or(false));
         }
         other if MIHOMO_PROTOCOLS.contains(&other) => {
-            if full.extra.as_ref().and_then(|e| e.parent_id).is_some_and(|p| p > 0) {
-                return Err(laravel::abort_with(409, "node_has_parent"));
-            }
-            let managed = ps.get("managed").and_then(val_to_bool).unwrap_or(false);
-            if !managed {
-                return Err(laravel::abort_with(501, "node_unmanaged"));
-            }
             payload["protocol"] = json!(other);
             payload["tls"] = json!(full.tls());
             if let Some(obj) = ps.as_object() {
@@ -993,10 +1045,10 @@ pub async fn build_uniproxy_config(full: &FullNode) -> laravel::Result<Value> {
     Ok(payload)
 }
 
-/// Exact `/api/v2/server/config` payload matching PHP `V2/Server/ServerController.php`.
+/// Configuration requested by V2 nodes.
 pub async fn build_v2node_config(full: &FullNode) -> laravel::Result<Value> {
-    let pull = settings::get_i64("server_pull_interval", 60).await?;
-    let push = settings::get_i64("server_push_interval", 60).await?;
+    let pull = node_interval("server_pull_interval", 5).await?;
+    let push = node_interval("server_push_interval", 10).await?;
     let min_report = settings::get_i64("server_node_report_min_traffic", 0).await?;
     let min_online = settings::get_i64("server_device_online_min_traffic", 0).await?;
     let ps = full.protocol_settings();
@@ -1007,10 +1059,7 @@ pub async fn build_v2node_config(full: &FullNode) -> laravel::Result<Value> {
         .unwrap_or("vless")
         .to_ascii_lowercase();
     let net = full.network();
-    let mut net_s = full.network_settings();
-    if net == "xhttp" {
-        net_s = normalize_xhttp_settings(&net_s, true);
-    }
+    let net_s = full.network_settings();
     let created_ts = full.node.created_at.as_second();
     let cipher = full
         .extra
@@ -1026,10 +1075,7 @@ pub async fn build_v2node_config(full: &FullNode) -> laravel::Result<Value> {
         .map(|e| e.encryption.clone())
         .filter(|s| !s.is_empty())
         .unwrap_or_default();
-    let mut es = full.encryption_settings();
-    if enc == "mlkem768x25519plus" {
-        encryption_defaults(&mut es);
-    }
+    let es = full.encryption_settings();
     let pad = ps
         .get("padding_scheme")
         .map(|v| {
@@ -1050,7 +1096,7 @@ pub async fn build_v2node_config(full: &FullNode) -> laravel::Result<Value> {
         "network": net,
         "network_settings": net_s,
         "tls": full.tls(),
-        "tls_settings": coerce_tls_settings_for_node(&full.tls_settings()),
+        "tls_settings": full.tls_settings(),
         "flow": full.extra.as_ref().map(|e| e.flow.clone()).unwrap_or_default(),
         "encryption": enc,
         "encryption_settings": es,
@@ -1060,8 +1106,6 @@ pub async fn build_v2node_config(full: &FullNode) -> laravel::Result<Value> {
         "ignore_client_bandwidth": up_mbps == 0 && down_mbps == 0,
         "obfs": ps.get("obfs").cloned().unwrap_or(Value::Null),
         "obfs_password": ps.get("obfs_password").cloned().unwrap_or(Value::Null),
-        "disable_sni": ps.get("disable_sni").and_then(val_to_bool).unwrap_or(false),
-        "udp_relay_mode": ps.get("udp_relay_mode").and_then(Value::as_str).unwrap_or("native"),
         "zero_rtt_handshake": ps.get("zero_rtt_handshake").and_then(val_to_bool).unwrap_or(false),
         "congestion_control": ps.get("congestion_control").and_then(Value::as_str).unwrap_or("cubic"),
         "padding_scheme": pad,
@@ -1071,9 +1115,11 @@ pub async fn build_v2node_config(full: &FullNode) -> laravel::Result<Value> {
             "node_report_min_traffic": min_report,
             "device_online_min_traffic": min_online,
         },
-        "routes": load_routes_for_node(full).await?,
     });
-    if inner == "shadowsocks" && cipher.contains("2022-blake3") {
+    if !full.route_ids().is_empty() {
+        payload["routes"] = json!(load_routes_for_node(full).await?);
+    }
+    if matches!(cipher.as_str(), "2022-blake3-aes-128-gcm" | "2022-blake3-aes-256-gcm") {
         let key_len = if cipher == "2022-blake3-aes-128-gcm" { 16 } else { 32 };
         payload["server_key"] = json!(node_crypto::server_key(created_ts, key_len));
     }
@@ -1138,7 +1184,7 @@ pub async fn eligible_users_for_node(full: &FullNode) -> laravel::Result<Vec<Val
 
     let mut out = Vec::new();
     for sub in subs {
-        if sub.quota_bytes > 0 && sub.used_bytes >= sub.quota_bytes {
+        if sub.used_bytes >= sub.quota_bytes {
             continue;
         }
         let Some(uuid) = keys.remove(&sub.user_id) else {
@@ -1151,8 +1197,10 @@ pub async fn eligible_users_for_node(full: &FullNode) -> laravel::Result<Vec<Val
         let allowed = if node_groups.is_empty() {
             sub.plan_id == full.node.plan_id
         } else {
-            let plan_gid = plan_groups.get(&sub.plan_id).copied().flatten().unwrap_or(0);
-            let mut match_found = plan_gid > 0 && node_groups.contains(&(plan_gid as u64));
+            let group = profile
+                .and_then(|p| p.group_id)
+                .or_else(|| plan_groups.get(&sub.plan_id).copied().flatten());
+            let mut match_found = group.is_some_and(|id| id > 0 && node_groups.contains(&(id as u64)));
             if !match_found && let Some(grants) = grants_by_user.get(&sub.user_id) {
                 let mut cached_bal: Option<i64> = None;
                 for g in grants {
@@ -1205,6 +1253,7 @@ pub async fn record_node_push(
     let day = now - now % 86400;
     let node_id = full.node.id;
     let rate = full.rate();
+    let max_bytes = i64::MAX / (rate.ceil() as i64).max(1);
     let node_groups = full.group_ids();
     let sellable: BTreeMap<u64, ServerGroup> = ServerGroup::query()
         .filter(ServerGroup::addon_enabled.eq(true) & ServerGroup::price_per_gb.gt(0_i64))
@@ -1242,6 +1291,7 @@ pub async fn record_node_push(
         for (&uid, &[up, down]) in data {
             laravel::abort_if(uid == 0 || up < 0 || down < 0, 422)?;
             let raw_bytes = up.checked_add(down).ok_or_else(|| laravel::abort(422))?;
+            laravel::abort_if(raw_bytes > max_bytes, 422)?;
             if raw_bytes == 0 {
                 continue;
             }
@@ -1403,6 +1453,47 @@ pub async fn record_node_push(
     .await
 }
 
+fn node_load(payload: &Value, ua: Option<&str>, now: i64) -> Option<Value> {
+    let cpu = payload.get("cpu").filter(|v| !v.is_null())?;
+    let cpu = cpu.as_f64().or_else(|| cpu.as_str()?.parse::<f64>().ok()).unwrap_or(0.);
+    let version = ua.map(str::trim).and_then(|s| s.strip_prefix("V2bX/")).filter(|v| {
+        let digits = v.strip_prefix('v').unwrap_or(v);
+        digits.len() <= 32
+            && digits.as_bytes().first().is_some_and(u8::is_ascii_digit)
+            && digits.bytes().all(|b| b.is_ascii_alphanumeric() || b".+-".contains(&b))
+    });
+    let pair = |v: &Value| {
+        if v.is_object() || v.is_array() {
+            json!({"total":val_to_i64(&v["total"]).unwrap_or(0),"used":val_to_i64(&v["used"]).unwrap_or(0)})
+        } else {
+            Value::Null
+        }
+    };
+    let health = payload
+        .get("node")
+        .filter(|v| v.is_object() || v.is_array())
+        .map(|node| {
+            let error = node["error"]
+                .as_str()
+                .unwrap_or_default()
+                .split(|c: char| c.is_ascii_control())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let error: String = error.trim().chars().take(300).collect();
+            json!({
+                "serving":val_to_bool(&node["serving"]).unwrap_or(false),
+                "users":val_to_i64(&node["users"]).unwrap_or(0).max(0),
+                "error":(!error.is_empty()).then_some(error),
+            })
+        });
+    Some(json!({
+        "cpu": (cpu*10.).round()/10.,
+        "mem": pair(&payload["mem"]), "swap": pair(&payload["swap"]), "disk": pair(&payload["disk"]),
+        "version":version,"node":health,"updated_at":now,
+    }))
+}
+
 pub async fn record_node_status(
     node_id: u64,
     payload: &Value,
@@ -1413,26 +1504,19 @@ pub async fn record_node_status(
     if let Some(mut node) = Node::find(node_id).await? {
         update!(node { seen: now }).await?;
     }
-    let version = ua
-        .map(str::trim)
-        .and_then(|s| s.strip_prefix("V2bX/"))
-        .filter(|v| !v.is_empty() && v.len() <= 32)
-        .map(ToOwned::to_owned);
-    let load = json!({
-        "cpu": payload.get("cpu").and_then(Value::as_f64).unwrap_or(0.0),
-        "mem": payload.get("mem").cloned().unwrap_or(Value::Null),
-        "swap": payload.get("swap").cloned().unwrap_or(Value::Null),
-        "disk": payload.get("disk").cloned().unwrap_or(Value::Null),
-        "version": version,
-        "node": payload.get("node").cloned().unwrap_or(Value::Null),
-        "updated_at": now,
-    });
     if let Some(mut extra) = NodeExtra::first_where(NodeExtra::node_id.eq(node_id)).await? {
-        update!(extra {
-            load_status: &load.to_string(),
-            reporter_ip: reporter_ip,
-        })
-        .await?;
+        if let Some(load) = node_load(payload, ua, now) {
+            update!(extra {
+                load_status: &load.to_string(),
+                reporter_ip: reporter_ip
+            })
+            .await?;
+        } else {
+            update!(extra {
+                reporter_ip: reporter_ip
+            })
+            .await?;
+        }
     }
     Ok(())
 }
@@ -1440,8 +1524,20 @@ pub async fn record_node_status(
 pub async fn record_node_alive(node_id: u64, data: &BTreeMap<u64, Vec<String>>) -> laravel::Result<()> {
     let now = laravel::now().timestamp().as_second();
     let day = now - now % 86400;
+    // Nodes can still report devices for accounts deleted since their last pull.
+    use crate::models::User;
+    let mut existing = BTreeSet::new();
+    let ids: Vec<_> = data
+        .keys()
+        .copied()
+        .filter(|&id| id > 0 && id <= i64::MAX as u64)
+        .collect();
+    for batch in ids.chunks(500) {
+        let users = User::query().filter(User::id.is_in(batch.to_vec())).get().await?;
+        existing.extend(users.into_iter().map(|user| user.id));
+    }
     for (&uid, ips) in data {
-        if uid == 0 {
+        if !existing.contains(&uid) {
             continue;
         }
         let clean: Vec<String> = ips
@@ -1503,9 +1599,13 @@ pub async fn record_node_alive(node_id: u64, data: &BTreeMap<u64, Vec<String>>) 
 }
 
 pub async fn alive_list() -> laravel::Result<BTreeMap<String, i32>> {
-    let push_interval = settings::get_i64("server_push_interval", 60).await?;
+    let push_interval = node_interval("server_push_interval", 10).await?;
     let window = push_interval.saturating_add(40).max(100);
-    let cutoff = laravel::now().timestamp().as_second() - window;
+    let cutoff = laravel::now()
+        .timestamp()
+        .as_second()
+        .saturating_sub(window)
+        .saturating_sub(1);
     let rows = NodeAliveUser::query()
         .filter(NodeAliveUser::updated_at_ts.gt(cutoff))
         .get()
@@ -2856,6 +2956,62 @@ fn build_singbox_outbound(full: &FullNode, uuid: &str, is_hiddify: bool) -> Opti
         out["domain_resolver"] = json!("local");
     }
     Some(out)
+}
+
+pub async fn render_app_config(key: &AccessKey) -> laravel::Result<Response> {
+    if UserProfile::first_where(UserProfile::user_id.eq(key.user_id))
+        .await?
+        .is_some_and(|u| u.banned)
+    {
+        return Err(laravel::abort(403));
+    }
+    let mut proxies = Vec::new();
+    if let Some(sub) = Subscription::first_where(Subscription::user_id.eq(key.user_id))
+        .await?
+        .filter(access::active)
+    {
+        for node in available_nodes_for_user(key.user_id, &sub).await? {
+            if let Some(proxy) = build_clash_proxy(&node, &key.uuid, key.user_id) {
+                match proxy["type"].as_str() {
+                    Some("vmess" | "trojan") => proxies.push(proxy),
+                    Some("ss")
+                        if matches!(
+                            proxy["cipher"].as_str(),
+                            Some("aes-128-gcm" | "aes-192-gcm" | "aes-256-gcm" | "chacha20-ietf-poly1305")
+                        ) =>
+                    {
+                        proxies.push(proxy)
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let custom = settings::rule_file_path("custom.app.clash.yaml");
+    let path = if custom.exists() {
+        custom
+    } else {
+        settings::rule_file_path("app.clash.yaml")
+    };
+    let template = tokio::fs::read_to_string(path).await.map_err(|_| laravel::abort(500))?;
+    let invalid = || laravel::abort_with(500, "قالب پیکربندی برنامه معتبر نیست.");
+    let mut config: Value = serde_yaml_ng::from_str(&template).map_err(|_| invalid())?;
+    if !config.is_object() {
+        return Err(invalid());
+    }
+    if config["proxies"].is_null() {
+        config["proxies"] = json!([]);
+    }
+    let names: Vec<_> = proxies.iter().map(|p| p["name"].clone()).collect();
+    config["proxies"].as_array_mut().ok_or_else(invalid)?.extend(proxies);
+    for group in config["proxy-groups"].as_array_mut().ok_or_else(invalid)? {
+        group["proxies"]
+            .as_array_mut()
+            .ok_or_else(invalid)?
+            .extend(names.iter().cloned());
+    }
+    let yaml = serde_yaml_ng::to_string(&config).map_err(|_| invalid())?;
+    Ok(Response::new(yaml).with_header("Content-Type", "text/yaml"))
 }
 
 pub async fn render_subscription(token: &str, flag: Option<&str>, ua: Option<&str>) -> laravel::Result<Response> {

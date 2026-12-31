@@ -1,6 +1,6 @@
 use crate::{
     models::{AccessKey, Administrator, Node, Order, Plan, Posting, Subscription, TrafficLog, User},
-    services::billing,
+    services::{billing, commerce},
 };
 use laravel::{
     auth::Authenticated,
@@ -44,7 +44,7 @@ pub async fn show(user: Authenticated<User>) -> laravel::Result<Page> {
             .await?
             .is_some();
         if available && let Some(key) = AccessKey::first_where(AccessKey::user_id.eq(uid)).await? {
-            link = Some(format!("/api/v1/client/subscribe?token={}", key.token));
+            link = Some(crate::services::subscription_links::url(&key).await?);
         }
     }
     let traffic = TrafficLog::query()
@@ -132,6 +132,23 @@ pub async fn credit(user: Authenticated<User>, Valid(form): Valid<Credit>) -> la
 }
 pub async fn order(user: Authenticated<User>, Params(id): Params<u64>) -> laravel::Result<Redirect> {
     let uid = user.id;
+    if let Some(extra) = crate::models::PlanExtra::first_where(crate::models::PlanExtra::plan_id.eq(id)).await? {
+        let plan = Plan::find_or_fail(id).await?;
+        let period = [
+            "month_price",
+            "quarter_price",
+            "half_year_price",
+            "year_price",
+            "two_year_price",
+            "three_year_price",
+            "onetime_price",
+        ]
+        .into_iter()
+        .find(|key| commerce::plan_period_price(&plan, Some(&extra), key) == Some(plan.price))
+        .ok_or_else(|| laravel::abort(422))?;
+        commerce::create_api_order(uid, id, period, None, None, false, "web").await?;
+        return Ok(Redirect::to("/shop"));
+    }
     db::transaction(async |_| {
         let plan = Plan::query()
             .filter(Plan::id.eq(id) & Plan::enabled.eq(true))
@@ -159,19 +176,22 @@ pub async fn order(user: Authenticated<User>, Params(id): Params<u64>) -> larave
     Ok(Redirect::to("/shop"))
 }
 pub async fn pay(user: Authenticated<User>, Params(id): Params<u64>) -> laravel::Result<Redirect> {
-    billing::checkout(user.id, id).await?;
+    if crate::models::OrderExtra::first_where(crate::models::OrderExtra::order_id.eq(id))
+        .await?
+        .is_some()
+    {
+        Order::query()
+            .filter(Order::id.eq(id) & Order::user_id.eq(user.id))
+            .first_or_fail()
+            .await?;
+        commerce::open_order(id, Some("wallet"), true).await?;
+    } else {
+        billing::checkout(user.id, id).await?;
+    }
     Ok(Redirect::to("/shop"))
 }
 pub async fn cancel(user: Authenticated<User>, Params(id): Params<u64>) -> laravel::Result<Redirect> {
-    db::transaction(async |_| {
-        let mut order = Order::query()
-            .filter(Order::user_id.eq(user.id) & Order::id.eq(id) & Order::status.eq("pending"))
-            .first_or_fail()
-            .await?;
-        update!(order { status: "cancelled" }).await?;
-        Ok(())
-    })
-    .await?;
+    commerce::cancel_order_by_id(user.id, id, false).await?;
     Ok(Redirect::to("/shop"))
 }
 

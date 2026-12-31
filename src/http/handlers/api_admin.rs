@@ -390,16 +390,20 @@ pub async fn plan_fetch(
     UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
 ) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
-    let plans = Plan::query().order_by(Plan::id.asc()).get().await?;
+    let mut plans = Plan::query().order_by(Plan::id.asc()).get().await?;
     let extras: BTreeMap<u64, PlanExtra> = PlanExtra::query()
         .get()
         .await?
         .into_iter()
         .map(|e| (e.plan_id, e))
         .collect();
+    plans.sort_by_key(|p| extras.get(&p.id).map_or(0, |ex| ex.sort));
+    let counts = commerce::plan_counts().await?;
     let mut out = Vec::new();
     for p in &plans {
-        out.push(commerce::plan_to_api_json(p, extras.get(&p.id)).await);
+        let mut data = commerce::plan_to_api_json(p, extras.get(&p.id)).await;
+        data["count"] = json!(counts.get(&p.id).copied().unwrap_or(0));
+        out.push(data);
     }
     Ok(Json(json!({ "data": out })))
 }
@@ -1047,7 +1051,7 @@ pub async fn server_group_fetch(
             .collect();
         if !plan_ids.is_empty() {
             let subs = Subscription::query()
-                .filter(Subscription::expires.gt(now))
+                .filter(Subscription::expires.gt(now) | Subscription::expires.eq(0_i64))
                 .get()
                 .await?;
             for s in subs {

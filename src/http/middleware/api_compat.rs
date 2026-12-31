@@ -141,6 +141,8 @@ pub struct ApiCompatMiddleware;
 
 impl Middleware for ApiCompatMiddleware {
     async fn handle(&self, mut request: Request, next: Next) -> laravel::Result<Response> {
+        let ip = request.ip();
+        request.extensions_mut().insert(ip);
         if !request.uri().path().starts_with("/api/") {
             return Ok(next.run(request).await);
         }

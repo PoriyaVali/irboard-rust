@@ -1,6 +1,6 @@
 # Irboard Rust
 
-بازسازی کامل پنل **Irboard** بر پایهٔ [Laravel for Rust نسخهٔ ۰٫۷٫۰](https://github.com/laravel/rust/tree/v0.7.0)، SQLite (حالت WAL)، Redis (مجزا برای کش/نشست/صف)، Nginx، React 19 و Inertia (رابط فارسی راست‌به‌چپ). این نسخه تمام قابلیت‌های نسخهٔ PHP را به‌صورت بومی، بدون وابستگی به PHP یا MySQL و با سازگاری کامل API نسخه‌های V1/V2 برای اپلیکیشن موبایل (`drmobile`)، نودهای `V2bX` و رلهٔ آینهٔ ایران (`drmobjay`) پیاده‌سازی می‌کند.
+بازسازی پنل **Irboard** بر پایهٔ [Laravel for Rust نسخهٔ ۰٫۷٫۰](https://github.com/laravel/rust/tree/v0.7.0)، SQLite (حالت WAL)، Redis (مجزا برای کش/نشست/صف)، Nginx، React 19 و Inertia (رابط فارسی راست‌به‌چپ). برنامه برای اجرا به PHP یا MySQL نیاز ندارد. [گزارش تطبیق با نسخهٔ اصلی](docs/php-rust-parity.md) محدودهٔ بررسی API و رفتارهای آزموده‌شده را توضیح می‌دهد.
 
 ## قابلیت‌های پیاده‌سازی‌شده
 
@@ -15,7 +15,8 @@
 ### ۲. ۲۶ پروتکل سرور، UniProxy، ۲۲ فرمت اشتراک کلاینت و تانل Hedioum
 - پشتیبانی کامل از ۱۱ پروتکل هسته (`shadowsocks`, `vmess`, `vless`, `trojan`, `hysteria`, `hysteria2`, `tuic`, `anytls`, `v2node`, `mdns`, `trusttunnel`) و ۱۵ پروتکل بومی Mihomo (`ssr`, `socks5`, `http`, `snell`, `wireguard` شامل `amnezia-wg-option`, `shadowquic`, `gostrelay`, `ssh`, `mieru`, `sudoku`, `masque`, `openvpn`, `tailscale`, `zerotier`, `easytier`).
 - گروه‌بندی سرورها (`ServerGroup`)، قوانین مسیریابی (`ServerRoute`) و ارث‌بری کلیدهای REALITY/رمزنگاری از سرور والد برای نودهای رله.
-- API کامل `UniProxy` (و مسیر `/api/v2/server/config`): `config` (با ETag)، `user`، `push` (همراه با ضریب مصرف `rate`، ثبت `X-Report-Id` تکرارناپذیر و محاسبهٔ مصرف افزونه‌های پولی)، `status`، `alive` و `alivelist`.
+- مسیرهای `UniProxy` شامل `config` (با ETag)، `user` (با JSON یا MessagePack)، `push` (همراه با ضریب مصرف `rate`، ثبت `X-Report-Id` تکرارناپذیر و محاسبهٔ مصرف افزونه‌های پولی)، `status`، `alive` و `alivelist`.
+- تنظیمات V2 از طریق `/api/v2/server/config` و پشتیبانی از مسیرهای قدیمی `Deepbwork`، `TrojanTidalab` و `ShadowsocksTidalab`.
 - خروجی اشتراک هوشمند برای همهٔ ۲۲ کلاینت (`/api/v1/client/subscribe`): `raw`، `shadowrocket` (با هدر `STATUS=` و VMess فشرده)، `shadowsocks` / `sip008` (JSON استاندارد SIP008)، `v2raytun` (با هدرهای `announce` و `Content-Disposition`)، `v2rayng`/`v2rayn`/`sagernet`/`passwall`/`ssrplus`/`general` (همراه با گره‌های اطلاع‌رسانی تاریخ شمسی و حجم باقی‌مانده)، `singbox`/`hiddify` (با پشتیبانی ECH PEM و ترنسپورت‌ها)، `clash`/`clashmeta`/`clashverge`/`clashnyanpasu`/`mihomo`/`stash` و `surge`/`surfboard`/`loon`/`quantumultx` به‌همراه هدر `dm-config-url`.
 - مدیریت تانل‌های Hedioum (`/api/v1/admin/tunnel/*`) با بررسی تداخل پورت، ثبت، فعال/غیرفعال‌سازی و حذف.
 
@@ -78,7 +79,7 @@ cargo run --locked -- payment:proxy-check                          # بررسی 
 cargo run --locked -- payment:check-pending                        # استعلام و تسویه تراکنش‌های معلق زیبال
 cargo run --locked -- payment:health                               # گزارش سلامت درگاه و تراکنش‌ها
 cargo run --locked -- payment:audit --hours 48                     # ممیزی سفارش‌های پرداخت‌شده و کارت‌به‌کارت‌های منقضی
-cargo run --locked -- traffic:reset                                # ریست ماهانه ترافیک (تقویم شمسی)
+cargo run --locked -- traffic:reset                                # بازنشانی ترافیک طبق چرخهٔ میلادی نسخهٔ اصلی
 cargo run --locked -- remind:send                                  # ارسال یادآور انقضا و ۸۰٪ حجم (ایمیل + تلگرام)
 cargo run --locked -- server:check                                 # پایش نودهای آفلاین و هشدار به مدیران
 cargo run --locked -- ticket:check                                 # بستن خودکار تیکت‌های قدیمی بدون پاسخ
@@ -164,13 +165,13 @@ docker compose up -d --build
 
 ## اجرای محلی
 
-به Rust نسخهٔ ۱٫۹۹ یا بالاتر، Node.js نسخهٔ ۲۲/۲۴ و یک سرویس Redis محلی نیاز دارید (یا برای تست سریع بدون Redis می‌توانید در `.env` مقادیر `CACHE_STORE=database`، `SESSION_DRIVER=database` و `QUEUE_CONNECTION=database` قرار دهید).
+به Rust نسخهٔ ۱٫۹۹ یا بالاتر، Node.js نسخهٔ ۲۲/۲۴ و یک سرویس Redis محلی نیاز دارید (یا برای تست سریع بدون Redis می‌توانید در `.env` مقادیر `CACHE_STORE=database`، `SESSION_DRIVER=database`، `SESSION_CONNECTION=sqlite` و `QUEUE_CONNECTION=database` قرار دهید).
 
 ```bash
 cp -n .env.example .env
 npm ci
 npm run build
-cargo run --locked -- key:generate --show
+cargo run --locked -- key:generate
 cargo run --locked -- migrate --force
 cargo run --locked -- serve
 ```

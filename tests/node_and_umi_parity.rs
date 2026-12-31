@@ -360,6 +360,57 @@ async fn all_node_protocols_uniproxy_v2node_subs_and_security(app: Application) 
         ))
         .await;
     vless_cfg.assert_ok();
+    assert!(vless_cfg.json().get("encryption_settings").is_some());
+    let tuic_id = tuic.json()["id"].as_u64().unwrap();
+    for (kind, id, keys) in [
+        (
+            "tuic",
+            tuic_id,
+            vec![
+                "base_config",
+                "congestion_control",
+                "host",
+                "server_name",
+                "server_port",
+                "zero_rtt_handshake",
+            ],
+        ),
+        (
+            "shadowsocks",
+            ss_id,
+            vec![
+                "base_config",
+                "cipher",
+                "obfs",
+                "obfs_settings",
+                "server_key",
+                "server_port",
+            ],
+        ),
+        (
+            "vmess",
+            vmess_id,
+            vec![
+                "base_config",
+                "host",
+                "network",
+                "networkSettings",
+                "server_port",
+                "tls",
+            ],
+        ),
+    ] {
+        let config = app
+            .get(format!(
+                "/api/v1/server/UniProxy/config?node_id={id}&node_type={kind}&token=node-parity-token"
+            ))
+            .await;
+        config.assert_ok();
+        let body = config.json();
+        let mut actual: Vec<_> = body.as_object().unwrap().keys().map(String::as_str).collect();
+        actual.sort_unstable();
+        assert_eq!(actual, keys, "{kind}");
+    }
 
     let hy2_cfg = app
         .get(format!(
@@ -388,12 +439,125 @@ async fn all_node_protocols_uniproxy_v2node_subs_and_security(app: Application) 
     v2n_cfg.assert_ok();
     assert_eq!(v2n_cfg.json()["protocol"].as_str(), Some("vless"));
 
-    // Unmanaged Mihomo overlay returns 501 node_unmanaged on UniProxy/config
+    let endpoint = "/api/v2/server/config";
+    for (input, message) in [
+        (json!({}), "token is null"),
+        (json!({"token":"bad"}), "token is error"),
+        (
+            json!({"token":"node-parity-token","node_id":vmess_id}),
+            "server is not exist",
+        ),
+    ] {
+        let response = app.post(endpoint).json(input).await;
+        response.assert_ok();
+        assert_eq!(response.json(), json!({"status":"fail","message":message}));
+    }
+    settings::set("server_push_interval", "1").await?;
+    settings::set("server_pull_interval", "2").await?;
+    let config = app
+        .post(endpoint)
+        .json(json!({"token":"node-parity-token","node_id":v2node_id}))
+        .await;
+    config.assert_ok();
+    assert_eq!(config.json()["base_config"]["push_interval"], 10);
+    assert_eq!(config.json()["base_config"]["pull_interval"], 5);
+    assert!(config.json().get("routes").is_none());
+    let tag = config.header("etag").unwrap();
+    assert_eq!(tag.len(), 42);
+    app.get(format!("{endpoint}?node_id={v2node_id}&token=node-parity-token"))
+        .header("If-None-Match", tag.trim_matches('"'))
+        .await
+        .assert_status(304);
+    settings::set("server_push_interval", "0").await?;
+    settings::set("server_pull_interval", "-3").await?;
+    let input = json!({"token":"node-parity-token","node_type":"v2ray","node_id":vmess_id});
+    let config = app.post("/api/v1/server/uniProxy/config").json(input.clone()).await;
+    config.assert_ok();
+    assert_eq!(config.json()["base_config"]["push_interval"], 60);
+    assert_eq!(config.json()["base_config"]["pull_interval"], 60);
+
+    let path = "/api/v1/server/UniProxy/user";
+    let users = app.post(path).json(input.clone()).await;
+    users.assert_ok();
+    let packed = app
+        .post(path)
+        .header("X-Response-Format", "msgpack")
+        .json(input.clone())
+        .await;
+    packed.assert_ok();
+    assert_eq!(packed.header("content-type"), Some("application/x-msgpack"));
+    let decoded: serde_json::Value = rmp_serde::from_slice(packed.bytes()).unwrap();
+    assert_eq!(decoded, users.json());
+    assert_ne!(users.header("etag"), packed.header("etag"));
+    app.post(path)
+        .header("X-Response-Format", "msgpack")
+        .header("If-None-Match", packed.header("etag").unwrap())
+        .json(input)
+        .await
+        .assert_status(304);
+
+    let trojan_id = trojan.json()["id"].as_u64().unwrap();
+    let vmess_config = app
+        .get(format!(
+            "/api/v1/server/Deepbwork/config?node_id={vmess_id}&local_port=10245&token=node-parity-token"
+        ))
+        .await;
+    vmess_config.assert_ok();
+    let inbound = &vmess_config.json()["inbounds"];
+    assert_eq!(inbound[1]["port"], 10245);
+    assert_eq!(inbound[0]["streamSettings"]["wsSettings"]["path"], "/ws");
+    assert_eq!(inbound[0]["streamSettings"]["security"], "tls");
+    let trojan_config = app
+        .post("/api/v1/server/trojanTidalab/config")
+        .json(json!({"node_id":trojan_id,"token":"node-parity-token","local_port":"1234"}))
+        .await;
+    trojan_config.assert_ok();
+    assert_eq!(trojan_config.json()["ssl"]["sni"], "cdn.example.org");
+    assert_eq!(trojan_config.json()["api"]["api_port"], 1234);
+    for (class, id) in [
+        ("deepbwork", vmess_id),
+        ("TrojanTidalab", trojan_id),
+        ("ShadowsocksTidalab", ss_id),
+    ] {
+        let base = format!("/api/v1/server/{class}");
+        let params = format!("node_id={id}&token=node-parity-token");
+        let response = app.get(format!("{base}/user?{params}")).await;
+        response.assert_ok();
+        let entry = &response.json()["data"][0];
+        assert_eq!(entry["id"], user.id);
+        assert!(entry.get("uuid").is_none());
+        let uuid = &decoded["users"][0]["uuid"];
+        assert!(uuid.is_string());
+        match class {
+            "deepbwork" => assert_eq!(&entry["v2ray_user"]["uuid"], uuid),
+            "TrojanTidalab" => assert_eq!(&entry["trojan_user"]["password"], uuid),
+            _ => assert_eq!(&entry["secret"], uuid),
+        }
+        let submit = app
+            .post(format!("{base}/submit?{params}"))
+            .json(json!([{"user_id":user.id,"u":32,"d":64}]))
+            .await;
+        submit.assert_ok();
+        assert_eq!(submit.json(), json!({"ret":1,"msg":"ok"}));
+    }
+    let sub = Subscription::first_where(Subscription::user_id.eq(user.id))
+        .await?
+        .unwrap();
+    assert_eq!(sub.used_bytes, 3 * 96);
     app.get(format!(
-        "/api/v1/server/UniProxy/config?node_id={ts_id}&node_type=tailscale&token=node-parity-token"
+        "/api/v1/server/TrojanTidalab/user?node_id={vmess_id}&token=node-parity-token"
     ))
     .await
-    .assert_status(501);
+    .assert_status(500);
+
+    // Unmanaged Mihomo overlay returns 501 node_unmanaged on UniProxy/config
+    let unmanaged = app
+        .get(format!(
+            "/api/v1/server/UniProxy/config?node_id={ts_id}&node_type=tailscale&token=node-parity-token"
+        ))
+        .await;
+    unmanaged.assert_status(501);
+    assert_eq!(unmanaged.json()["code"], "node_unmanaged");
 
     // 18. Subscription URIs include SS-2022, Hysteria v2 obfs-password, MDNS, and TrustTunnel TLV
     let sub_raw = app

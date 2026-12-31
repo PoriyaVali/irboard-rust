@@ -103,9 +103,52 @@ fn mask_email(email: &str) -> String {
 // ── Passport Auth Endpoints ────────────────────────────────────────────────
 
 pub async fn passport_register(
+    axum::Extension(ip): axum::Extension<std::net::IpAddr>,
     headers: HeaderMap,
     axum::Json(body): axum::Json<Value>,
 ) -> laravel::Result<Json<Value>> {
+    let user = register_account(&headers, ip, &body, false).await?;
+    let (auth_data, key, is_admin) = auth_api::issue_session(&user, &headers).await?;
+    Ok(Json(json!({
+        "data": {
+            "token": key.token,
+            "is_admin": is_admin,
+            "auth_data": auth_data,
+        }
+    })))
+}
+
+pub(super) async fn register_account(
+    headers: &HeaderMap,
+    ip: std::net::IpAddr,
+    body: &Value,
+    verified: bool,
+) -> laravel::Result<User> {
+    use laravel::{cache, time::ToSpan};
+    if !settings::get_bool("register_limit_by_ip_enable", false).await? {
+        return create_account(headers, body, verified).await;
+    }
+    let key = format!("register:ip:{ip}");
+    let limit = settings::get_i64("register_limit_count", 3).await?;
+    let ttl = settings::get_i64("register_limit_expire", 60).await?.clamp(1, 525600);
+    cache::lock(&format!("{key}:lock"), 60.seconds())?
+        .block(5.seconds())
+        .get(|| async {
+            let count = cache::get::<i64>(&key).await?.unwrap_or(0);
+            if count >= limit {
+                return Err(laravel::abort_with(
+                    429,
+                    "تعداد ثبت‌نام از این نشانی بیش از حد مجاز است.",
+                ));
+            }
+            let user = create_account(headers, body, verified).await?;
+            cache::put(&key, &(count + 1), ttl.minutes()).await?;
+            Ok(user)
+        })
+        .await
+}
+
+async fn create_account(headers: &HeaderMap, body: &Value, verified: bool) -> laravel::Result<User> {
     if settings::get_bool("stop_register", false).await? {
         return Err(laravel::abort_with(422, "ثبت‌نام در حال حاضر غیرفعال است."));
     }
@@ -116,7 +159,12 @@ pub async fn passport_register(
         .get("email")
         .and_then(Value::as_str)
         .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| s.contains('@') && s.len() <= 254)
+        .filter(|s| {
+            s.len() <= 254
+                && !s.chars().any(char::is_whitespace)
+                && s.split_once('@')
+                    .is_some_and(|(name, domain)| !name.is_empty() && !domain.is_empty() && !domain.contains('@'))
+        })
         .ok_or_else(|| laravel::abort_with(422, "ایمیل معتبر وارد کنید."))?;
     let password = body
         .get("password")
@@ -127,7 +175,7 @@ pub async fn passport_register(
         return Err(laravel::abort_with(422, "این ایمیل قبلاً ثبت شده است."));
     }
     if settings::get_bool("email_whitelist_enable", false).await? {
-        let suffixes = settings::get_or("email_whitelist_suffix", "gmail.com,outlook.com,yahoo.com").await?;
+        let suffixes = settings::get_or("email_whitelist_suffix", settings::DEFAULT_EMAIL_SUFFIXES).await?;
         let domain = email.split('@').nth(1).unwrap_or("");
         let ok = suffixes
             .split(',')
@@ -137,83 +185,107 @@ pub async fn passport_register(
             return Err(laravel::abort_with(422, "دامنهٔ ایمیل مجاز نیست."));
         }
     }
-    if settings::get_bool("email_verify", false).await? {
+    if settings::get_bool("email_gmail_limit_enable", false).await?
+        && email.split('@').next().unwrap_or_default().contains(['.', '+'])
+    {
+        return Err(laravel::abort_with(422, "نام مستعار ایمیل مجاز نیست."));
+    }
+    if settings::get_bool("recaptcha_enable", false).await? {
+        let token = body["recaptcha_data"]
+            .as_str()
+            .filter(|t| !t.trim().is_empty())
+            .ok_or_else(|| laravel::abort_with(422, "کد امنیتی الزامی است."))?;
+        let key = settings::get_or("recaptcha_key", "").await?;
+        if key.is_empty() {
+            return Err(laravel::abort(503));
+        }
+        let response = laravel::http::client::post("https://www.google.com/recaptcha/api/siteverify")
+            .form([("secret", key.as_str()), ("response", token)])
+            .accept_json()
+            .await
+            .map_err(|_| laravel::abort(503))?;
+        let result: Value = response.json().map_err(|_| laravel::abort(503))?;
+        if result["success"] != true {
+            return Err(laravel::abort_with(422, "کد امنیتی معتبر نیست."));
+        }
+    }
+    if !verified && settings::get_bool("email_verify", false).await? {
         let code = body.get("email_code").and_then(Value::as_str).unwrap_or("");
         if !auth_api::verify_code(&email, "register", code, 5).await? {
             return Err(laravel::abort_with(422, "کد تأیید ایمیل نادرست یا منقضی است."));
         }
     }
-    let invite_code_str = body
-        .get("invite_code")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let mut inviter_id = None;
-    if let Some(code) = invite_code_str {
-        if let Some(mut inv) = InviteCode::first_where(InviteCode::code.eq(code)).await? {
-            inviter_id = Some(inv.user_id as i64);
-            if !settings::get_bool("invite_never_expire", false).await? {
-                update!(inv { status: 1_i32 }).await?;
+    let pw_hash = hash::make(password).await?;
+    laravel::db::transaction(async |_| {
+        let invite_code_str = body
+            .get("invite_code")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let mut inviter_id = None;
+        if let Some(code) = invite_code_str {
+            if let Some(mut inv) = InviteCode::query()
+                .filter(InviteCode::code.eq(code) & InviteCode::status.eq(0_i32))
+                .first()
+                .await?
+            {
+                inviter_id = Some(inv.user_id as i64);
+                if !settings::get_bool("invite_never_expire", false).await? {
+                    update!(inv { status: 1_i32 }).await?;
+                }
+            } else if settings::get_bool("invite_force", false).await? {
+                return Err(laravel::abort_with(422, "کد دعوت معتبر نیست."));
             }
         } else if settings::get_bool("invite_force", false).await? {
-            return Err(laravel::abort_with(422, "کد دعوت معتبر نیست."));
+            return Err(laravel::abort_with(422, "ثبت‌نام فقط با کد دعوت امکان‌پذیر است."));
         }
-    } else if settings::get_bool("invite_force", false).await? {
-        return Err(laravel::abort_with(422, "ثبت‌نام فقط با کد دعوت امکان‌پذیر است."));
-    }
 
-    let name = body
-        .get("name")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| email.split('@').next().unwrap_or("کاربر"));
-    let pw_hash = hash::make(password).await?;
-    let user = create!(User {
-        name,
-        email: &email,
-        password: pw_hash,
-    })
-    .await?;
-    if settings::get_bool("email_verify", false).await? {
-        let mut u = User::find_or_fail(user.id).await?;
-        update!(u {
-            email_verified_at: Some(laravel::now().timestamp()),
+        let name = body
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| email.split('@').next().unwrap_or("کاربر"));
+        let user = create!(User {
+            name,
+            email: &email,
+            password: pw_hash,
         })
         .await?;
-    }
-    let mut prof = auth_api::ensure_profile(user.id).await?;
-    if inviter_id.is_some() {
-        update!(prof {
-            invite_user_id: inviter_id,
-        })
-        .await?;
-    }
-    // Optional try-out trial plan
-    let try_plan_id = settings::get_i64("try_out_plan_id", 0).await?;
-    if try_plan_id > 0
-        && let Some(plan) = crate::models::Plan::find(try_plan_id as u64).await?
-    {
-        let hours = settings::get_i64("try_out_hour", 1).await?.max(1);
-        let now = laravel::now().timestamp().as_second();
-        create!(crate::models::Subscription {
-            user_id: user.id,
-            plan_id: plan.id,
-            expires: now + hours * 3600,
-            quota_bytes: plan.quota_gib * crate::services::protocols::BYTES_PER_GB,
-            used_bytes: 0_i64,
-            uploaded: 0_i64,
-        })
-        .await?;
-    }
-    let (auth_data, key, is_admin) = auth_api::issue_session(&user, &headers).await?;
-    Ok(Json(json!({
-        "data": {
-            "token": key.token,
-            "is_admin": is_admin,
-            "auth_data": auth_data,
+        if verified || settings::get_bool("email_verify", false).await? {
+            let mut u = User::find_or_fail(user.id).await?;
+            update!(u {
+                email_verified_at: Some(laravel::now().timestamp()),
+            })
+            .await?;
         }
-    })))
+        let mut prof = auth_api::ensure_profile(user.id).await?;
+        if inviter_id.is_some() {
+            update!(prof {
+                invite_user_id: inviter_id,
+            })
+            .await?;
+        }
+        // Optional try-out trial plan
+        let try_plan_id = settings::get_i64("try_out_plan_id", 0).await?;
+        if try_plan_id > 0
+            && let Some(plan) = crate::models::Plan::find(try_plan_id as u64).await?
+        {
+            let hours = settings::get_i64("try_out_hour", 1).await?.max(1);
+            let now = laravel::now().timestamp().as_second();
+            create!(crate::models::Subscription {
+                user_id: user.id,
+                plan_id: plan.id,
+                expires: now + hours * 3600,
+                quota_bytes: plan.quota_gib * crate::services::protocols::BYTES_PER_GB,
+                used_bytes: 0_i64,
+                uploaded: 0_i64,
+            })
+            .await?;
+        }
+        Ok(user)
+    })
+    .await
 }
 
 pub async fn passport_login(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
@@ -387,6 +459,7 @@ pub async fn google_auth_url(UrlQuery(q): UrlQuery<BTreeMap<String, String>>) ->
 }
 
 pub async fn google_auth_callback(
+    axum::Extension(ip): axum::Extension<std::net::IpAddr>,
     headers: HeaderMap,
     UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
     body: Option<axum::Json<Value>>,
@@ -444,13 +517,17 @@ pub async fn google_auth_callback(
         existing
     } else {
         let name = info.get("name").and_then(Value::as_str).unwrap_or("کاربر گوگل");
-        let pw = hash::make(&crate::services::access::secret()).await?;
-        create!(User {
-            name,
-            email: &email,
-            password: pw,
-        })
-        .await?
+        let mut registration = json!({"email":email,"name":name,"password":crate::services::access::secret()});
+        for field in ["invite_code", "recaptcha_data"] {
+            if let Some(value) = body
+                .as_ref()
+                .and_then(|b| b[field].as_str())
+                .or_else(|| q.get(field).map(String::as_str))
+            {
+                registration[field] = json!(value);
+            }
+        }
+        register_account(&headers, ip, &registration, true).await?
     };
     let mut prof = auth_api::ensure_profile(user.id).await?;
     if prof.banned {

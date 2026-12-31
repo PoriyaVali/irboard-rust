@@ -1,4 +1,5 @@
 window.settings.i18n['en-US'] = {
+  '暂无可用套餐': 'No plans available in this category.',
   '请求失败': 'Request failed',
   '月付': 'Monthly',
   '季付': 'Quarterly',

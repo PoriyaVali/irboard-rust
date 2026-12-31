@@ -1,7 +1,93 @@
 import { Form, Head, Link } from '@inertiajs/react';
+import { useEffect, useRef, useState } from 'react';
 import { Brand } from '../Panel';
 
-export default function Welcome({ registering }: { registering: boolean }) {
+interface RegistrationOptions {
+    is_email_verify: number;
+    is_invite_force: number;
+    is_recaptcha: number;
+    recaptcha_site_key?: string;
+}
+
+function Captcha({ siteKey }: { siteKey: string }) {
+    const element = useRef<HTMLDivElement>(null);
+    const [token, setToken] = useState('');
+    useEffect(() => {
+        const container = element.current;
+        if (!container) return;
+        const script = document.createElement('script');
+        script.src = 'https://www.google.com/recaptcha/api.js?render=explicit';
+        script.async = true;
+        script.onload = () => {
+            const api = (
+                window as Window & {
+                    grecaptcha?: { render: (el: HTMLElement, options: Record<string, unknown>) => number };
+                }
+            ).grecaptcha;
+            if (container.isConnected)
+                api?.render(container, {
+                    sitekey: siteKey,
+                    callback: setToken,
+                    'expired-callback': () => setToken(''),
+                });
+        };
+        document.head.appendChild(script);
+        return () => {
+            script.onload = null;
+            script.remove();
+            container.replaceChildren();
+        };
+    }, [siteKey]);
+    return (
+        <>
+            <div ref={element} />
+            <input type="hidden" name="recaptcha_data" value={token} />
+        </>
+    );
+}
+
+function EmailVerification() {
+    const [status, setStatus] = useState('');
+    const [busy, setBusy] = useState(false);
+    return (
+        <label>
+            کد تأیید ایمیل
+            <input name="email_code" inputMode="numeric" autoComplete="one-time-code" required />
+            <button
+                type="button"
+                disabled={busy}
+                onClick={async (event) => {
+                    const email = event.currentTarget.form?.querySelector<HTMLInputElement>('input[name=email]');
+                    if (!email?.reportValidity()) return;
+                    setBusy(true);
+                    try {
+                        const response = await fetch('/api/v1/passport/comm/sendEmailVerify', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+                            body: JSON.stringify({ email: email.value }),
+                        });
+                        setStatus(response.ok ? 'ایمیل خود را بررسی کنید.' : 'ارسال کد انجام نشد.');
+                    } catch {
+                        setStatus('ارتباط با سرور برقرار نشد.');
+                    } finally {
+                        setBusy(false);
+                    }
+                }}
+            >
+                ارسال کد تأیید
+            </button>
+            <small role="status">{status}</small>
+        </label>
+    );
+}
+
+export default function Welcome({
+    registering,
+    registration,
+}: {
+    registering: boolean;
+    registration?: RegistrationOptions;
+}) {
     const title = registering ? 'ایجاد حساب' : 'ورود به حساب';
     return (
         <main className="gate">
@@ -91,6 +177,22 @@ export default function Welcome({ registering }: { registering: boolean }) {
                                             required
                                         />
                                     </label>
+                                )}
+                                {registering && (
+                                    <>
+                                        <label>
+                                            کد دعوت{registration?.is_invite_force ? '' : ' (اختیاری)'}
+                                            <input
+                                                name="invite_code"
+                                                dir="ltr"
+                                                required={!!registration?.is_invite_force}
+                                            />
+                                        </label>
+                                        {!!registration?.is_email_verify && <EmailVerification />}
+                                        {!!registration?.is_recaptcha && (
+                                            <Captcha siteKey={registration.recaptcha_site_key ?? ''} />
+                                        )}
+                                    </>
                                 )}
                                 {Object.keys(errors).length > 0 && (
                                     <small role="alert">

@@ -34,5 +34,5 @@ pub async fn issue(uid: u64, rotate: bool) -> laravel::Result<()> {
 }
 
 pub fn active(sub: &Subscription) -> bool {
-    sub.expires > laravel::now().timestamp().as_second() && sub.used_bytes < sub.quota_bytes
+    (sub.expires == 0 || sub.expires > laravel::now().timestamp().as_second()) && sub.used_bytes < sub.quota_bytes
 }

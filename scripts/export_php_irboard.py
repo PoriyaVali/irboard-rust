@@ -318,6 +318,9 @@ def export_database(runner: MysqlRunner, php_root: Path | None) -> dict[str, Any
                     "content": row.get("content") or "",
                     "sort": to_int(row.get("sort"), 0),
                     "show": to_bool(row.get("show"), True),
+                    "renew": to_bool(row.get("renew"), True),
+                    "carry_over_days": to_bool(row.get("carry_over_days")),
+                    "custom_key": row.get("custom_key") or None,
                     "capacity_limit": to_int(row.get("capacity_limit")),
                     "speed_limit": to_int(row.get("speed_limit")),
                     "device_limit": to_int(row.get("device_limit")),
@@ -338,6 +341,8 @@ def export_database(runner: MysqlRunner, php_root: Path | None) -> dict[str, Any
         for row in runner.query("SELECT * FROM `v2_user` ORDER BY id ASC;"):
             if not row.get("email"):
                 continue
+            # Only an explicit SQL NULL represents an unlimited term.
+            expiry = row.get("expired_at", 0)
             users.append(
                 {
                     "id": to_int(row.get("id"), 0),
@@ -350,7 +355,13 @@ def export_database(runner: MysqlRunner, php_root: Path | None) -> dict[str, Any
                     "transfer_enable": to_int(row.get("transfer_enable"), 0),
                     "u": to_int(row.get("u"), 0),
                     "d": to_int(row.get("d"), 0),
-                    "expired_at": to_int(row.get("expired_at"), 0),
+                    "expired_at": None if expiry in (None, "NULL") else int(expiry),
+                    "group_id": to_int(row.get("group_id")),
+                    "device_limit": to_int(row.get("device_limit")),
+                    "speed_limit": to_int(row.get("speed_limit")),
+                    "auto_renewal": to_bool(row.get("auto_renewal")),
+                    "remind_expire": to_bool(row.get("remind_expire"), True),
+                    "remind_traffic": to_bool(row.get("remind_traffic"), True),
                     "balance": to_int(row.get("balance"), 0),
                     "commission_balance": to_int(row.get("commission_balance"), 0),
                     "discount": to_int(row.get("discount"), 0),
@@ -386,6 +397,7 @@ def export_database(runner: MysqlRunner, php_root: Path | None) -> dict[str, Any
         for row in runner.query("SELECT * FROM `v2_server_route` ORDER BY id ASC;"):
             routes.append(
                 {
+                    "id": to_int(row.get("id")),
                     "remarks": row.get("remarks") or "Route",
                     "match": to_json_val(row.get("match"), []),
                     "action": row.get("action") or "block",
@@ -405,6 +417,8 @@ def export_database(runner: MysqlRunner, php_root: Path | None) -> dict[str, Any
                     "show": to_bool(row.get("show"), True),
                     "limit_use": to_int(row.get("limit_use")),
                     "limit_use_with_user": to_int(row.get("limit_use_with_user")),
+                    "limit_plan_ids": to_json_val(row.get("limit_plan_ids") or row.get("limit_plan_id"), []),
+                    "limit_period": to_json_val(row.get("limit_period"), []),
                     "is_gift": to_bool(row.get("is_gift"), False),
                     "used_count": to_int(row.get("used_count"), 0),
                     "started_at": to_int(row.get("started_at"), 0),

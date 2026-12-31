@@ -62,9 +62,7 @@ pub fn plan_period_price(plan: &Plan, extra: Option<&PlanExtra>, period: &str) -
             "reset_price" => e.reset_price,
             _ => None,
         };
-        if exact.is_some() {
-            return exact;
-        }
+        return exact;
     }
     if period_months(period) == Some(plan.months) {
         return Some(plan.price);
@@ -75,26 +73,54 @@ pub fn plan_period_price(plan: &Plan, extra: Option<&PlanExtra>, period: &str) -
     None
 }
 
+pub fn visible_to(plan: &Plan, extra: Option<&PlanExtra>, sub: Option<&Subscription>) -> bool {
+    match extra {
+        None => plan.enabled,
+        Some(e) => {
+            e.custom_key.is_none()
+                && ((plan.enabled && e.show) || (!e.show && e.renew && sub.is_some_and(|s| s.plan_id == plan.id)))
+        }
+    }
+}
+
+pub fn wait_for_plan(sub: &Subscription) -> bool {
+    sub.expires != 0 && access::active(sub) && sub.quota_bytes.saturating_sub(sub.used_bytes) > 100 * 1024 * 1024
+}
+
+async fn check_reservations(user_id: u64) -> laravel::Result<()> {
+    if ReservedPlan::query()
+        .filter(ReservedPlan::user_id.eq(user_id) & ReservedPlan::status.eq(0_i32))
+        .get()
+        .await?
+        .len()
+        >= MAX_RESERVED_PLANS
+    {
+        return Err(laravel::abort_with(422, "حداکثر ۱۰ بسته رزرو مجاز است."));
+    }
+    Ok(())
+}
+
+pub async fn plan_counts() -> laravel::Result<BTreeMap<u64, i64>> {
+    let now = laravel::now().timestamp().as_second();
+    let mut counts = BTreeMap::new();
+    for sub in Subscription::query()
+        .filter(Subscription::expires.gt(now - 1) | Subscription::expires.eq(0_i64))
+        .get()
+        .await?
+    {
+        *counts.entry(sub.plan_id).or_default() += 1;
+    }
+    Ok(counts)
+}
+
 pub async fn plan_to_api_json(plan: &Plan, extra: Option<&PlanExtra>) -> Value {
-    let mp = extra
-        .and_then(|e| e.month_price)
-        .or((plan.months == 1).then_some(plan.price));
-    let qp = extra
-        .and_then(|e| e.quarter_price)
-        .or((plan.months == 3).then_some(plan.price));
-    let hp = extra
-        .and_then(|e| e.half_year_price)
-        .or((plan.months == 6).then_some(plan.price));
-    let yp = extra
-        .and_then(|e| e.year_price)
-        .or((plan.months == 12).then_some(plan.price));
-    let typ = extra
-        .and_then(|e| e.two_year_price)
-        .or((plan.months == 24).then_some(plan.price));
-    let thyp = extra
-        .and_then(|e| e.three_year_price)
-        .or((plan.months == 36).then_some(plan.price));
-    json!({
+    let mp = plan_period_price(plan, extra, "month_price");
+    let qp = plan_period_price(plan, extra, "quarter_price");
+    let hp = plan_period_price(plan, extra, "half_year_price");
+    let yp = plan_period_price(plan, extra, "year_price");
+    let typ = plan_period_price(plan, extra, "two_year_price");
+    let thyp = plan_period_price(plan, extra, "three_year_price");
+    let mut data = json!({
         "id": plan.id,
         "name": plan.name,
         "transfer_enable": plan.quota_gib,
@@ -122,7 +148,25 @@ pub async fn plan_to_api_json(plan: &Plan, extra: Option<&PlanExtra>) -> Value {
         "reset_price": extra.and_then(|e| e.reset_price),
         "usd_prices": extra.and_then(|e| serde_json::from_str::<Value>(&e.usd_prices_json).ok()).unwrap_or_else(|| json!({})),
         "custom_key": extra.and_then(|e| e.custom_key.clone()),
-    })
+    });
+    if let Some(ex) = extra
+        && data["usd_prices"].as_object().is_some_and(|m| !m.is_empty())
+    {
+        for key in [
+            "month_price",
+            "quarter_price",
+            "half_year_price",
+            "year_price",
+            "two_year_price",
+            "three_year_price",
+            "onetime_price",
+            "reset_price",
+        ] {
+            data[format!("{key}_usd")] = data["usd_prices"][key].clone();
+        }
+        data["last_exchange_rate"] = json!(ex.last_exchange_rate);
+    }
+    data
 }
 
 // ── Custom / Tailored Plans ────────────────────────────────────────────────
@@ -259,7 +303,7 @@ pub async fn custom_plan_quote(
     let token =
         crypt::encrypt_string(&serde_json::to_string(&payload).unwrap_or_default()).map_err(|_| laravel::abort(500))?;
     let sub = Subscription::first_where(Subscription::user_id.eq(user_id)).await?;
-    let will_reserve = !is_gift && sub.as_ref().is_some_and(access::active);
+    let will_reserve = !is_gift && sub.as_ref().is_some_and(wait_for_plan);
 
     Ok(json!({
         "quote_token": token,
@@ -279,6 +323,90 @@ pub async fn custom_plan_quote(
         "purpose": if is_gift { "gift" } else { "self" },
         "will_reserve": will_reserve,
     }))
+}
+
+// Fixed gifts carry the purchased terms even when the public tariff changes.
+#[derive(Serialize, Deserialize, PartialEq)]
+struct FixedGift {
+    kind: String,
+    version: u8,
+    source_plan_id: u64,
+    period: String,
+    name: String,
+    quota_gib: i64,
+    group_id: Option<i64>,
+    device_limit: Option<i32>,
+    speed_limit: Option<i32>,
+    reset_traffic_method: Option<i32>,
+    carry_over_days: bool,
+}
+
+impl FixedGift {
+    fn capture(plan: &Plan, ex: Option<&PlanExtra>, period: &str) -> Self {
+        Self {
+            kind: "fixed_gift".into(),
+            version: 1,
+            source_plan_id: plan.id,
+            period: period.into(),
+            name: plan.name.clone(),
+            quota_gib: plan.quota_gib,
+            group_id: ex.and_then(|e| e.group_id),
+            device_limit: ex.and_then(|e| e.device_limit),
+            speed_limit: ex.and_then(|e| e.speed_limit),
+            reset_traffic_method: ex.and_then(|e| e.reset_traffic_method),
+            carry_over_days: ex.is_some_and(|e| e.carry_over_days),
+        }
+    }
+
+    async fn resolve(&self, period: &str) -> laravel::Result<u64> {
+        if self.version != 1 || self.kind != "fixed_gift" || self.period != period {
+            return Err(laravel::abort(422));
+        }
+        if let Some(current) = Plan::find(self.source_plan_id).await? {
+            let extra = PlanExtra::first_where(PlanExtra::plan_id.eq(current.id)).await?;
+            if Self::capture(&current, extra.as_ref(), period) == *self {
+                return Ok(current.id);
+            }
+        }
+        let key = format!("gift-{}", access::hash(&json!(self).to_string()));
+        if let Some(ex) = PlanExtra::first_where(PlanExtra::custom_key.eq(&key)).await? {
+            return Ok(ex.plan_id);
+        }
+        let plan = create!(Plan {
+            name: &self.name,
+            quota_gib: self.quota_gib,
+            months: period_months(period).unwrap_or(1),
+            price: 0_i64,
+            enabled: false,
+        })
+        .await?;
+        create!(PlanExtra {
+            plan_id: plan.id,
+            group_id: self.group_id,
+            content: "",
+            sort: 0_i32,
+            capacity_limit: None::<i32>,
+            speed_limit: self.speed_limit,
+            device_limit: self.device_limit,
+            reset_traffic_method: self.reset_traffic_method,
+            renew: false,
+            show: false,
+            carry_over_days: self.carry_over_days,
+            month_price: None::<i64>,
+            quarter_price: None::<i64>,
+            half_year_price: None::<i64>,
+            year_price: None::<i64>,
+            two_year_price: None::<i64>,
+            three_year_price: None::<i64>,
+            onetime_price: None::<i64>,
+            reset_price: None::<i64>,
+            usd_prices_json: "{}",
+            last_exchange_rate: 0_i64,
+            custom_key: Some(key),
+        })
+        .await?;
+        Ok(plan.id)
+    }
 }
 
 async fn ensure_custom_template_plan(
@@ -385,6 +513,16 @@ pub async fn validate_coupon(
         .await?
         .ok_or_else(|| laravel::abort_with(422, "کد تخفیف معتبر نیست."))?;
     let now = laravel::now().timestamp().as_second();
+    if coupon.is_gift
+        && (coupon.gift_plan_id.map(|id| id as u64) != plan_id
+            || coupon.gift_period.as_deref() != period
+            || plan_id.is_none())
+    {
+        return Err(laravel::abort_with(
+            422,
+            "این هدیه فقط برای پلن و دورهٔ خریداری‌شده معتبر است.",
+        ));
+    }
     if !coupon.show && !coupon.is_gift {
         return Err(laravel::abort_with(422, "این کد تخفیف غیرفعال است."));
     }
@@ -450,6 +588,36 @@ pub async fn create_api_order(
     is_gift: bool,
     source: &str,
 ) -> laravel::Result<(Order, OrderExtra)> {
+    create_order_with_options(
+        user_id,
+        plan_id,
+        period,
+        coupon_code,
+        deposit_amount,
+        is_gift,
+        OrderOptions {
+            source,
+            use_wallet: false,
+        },
+    )
+    .await
+}
+
+pub struct OrderOptions<'a> {
+    pub source: &'a str,
+    pub use_wallet: bool,
+}
+
+pub async fn create_order_with_options(
+    user_id: u64,
+    plan_id: u64,
+    period: &str,
+    coupon_code: Option<&str>,
+    deposit_amount: Option<i64>,
+    is_gift: bool,
+    options: OrderOptions<'_>,
+) -> laravel::Result<(Order, OrderExtra)> {
+    let OrderOptions { source, use_wallet } = options;
     let rate = settings::current_exchange_rate().await?;
     db::transaction(async |_| {
         if Order::query()
@@ -464,6 +632,9 @@ pub async fn create_api_order(
         let trade_no = generate_trade_no();
 
         // Wallet deposit order (plan_id == 0)
+        if is_gift && (plan_id == 0 || matches!(period, "deposit" | "reset_price")) {
+            return Err(laravel::abort_with(422, "فقط اشتراک قابل هدیه است."));
+        }
         if plan_id == 0 || period == "deposit" {
             let amt = deposit_amount.unwrap_or(0);
             if !(1_000..=1_000_000_000_000).contains(&amt) {
@@ -511,10 +682,38 @@ pub async fn create_api_order(
 
         let plan = Plan::find_or_fail(plan_id).await?;
         let plan_extra = PlanExtra::first_where(PlanExtra::plan_id.eq(plan.id)).await?;
-        if !plan.enabled && plan_extra.as_ref().is_none_or(|e| !e.show) {
-            return Err(laravel::abort_with(422, "این پلن غیرفعال است."));
+        let existing_sub = Subscription::first_where(Subscription::user_id.eq(user_id)).await?;
+        let same = existing_sub.as_ref().filter(|s| s.plan_id == plan.id);
+        let ex = plan_extra.as_ref();
+        if period == "reset_price" {
+            if !same.is_some_and(access::active) {
+                return Err(laravel::abort_with(422, "بازنشانی فقط برای اشتراک فعال فعلی مجاز است."));
+            }
+        } else {
+            if !visible_to(
+                &plan,
+                ex,
+                if is_gift {
+                    None
+                } else {
+                    same.filter(|s| access::active(s))
+                },
+            ) || (!is_gift && same.is_some() && ex.is_some_and(|e| !e.renew))
+            {
+                return Err(laravel::abort_with(422, "امکان خرید یا تمدید این پلن وجود ندارد."));
+            }
+            if (is_gift || same.is_none())
+                && let Some(limit) = ex.and_then(|e| e.capacity_limit)
+                && plan_counts().await?.get(&plan_id).copied().unwrap_or(0) >= i64::from(limit)
+            {
+                return Err(laravel::abort_with(422, "ظرفیت این پلن تکمیل است."));
+            }
+            if !is_gift && existing_sub.as_ref().is_some_and(wait_for_plan) {
+                check_reservations(user_id).await?;
+            }
         }
         let raw_price = plan_period_price(&plan, plan_extra.as_ref(), period)
+            .filter(|v| *v >= 0)
             .ok_or_else(|| laravel::abort_with(422, "دوره انتخابی برای این پلن موجود نیست."))?;
         if is_gift && coupon_code.is_some_and(|c| !c.trim().is_empty()) {
             return Err(laravel::abort_with(422, "کد تخفیف برای خرید هدیه مجاز نیست."));
@@ -536,8 +735,13 @@ pub async fn create_api_order(
             }
         }
         discount = discount.min(raw_price);
-        let final_amount = (raw_price - discount).max(0);
-        let existing_sub = Subscription::first_where(Subscription::user_id.eq(user_id)).await?;
+        let net = raw_price - discount;
+        let wallet = if use_wallet && !profile.is_staff && net > 0 {
+            billing::balance(user_id).await?.clamp(0, net)
+        } else {
+            0
+        };
+        let final_amount = net - wallet;
         let order_type = if is_gift {
             8
         } else if period == "reset_price" {
@@ -560,6 +764,14 @@ pub async fn create_api_order(
             status: "pending",
         })
         .await?;
+        if wallet > 0 {
+            create!(Posting {
+                user_id,
+                amount: -wallet,
+                reference: &format!("order_wallet:{}", order.id)
+            })
+            .await?;
+        }
         if let Some(cid) = coupon_id {
             create!(CouponUsage {
                 coupon_id: cid as u64,
@@ -568,6 +780,7 @@ pub async fn create_api_order(
             })
             .await?;
         }
+        let gift_snapshot = is_gift.then(|| json!(FixedGift::capture(&plan, ex, period)).to_string());
         let extra = create!(OrderExtra {
             order_id: order.id,
             trade_no: &trade_no,
@@ -575,7 +788,7 @@ pub async fn create_api_order(
             order_type,
             coupon_id,
             discount_amount: discount,
-            balance_amount: 0_i64,
+            balance_amount: wallet,
             surplus_amount: 0_i64,
             refund_amount: 0_i64,
             loyalty_points: 0_i64,
@@ -585,7 +798,7 @@ pub async fn create_api_order(
             is_gift,
             gift_coupon_id: None::<i64>,
             gift_code: None::<String>,
-            custom_snapshot: None::<String>,
+            custom_snapshot: gift_snapshot,
             product_id: None::<i64>,
             product_snapshot: None::<String>,
             exchange_rate: rate,
@@ -625,6 +838,14 @@ pub async fn create_custom_order(
             .is_some()
         {
             return Err(laravel::abort_with(422, "ابتدا سفارش باز قبلی را پرداخت یا لغو کنید."));
+        }
+        if !is_gift
+            && Subscription::first_where(Subscription::user_id.eq(user_id))
+                .await?
+                .as_ref()
+                .is_some_and(wait_for_plan)
+        {
+            check_reservations(user_id).await?;
         }
         let template = ensure_custom_template_plan(quote.group_id, quote.device_limit, quote.speed_limit).await?;
         let profile = auth_api::ensure_profile(user_id).await?;
@@ -868,6 +1089,9 @@ pub async fn open_order(order_id: u64, callback_no: Option<&str>, use_wallet_now
         }
         let mut extra = OrderExtra::first_where(OrderExtra::order_id.eq(order.id)).await?;
 
+        if use_wallet_now && extra.as_ref().is_some_and(|ex| ex.period == "deposit") {
+            return Err(laravel::abort_with(422, "شارژ کیف پول از موجودی کیف پول ممکن نیست."));
+        }
         if use_wallet_now && order.amount > 0 {
             let bal = billing::balance(order.user_id).await?;
             if bal < order.amount {
@@ -1028,10 +1252,7 @@ pub async fn open_order(order_id: u64, callback_no: Option<&str>, use_wallet_now
                 (plan.quota_gib * BYTES_PER_GB, m * 30, Some(m))
             };
 
-            let should_reserve = period != "reset_price"
-                && prior_sub
-                    .as_ref()
-                    .is_some_and(|s| access::active(s) && s.plan_id != plan.id);
+            let should_reserve = period != "reset_price" && prior_sub.as_ref().is_some_and(wait_for_plan);
 
             if should_reserve {
                 let queued = ReservedPlan::query()
@@ -1122,10 +1343,15 @@ pub async fn apply_plan_to_user(
             .await?;
             existing
         } else {
-            let is_same_active = existing.expires > now && existing.plan_id == plan_id;
+            let is_same_active = period != "onetime_price" && wait_for_plan(&existing) && existing.plan_id == plan_id;
+            let quota_bytes = if period == "onetime_price" && existing.expires == 0 {
+                quota_bytes.saturating_add(existing.quota_bytes.saturating_sub(existing.used_bytes).max(0))
+            } else {
+                quota_bytes
+            };
             let base = if is_same_active { existing.expires } else { now };
             let end = if period == "onetime_price" {
-                now + 3650 * 86400
+                0_i64
             } else if let Some(months) = months_opt {
                 add_persian_months(base, months)?
             } else {
@@ -1145,7 +1371,7 @@ pub async fn apply_plan_to_user(
         }
     } else {
         let end = if period == "onetime_price" {
-            now + 3650 * 86400
+            0_i64
         } else if let Some(months) = months_opt {
             add_persian_months(now, months)?
         } else {
@@ -1170,7 +1396,7 @@ pub async fn apply_plan_to_user(
         .await?;
     for mut g in grants {
         update!(g {
-            expired_at: Some(sub.expires),
+            expired_at: (sub.expires > 0).then_some(sub.expires),
         })
         .await?;
     }
@@ -1198,29 +1424,42 @@ pub async fn activate_due_reserved_plans() -> laravel::Result<usize> {
         .get()
         .await?;
     let mut activated = 0;
-    for mut res in waiting {
-        let sub = Subscription::first_where(Subscription::user_id.eq(res.user_id)).await?;
-        let need_activate = sub.as_ref().is_none_or(|s| !access::active(s));
-        if !need_activate {
-            continue;
-        }
-        let months = period_months(&res.period);
-        apply_plan_to_user(
-            res.user_id,
-            res.plan_id as u64,
-            &res.period,
-            res.quota_bytes,
-            res.duration_days,
-            months,
-            now,
-        )
-        .await?;
-        update!(res {
-            status: 1_i32,
-            activated_at: Some(now),
+    for item in waiting {
+        activated += db::transaction(async |_| {
+            let mut res = ReservedPlan::find_or_fail(item.id).await?;
+            if res.status != 0 {
+                return Ok(0_usize);
+            }
+            let sub = Subscription::first_where(Subscription::user_id.eq(res.user_id)).await?;
+            let need_activate = sub.as_ref().is_none_or(|s| !wait_for_plan(s));
+            if !need_activate {
+                return Ok(0_usize);
+            }
+            let mut pid = res.plan_id as u64;
+            if let Some(raw) = &res.custom_snapshot
+                && let Ok(gift) = serde_json::from_str::<FixedGift>(raw)
+            {
+                pid = gift.resolve(&res.period).await?;
+            }
+            let months = period_months(&res.period);
+            apply_plan_to_user(
+                res.user_id,
+                pid,
+                &res.period,
+                res.quota_bytes,
+                res.duration_days,
+                months,
+                now,
+            )
+            .await?;
+            update!(res {
+                status: 1_i32,
+                activated_at: Some(now),
+            })
+            .await?;
+            Ok(1_usize)
         })
         .await?;
-        activated += 1;
     }
     Ok(activated)
 }
@@ -1243,20 +1482,35 @@ pub async fn redeem_giftcard(user_id: u64, code: &str) -> laravel::Result<Value>
             if coupon.limit_use.is_some_and(|l| coupon.used_count >= l) {
                 return Err(laravel::abort_with(422, "این کد هدیه قبلاً استفاده شده است."));
             }
-            let pid = coupon.gift_plan_id.unwrap_or(1) as u64;
+            let mut pid = coupon
+                .gift_plan_id
+                .filter(|id| *id > 0)
+                .ok_or_else(|| laravel::abort(422))? as u64;
             let period = coupon.gift_period.clone().unwrap_or_else(|| "month_price".into());
-            let (quota_bytes, duration_days, months) = if let Some(ref snap) = coupon.gift_custom_snapshot
-                && let Ok(q) = serde_json::from_str::<CustomQuotePayload>(snap)
-            {
-                (q.volume_gb * BYTES_PER_GB, q.duration_days, None)
-            } else {
-                let plan = Plan::find_or_fail(pid).await?;
-                let m = period_months(&period).unwrap_or(plan.months);
-                (plan.quota_gib * BYTES_PER_GB, m * 30, Some(m))
+            let (quota_bytes, duration_days, months) = match coupon.gift_custom_snapshot.as_deref() {
+                Some(raw) => {
+                    if let Ok(q) = serde_json::from_str::<CustomQuotePayload>(raw) {
+                        (q.volume_gb * BYTES_PER_GB, q.duration_days, None)
+                    } else {
+                        let gift: FixedGift = serde_json::from_str(raw).map_err(|_| laravel::abort(422))?;
+                        if gift.source_plan_id != pid {
+                            return Err(laravel::abort(422));
+                        }
+                        pid = gift.resolve(&period).await?;
+                        let m = period_months(&period);
+                        (gift.quota_gib * BYTES_PER_GB, m.unwrap_or(1) * 30, m)
+                    }
+                }
+                None => {
+                    let plan = Plan::find_or_fail(pid).await?;
+                    let m = period_months(&period).unwrap_or(plan.months);
+                    (plan.quota_gib * BYTES_PER_GB, m * 30, Some(m))
+                }
             };
             let existing = Subscription::first_where(Subscription::user_id.eq(user_id)).await?;
-            let queued = existing.as_ref().is_some_and(access::active);
+            let queued = existing.as_ref().is_some_and(wait_for_plan);
             if queued {
+                check_reservations(user_id).await?;
                 create!(ReservedPlan {
                     user_id,
                     order_id: None::<i64>,
@@ -1767,7 +2021,7 @@ pub async fn addon_enable(user_id: u64, group_id: u64) -> laravel::Result<()> {
     {
         update!(existing {
             is_paid: true,
-            expired_at: Some(sub.expires),
+            expired_at: (sub.expires > 0).then_some(sub.expires),
         })
         .await?;
     } else {
@@ -1776,7 +2030,7 @@ pub async fn addon_enable(user_id: u64, group_id: u64) -> laravel::Result<()> {
             group_id,
             is_paid: true,
             unbilled_bytes: 0_i64,
-            expired_at: Some(sub.expires),
+            expired_at: (sub.expires > 0).then_some(sub.expires),
         })
         .await?;
     }
@@ -2627,21 +2881,63 @@ pub async fn payment_health_check() -> laravel::Result<Value> {
     }))
 }
 
-/// Reset monthly/anniversary/yearly traffic counters according to each plan's `reset_traffic_method`.
-/// 0 = 1st of Persian month, 1 = user's subscription day-of-month, 2 = never, 3 = Farvardin 1st, 4 = yearly purchase date.
+// PHP's ResetTraffic uses Gregorian dates in config/app.php's timezone.
+// This is independent of the Jalali month lengths used to price subscriptions.
+const RESET_ZONE: &str = "Asia/Shanghai";
+
+fn reset_date(seconds: i64) -> Option<laravel::time::civil::Date> {
+    Some(Timestamp::from_second(seconds).ok()?.in_tz(RESET_ZONE).ok()?.date())
+}
+
+pub fn reset_days(now: i64, expires: i64, method: i32) -> Option<i64> {
+    if expires <= now {
+        return None;
+    }
+    let today = reset_date(now)?;
+    let expiry = reset_date(expires)?;
+    let remaining = today.days_in_month() - today.day();
+    match method {
+        0 => Some(remaining.into()),
+        1 => Some(i64::from(if expiry.day() >= today.day() {
+            expiry.day().min(today.days_in_month()) - today.day()
+        } else {
+            remaining + expiry.day()
+        })),
+        3 | 4 => {
+            let (month, day) = if method == 3 {
+                (1, 1)
+            } else {
+                (expiry.month(), expiry.day())
+            };
+            let year = today.year() + i16::from((month, day) <= (today.month(), today.day()));
+            let target = laravel::time::civil::Date::new(year, month, 1)
+                .ok()?
+                .in_tz(RESET_ZONE)
+                .ok()?;
+            Some((target.timestamp().as_second() + i64::from(day - 1) * 86400 - now) / 86400)
+        }
+        _ => None,
+    }
+}
+
+fn should_reset(now: i64, expires: i64, method: i32) -> bool {
+    let (Some(day), Some(expiry)) = (reset_date(now), reset_date(expires)) else {
+        return false;
+    };
+    expires > now
+        && match method {
+            0 => day.day() == 1,
+            1 => day.day() == expiry.day().min(day.days_in_month()) && expires - now > 25 * 86400,
+            3 => day.month() == 1 && day.day() == 1,
+            4 => day.month() == expiry.month() && day.day() == expiry.day(),
+            _ => false,
+        }
+}
+
 pub async fn reset_monthly_traffic() -> laravel::Result<usize> {
     let now = laravel::now().timestamp().as_second();
-    let tehran = Timestamp::from_second(now)
-        .and_then(|t| t.in_tz("Asia/Tehran"))
-        .map_err(|_| laravel::abort(500))?;
-    let iso = Date::try_new_iso(tehran.year().into(), tehran.month() as u8, tehran.day() as u8)
-        .map_err(|_| laravel::abort(500))?;
-    let persian = iso.to_calendar(Persian);
-    let p_month = persian.month().ordinal;
-    let p_day = persian.day_of_month().0;
-    let day_key = format!("{}-{}-{}", persian.year().era_year_or_related_iso(), p_month, p_day);
-
-    let default_method = settings::get_i64("reset_traffic_method", 2).await? as i32;
+    let day_key = reset_date(now).ok_or_else(|| laravel::abort(500))?;
+    let default_method = settings::get_i64("reset_traffic_method", 0).await? as i32;
     let plan_methods: BTreeMap<u64, Option<i32>> = PlanExtra::query()
         .get()
         .await?
@@ -2663,34 +2959,7 @@ pub async fn reset_monthly_traffic() -> laravel::Result<usize> {
             .copied()
             .flatten()
             .unwrap_or(default_method);
-        let should_reset = match method {
-            0 => p_day == 1,
-            1 => {
-                let sub_ts = sub.created_at.as_second();
-                if let Ok(st) = Timestamp::from_second(sub_ts).and_then(|t| t.in_tz("Asia/Tehran"))
-                    && let Ok(si) = Date::try_new_iso(st.year().into(), st.month() as u8, st.day() as u8)
-                {
-                    let sp = si.to_calendar(Persian);
-                    sp.day_of_month().0.min(persian.days_in_month()) == p_day
-                } else {
-                    false
-                }
-            }
-            3 => p_month == 1 && p_day == 1,
-            4 => {
-                let sub_ts = sub.created_at.as_second();
-                if let Ok(st) = Timestamp::from_second(sub_ts).and_then(|t| t.in_tz("Asia/Tehran"))
-                    && let Ok(si) = Date::try_new_iso(st.year().into(), st.month() as u8, st.day() as u8)
-                {
-                    let sp = si.to_calendar(Persian);
-                    sp.month().ordinal == p_month && sp.day_of_month().0.min(persian.days_in_month()) == p_day
-                } else {
-                    false
-                }
-            }
-            _ => false,
-        };
-        if !should_reset {
+        if !should_reset(now, sub.expires, method) {
             continue;
         }
         let dedupe = format!("traffic_reset:{}:{day_key}", sub.user_id);
