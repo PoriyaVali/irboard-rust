@@ -1,6 +1,6 @@
 use crate::models::{AccessKey, Node, Plan, User};
 use crate::services::payments::recovery::{self, Recovery};
-use crate::services::{access, commerce, content, payments, platform, settings};
+use crate::services::{access, commerce, content, exchange, payments, platform, settings};
 use laravel::console::{Console, command};
 use laravel::model::update;
 
@@ -36,12 +36,47 @@ async fn build_mirror(console: &mut Console) -> laravel::Result<()> {
     Ok(())
 }
 
-/// Refresh USD exchange rate and sync USD-pegged plan prices.
+/// Read the dollar rate when the last reading is a quarter of an hour old, and work the prices of the
+/// plans priced in dollars out from it. `--rate` uses that number instead of the market from now on;
+/// `--rate=0` goes back to the market.
 #[command("exchange:sync")]
 async fn sync_exchange(#[arg(long)] rate: Option<i64>, console: &mut Console) -> laravel::Result<()> {
-    let current = settings::refresh_exchange_rate(rate).await?;
-    let plans = settings::sync_plan_usd_prices().await?;
+    if let Some(rate) = rate {
+        exchange::set_manual((rate != 0).then_some(rate)).await?;
+    }
+    let current = exchange::refresh(rate.is_some()).await?;
+    let plans = exchange::sync_prices(false).await?;
     console.success(format!("Exchange rate = {current}; updated {plans} plan(s)."));
+    Ok(())
+}
+
+/// Tell the admins on Telegram when the dollar rate stops updating.
+#[command("exchange:watch")]
+async fn watch_exchange(#[arg(long)] test: bool, console: &mut Console) -> laravel::Result<()> {
+    let sent = if test {
+        exchange::test_alarm().await?
+    } else {
+        exchange::watch().await?
+    };
+    console.success(format!("{sent} message(s)."));
+    Ok(())
+}
+
+/// Work the toman prices of the plans priced in dollars out from the rate in use; `--force` also
+/// those that already are. `--reverse` works their dollar prices out from the toman ones.
+#[command("plan:sync-prices")]
+async fn sync_plan_prices(
+    #[arg(long)] force: bool,
+    #[arg(long)] reverse: bool,
+    console: &mut Console,
+) -> laravel::Result<()> {
+    let rate = exchange::refresh(false).await?;
+    let plans = if reverse {
+        exchange::sync_usd_prices().await?
+    } else {
+        exchange::sync_prices(force).await?
+    };
+    console.success(format!("Exchange rate = {rate}; updated {plans} plan(s)."));
     Ok(())
 }
 

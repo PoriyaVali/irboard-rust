@@ -93,6 +93,8 @@ export function SettingsSecurityTab({
                                         <input
                                             name="exchange_rate_manual"
                                             dir="ltr"
+                                            inputMode="numeric"
+                                            placeholder="خالی = خواندن خودکار از بازار"
                                             defaultValue={strVal(config, 'exchange_rate_manual')}
                                         />
                                     </div>

@@ -1,6 +1,6 @@
 use crate::http::middleware::api_compat::parse_php_form_to_json;
 use crate::models::{AccessKey, InviteCode, MusicTrack, User};
-use crate::services::{auth_api, commerce, device, payments, platform, settings};
+use crate::services::{auth_api, calendar, commerce, device, exchange, payments, platform, settings};
 use axum::{
     body::Bytes,
     extract::{Path as UrlPath, Query as UrlQuery},
@@ -33,15 +33,24 @@ pub async fn app_config(headers: HeaderMap) -> laravel::Result<Response> {
         .with_header("Cache-Control", "public, max-age=300"))
 }
 
-pub async fn exchange_rate() -> laravel::Result<Json<Value>> {
-    let rate = settings::current_exchange_rate().await?;
-    let updated_at = settings::get_i64("exchange_rate_updated_at", 0).await?;
-    Ok(Json(json!({
+/// The dollar rate as the site and the app show it. An anonymous request never makes the panel ask
+/// the market.
+pub async fn exchange_rate() -> laravel::Result<Response> {
+    let rate = exchange::state().await?;
+    let now = laravel::now().timestamp().as_second();
+    let Some(read_at) = rate.read_at.or(rate.manual.then_some(now)) else {
+        return Ok(Response::new(Json(json!({ "data": null, "message": "خطا در دریافت نرخ دلار" }))).with_status(500));
+    };
+    let (minutes_ago, minutes_ago_text) = exchange::minutes_ago(read_at);
+    Ok(Response::new(Json(json!({
         "data": {
-            "rate": rate,
-            "updated_at": updated_at,
+            "rate": rate.toman,
+            "formatted": payments::money(rate.toman),
+            "updated_at": calendar::iso8601(read_at),
+            "minutes_ago": minutes_ago,
+            "minutes_ago_text": minutes_ago_text,
         }
-    })))
+    }))))
 }
 
 pub async fn api_test() -> laravel::Result<Json<Value>> {

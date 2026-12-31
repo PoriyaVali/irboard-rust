@@ -101,8 +101,14 @@ pub fn configure() -> ApplicationBuilder {
                 .command("renewal:check")
                 .every_ten_minutes()
                 .without_overlapping_for(8.minutes());
+            // The market is asked every quarter of an hour; the runs in between find a young reading
+            // and only look at the prices.
             schedule
                 .command("exchange:sync")
+                .every_five_minutes()
+                .without_overlapping_for(10.minutes());
+            schedule
+                .command("exchange:watch")
                 .every_fifteen_minutes()
                 .without_overlapping_for(14.minutes());
             schedule

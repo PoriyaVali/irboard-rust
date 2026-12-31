@@ -10,7 +10,7 @@ use crate::services::payments::{
     recovery::{self, Recovery},
 };
 use crate::services::{
-    access, auth_api, billing, commerce, content, device, logging, media_meta, platform, protocols, settings,
+    access, auth_api, billing, commerce, content, device, exchange, logging, media_meta, platform, protocols, settings,
 };
 use axum::{
     extract::{Path as UrlPath, Query as UrlQuery},
@@ -231,24 +231,43 @@ pub async fn exchange_rate_current(
     UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
 ) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
+    let rate = exchange::state().await?;
+    let ago = rate.read_at.map(exchange::minutes_ago);
     Ok(Json(json!({
         "data": {
-            "rate": settings::current_exchange_rate().await?,
-            "updated_at": settings::get_i64("exchange_rate_updated_at", 0).await?,
+            "rate": rate.toman,
+            "has_cache": rate.manual || rate.read_at.is_some(),
+            "formatted": payments::money(rate.toman),
+            "minutes_ago": ago.as_ref().map(|(minutes, _)| *minutes),
+            "minutes_ago_text": ago.map_or_else(String::new, |(_, text)| text),
+            "manual": rate.manual,
+            "updated_at": rate.read_at.unwrap_or(0),
             "usd_pricing_enabled": settings::get_bool("usd_pricing_enabled", false).await?,
         }
     })))
 }
 
+/// Reads the market now. With a `rate`, that number is used from now on instead of the market; 0
+/// goes back to the market.
 pub async fn exchange_rate_refresh(
     headers: HeaderMap,
     body: Option<axum::Json<Value>>,
 ) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, body.as_ref().and_then(|b| b_auth(b))).await?;
-    let override_rate = body.as_ref().and_then(|b| b.get("rate").and_then(Value::as_i64));
-    let rate = settings::refresh_exchange_rate(override_rate).await?;
-    let synced = settings::sync_plan_usd_prices().await?;
-    Ok(Json(json!({ "data": { "rate": rate, "synced_plans": synced } })))
+    if let Some(rate) = body.as_ref().and_then(|b| b.get("rate")).and_then(j_i64) {
+        exchange::set_manual((rate != 0).then_some(rate)).await?;
+    }
+    let rate = exchange::refresh(true).await?;
+    let synced = exchange::sync_prices(false).await?;
+    Ok(Json(json!({
+        "data": {
+            "rate": rate,
+            "success": true,
+            "formatted": payments::money(rate),
+            "minutes_ago_text": "همین الان",
+            "synced_plans": synced,
+        }
+    })))
 }
 
 pub async fn smartbot_get(
@@ -412,13 +431,14 @@ pub async fn plan_fetch(
     Ok(Json(json!({ "data": out })))
 }
 
-pub async fn plan_save(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
+pub async fn plan_save(headers: HeaderMap, axum::Json(mut body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
     let name = body
         .get("name")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty() && s.chars().count() <= 80)
+        .map(ToOwned::to_owned)
         .ok_or_else(|| laravel::abort_with(422, "نام پلن الزامی است."))?;
     let edit_id = body.get("id").and_then(j_u64);
     let existing_plan = if let Some(id) = edit_id {
@@ -431,6 +451,39 @@ pub async fn plan_save(headers: HeaderMap, axum::Json(body): axum::Json<Value>) 
     } else {
         None
     };
+    let mut usd_map: serde_json::Map<String, Value> = existing_extra
+        .as_ref()
+        .and_then(|e| serde_json::from_str::<Value>(&e.usd_prices_json).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    if let Some(obj) = body.get("usd_prices").and_then(Value::as_object) {
+        for (k, v) in obj {
+            if let Some(f) = j_f64(v).filter(|&x| x >= 0.0) {
+                usd_map.insert(k.clone(), json!(f));
+            }
+        }
+    }
+    for period in exchange::PERIODS {
+        let key = format!("{period}_usd");
+        if let Some(v) = body.get(&key) {
+            if val_is_explicit_clear(v) {
+                usd_map.remove(period);
+            } else if let Some(f) = j_f64(v).filter(|&x| x >= 0.0) {
+                usd_map.insert(period.into(), json!(f));
+            }
+        }
+    }
+    // With prices in dollars switched on, they decide the prices in toman; otherwise both are kept as
+    // they were typed, until the rate moves.
+    if settings::get_bool("usd_pricing_enabled", false).await? && !usd_map.is_empty() {
+        let rate = exchange::refresh(false).await?;
+        for period in exchange::PERIODS {
+            if let Some(usd) = usd_map.get(period).and_then(Value::as_f64) {
+                body[period] = json!(exchange::toman(usd, rate));
+            }
+        }
+    }
+    let usd_json = Value::Object(usd_map).to_string();
     let quota_gib = body
         .get("transfer_enable")
         .or_else(|| body.get("quota_gib"))
@@ -539,38 +592,6 @@ pub async fn plan_save(headers: HeaderMap, axum::Json(body): axum::Json<Value>) 
         .and_then(j_bool)
         .or_else(|| existing_extra.as_ref().map(|e| e.carry_over_days))
         .unwrap_or(false);
-    let mut usd_map: serde_json::Map<String, Value> = existing_extra
-        .as_ref()
-        .and_then(|e| serde_json::from_str::<Value>(&e.usd_prices_json).ok())
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default();
-    if let Some(obj) = body.get("usd_prices").and_then(Value::as_object) {
-        for (k, v) in obj {
-            if let Some(f) = j_f64(v).filter(|&x| x >= 0.0) {
-                usd_map.insert(k.clone(), json!(f));
-            }
-        }
-    }
-    for period in [
-        "month_price",
-        "quarter_price",
-        "half_year_price",
-        "year_price",
-        "two_year_price",
-        "three_year_price",
-        "onetime_price",
-        "reset_price",
-    ] {
-        let key = format!("{period}_usd");
-        if let Some(v) = body.get(&key) {
-            if val_is_explicit_clear(v) {
-                usd_map.remove(period);
-            } else if let Some(f) = j_f64(v).filter(|&x| x >= 0.0) {
-                usd_map.insert(period.into(), json!(f));
-            }
-        }
-    }
-    let usd_json = Value::Object(usd_map).to_string();
     let eff_month_price = if body.get("month_price").is_some() {
         month_price
     } else if existing_extra.is_some() {

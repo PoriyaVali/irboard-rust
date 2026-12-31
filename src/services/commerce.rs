@@ -3,7 +3,7 @@ use crate::models::{
     OrderExtra, Plan, PlanExtra, Posting, Product, ProductDelivery, ProductItem, ReservedPlan, ServerGroup,
     Subscription, User, UserGroup, UserGroupUsage, UserProfile,
 };
-use crate::services::{access, auth_api, billing, protocols::BYTES_PER_GB, settings};
+use crate::services::{access, auth_api, billing, calendar, exchange, protocols::BYTES_PER_GB, settings};
 use icu_calendar::{Date, cal::Persian};
 use laravel::{
     crypt, db,
@@ -222,7 +222,7 @@ pub async fn custom_plan_catalogue() -> laravel::Result<Value> {
     let group_id = settings::get_i64("custom_plan_group_id", 0).await?;
     let device_limit = settings::get_i64("custom_plan_device_limit", 0).await?;
     let speed_limit = settings::get_i64("custom_plan_speed_limit", 0).await?;
-    let rate = settings::current_exchange_rate().await?;
+    let rate = exchange::current().await?;
     let rev = access::hash(&format!(
         "{enabled}:{base_usd:.6}:{rate}:{min_gb}:{max_gb}:{min_days}:{max_days}:{group_id}"
     ));
@@ -748,7 +748,7 @@ pub async fn create_order_with_options(
     options: OrderOptions<'_>,
 ) -> laravel::Result<(Order, OrderExtra)> {
     let OrderOptions { source, use_wallet } = options;
-    let rate = settings::current_exchange_rate().await?;
+    let rate = exchange::current().await?;
     Box::pin(db::transaction(async |_| {
         if Order::query()
             .filter(Order::user_id.eq(user_id) & Order::status.eq("pending"))
@@ -955,7 +955,7 @@ pub async fn assign_order(
     if period_months(period).is_none() && !matches!(period, "onetime_price" | "reset_price") {
         return Err(laravel::abort_with(422, "دوره‌ی اشتراک دارای فرمت نامعتبر است."));
     }
-    let exchange_rate = settings::current_exchange_rate().await?;
+    let exchange_rate = exchange::current().await?;
     db::transaction(async |_| {
         let plan = Plan::find(plan_id)
             .await?
@@ -1103,7 +1103,7 @@ pub async fn create_custom_order(
 }
 
 pub async fn create_product_order(user_id: u64, product_id: u64, source: &str) -> laravel::Result<(Order, OrderExtra)> {
-    let rate = settings::current_exchange_rate().await?;
+    let rate = exchange::current().await?;
     db::transaction(async |_| {
         if Order::query()
             .filter(Order::user_id.eq(user_id) & Order::status.eq("pending"))
@@ -2357,18 +2357,12 @@ pub async fn run_auto_renewals() -> laravel::Result<usize> {
 
 // PHP's ResetTraffic uses Gregorian dates in config/app.php's timezone.
 // This is independent of the Jalali month lengths used to price subscriptions.
-const RESET_ZONE: &str = "Asia/Shanghai";
-
-fn reset_date(seconds: i64) -> Option<laravel::time::civil::Date> {
-    Some(Timestamp::from_second(seconds).ok()?.in_tz(RESET_ZONE).ok()?.date())
-}
-
 pub fn reset_days(now: i64, expires: i64, method: i32) -> Option<i64> {
     if expires <= now {
         return None;
     }
-    let today = reset_date(now)?;
-    let expiry = reset_date(expires)?;
+    let today = calendar::date(now)?;
+    let expiry = calendar::date(expires)?;
     let remaining = today.days_in_month() - today.day();
     match method {
         0 => Some(remaining.into()),
@@ -2386,7 +2380,7 @@ pub fn reset_days(now: i64, expires: i64, method: i32) -> Option<i64> {
             let year = today.year() + i16::from((month, day) <= (today.month(), today.day()));
             let target = laravel::time::civil::Date::new(year, month, 1)
                 .ok()?
-                .in_tz(RESET_ZONE)
+                .in_tz(calendar::ZONE)
                 .ok()?;
             Some((target.timestamp().as_second() + i64::from(day - 1) * 86400 - now) / 86400)
         }
@@ -2395,7 +2389,7 @@ pub fn reset_days(now: i64, expires: i64, method: i32) -> Option<i64> {
 }
 
 fn should_reset(now: i64, expires: i64, method: i32) -> bool {
-    let (Some(day), Some(expiry)) = (reset_date(now), reset_date(expires)) else {
+    let (Some(day), Some(expiry)) = (calendar::date(now), calendar::date(expires)) else {
         return false;
     };
     expires > now
@@ -2410,7 +2404,7 @@ fn should_reset(now: i64, expires: i64, method: i32) -> bool {
 
 pub async fn reset_monthly_traffic() -> laravel::Result<usize> {
     let now = laravel::now().timestamp().as_second();
-    let day_key = reset_date(now).ok_or_else(|| laravel::abort(500))?;
+    let day_key = calendar::date(now).ok_or_else(|| laravel::abort(500))?;
     let default_method = settings::get_i64("reset_traffic_method", 0).await? as i32;
     let plan_methods: BTreeMap<u64, Option<i32>> = PlanExtra::query()
         .get()

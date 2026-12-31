@@ -7,10 +7,10 @@ use crate::models::{
     TicketMessage, TunnelMap, User, UserGroupUsage, UserNetwork, UserProfile,
 };
 use crate::services::payments::{
-    cards, methods, proxy, receipts,
+    self, cards, methods, proxy, receipts,
     recovery::{self, Recovery},
 };
-use crate::services::{auth_api, billing, commerce, content, device, logging, platform, protocols, settings};
+use crate::services::{auth_api, billing, commerce, content, device, exchange, logging, platform, protocols, settings};
 use axum::extract::Query as UrlQuery;
 use axum::http::header;
 use axum::response::{IntoResponse, Response as AxumResponse};
@@ -718,7 +718,7 @@ pub async fn render_admin_page(user_id: u64, q: BTreeMap<String, String>) -> lar
     });
 
     let config = settings::admin_config(None).await?;
-    let exchange_rate = settings::current_exchange_rate().await?;
+    let exchange_rate = exchange::current().await?;
     let protocol_list = protocols::protocol_catalog();
 
     Ok(inertia::render(
@@ -1869,10 +1869,21 @@ pub async fn admin_logs_prune(
 
 pub async fn admin_exchange_rate_refresh(user: Authenticated<User>, session: Session) -> laravel::Result<Redirect> {
     require_web_admin(user.id).await?;
-    match settings::refresh_exchange_rate(None).await {
-        Ok(rate) => flash(&session, format!("نرخ ارز به‌روزرسانی شد: {rate}")),
-        Err(err) => flash(&session, format!("خطا در دریافت نرخ ارز: {err}")),
-    }
+    let rate = exchange::refresh(true).await?;
+    let synced = exchange::sync_prices(false).await?;
+    let state = exchange::state().await?;
+    flash(
+        &session,
+        match state.read_at {
+            _ if state.manual => format!("نرخ دستی دلار در حال استفاده است: {} تومان.", payments::money(rate)),
+            Some(at) => format!(
+                "نرخ دلار: {} تومان ({}). قیمت {synced} پلن به‌روز شد.",
+                payments::money(rate),
+                exchange::minutes_ago(at).1
+            ),
+            None => "هیچ منبعی نرخ دلار را نداد؛ نرخ پیش‌فرض در حال استفاده است.".to_owned(),
+        },
+    );
     Ok(admin_redirect("overview").await)
 }
 
@@ -1990,6 +2001,9 @@ pub async fn admin_settings_bulk(
     Valid(form): Valid<AdminBulkSettingsInput>,
 ) -> laravel::Result<Redirect> {
     require_web_admin(user.id).await?;
+    if let Some(rate) = &form.exchange_rate_manual {
+        exchange::typed(rate)?;
+    }
     let mut entries = Map::new();
     let plain_fields: [(&str, Option<String>); 34] = [
         ("app_name", form.app_name),
@@ -2049,6 +2063,9 @@ pub async fn admin_settings_bulk(
         }
     }
     settings::save_bulk(&entries).await?;
+    if entries.contains_key(exchange::MANUAL) {
+        exchange::sync_prices(false).await?;
+    }
     flash(&session, format!("{} تنظیم با موفقیت ذخیره شد.", entries.len()));
     Ok(admin_redirect("settings").await)
 }
@@ -2191,7 +2208,6 @@ pub async fn admin_plan_save(
         .month_price
         .filter(|&v| v > 0)
         .or((base_price > 0).then_some(base_price));
-    let rate = settings::current_exchange_rate().await.unwrap_or(600_000);
     if let Some(mut ex) = PlanExtra::first_where(PlanExtra::plan_id.eq(plan.id)).await? {
         update!(ex {
             group_id: form.group_id.filter(|&g| g > 0),
@@ -2207,7 +2223,6 @@ pub async fn admin_plan_save(
             year_price: form.year_price.filter(|&v| v > 0),
             onetime_price: form.onetime_price.filter(|&v| v > 0),
             reset_price: form.reset_price.filter(|&v| v > 0),
-            last_exchange_rate: rate,
         })
         .await?;
     } else {
@@ -2232,7 +2247,7 @@ pub async fn admin_plan_save(
             onetime_price: form.onetime_price.filter(|&v| v > 0),
             reset_price: form.reset_price.filter(|&v| v > 0),
             usd_prices_json: "{}",
-            last_exchange_rate: rate,
+            last_exchange_rate: 0_i64,
             custom_key: None::<String>,
         })
         .await?;

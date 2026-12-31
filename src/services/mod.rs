@@ -1,9 +1,11 @@
 pub mod access;
 pub mod auth_api;
 pub mod billing;
+pub mod calendar;
 pub mod commerce;
 pub mod content;
 pub mod device;
+pub mod exchange;
 pub mod logging;
 pub mod mail_templates;
 pub mod media_meta;
