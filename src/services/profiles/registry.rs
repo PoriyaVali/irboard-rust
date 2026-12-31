@@ -73,6 +73,21 @@ impl Protocol {
             })
             .collect()
     }
+
+    /// Moves what is saved under mihomo's own names to the columns. Where both are there, the one that differs from
+    /// `before` is the one that was just entered; otherwise the column's.
+    pub fn name_by_column(&self, saved: &mut Row, before: &Row) {
+        for field in &self.fields {
+            // Under `protocol` a node's own kind may be saved as well.
+            if field.option != field.column
+                && field.option != "protocol"
+                && let Some(value) = saved.remove(&field.option)
+                && (!saved.contains_key(&field.column) || before.get(&field.option) != Some(&value))
+            {
+                saved.insert(field.column.clone(), value);
+            }
+        }
+    }
 }
 
 impl Kind {

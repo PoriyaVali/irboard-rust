@@ -139,6 +139,10 @@ fn own_credentials(kind: &str, mut options: Row, customer: Customer<'_>) -> Opti
 }
 
 fn as_adapter_reads(kind: &str, mut options: Row) -> Row {
+    // The export from PHP writes "tcp" where a node has no transport; MASQUE's is a kind of HTTP.
+    if kind == "masque" && options.get("network").is_some_and(|network| network == "tcp") {
+        options.remove("network");
+    }
     if kind == "ssh"
         && php::filled(options.get("host-key-algorithms")).is_none()
         && let Some(Value::Array(keys)) = options.get("host-key")
@@ -188,20 +192,13 @@ pub fn prepare(kind: &str, settings: &mut Row, before: &Row, is_relay: bool) -> 
     let Some(protocol) = registry::get(kind) else {
         return Ok(());
     };
-    for field in &protocol.fields {
-        // Under `protocol` a node's own kind may be saved as well.
-        if field.option != field.column
-            && field.option != "protocol"
-            && let Some(value) = settings.remove(&field.option)
-            && before.get(&field.option) != Some(&value)
-        {
-            settings.insert(field.column.clone(), value);
-        }
-    }
+    protocol.name_by_column(settings, before);
     // A provider's secret must not become everybody's template, nor a master key be published.
     if !before.is_empty() && is_managed(kind, before) != is_managed(kind, settings) {
+        let mut saved = before.clone();
+        protocol.name_by_column(&mut saved, before);
         for column in authentication_columns(kind) {
-            if settings.get(*column) == before.get(*column) {
+            if settings.get(*column) == saved.get(*column) {
                 settings.remove(*column);
             }
         }
@@ -229,5 +226,69 @@ fn authentication_columns(kind: &str) -> &'static [&'static str] {
         "http" | "socks5" => &["username", "password", "certificate", "private_key"],
         "mieru" | "shadowquic" => &["username", "password"],
         _ => &[],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(value: Value) -> Row {
+        value.as_object().unwrap().clone()
+    }
+
+    fn prepared(kind: &str, settings: Value, before: Value) -> Row {
+        let mut settings = row(settings);
+        prepare(kind, &mut settings, &row(before), false).unwrap();
+        settings
+    }
+
+    #[test]
+    fn an_edit_keeps_the_options_saved_under_mihomos_names() {
+        // Nothing but the name was changed.
+        let old = json!({"private-key": "a", "allowed-ips": ["0.0.0.0/0"], "mtu": 1400});
+        let kept = json!({"private_key": "a", "allowed_ips": ["0.0.0.0/0"], "mtu": 1400});
+        assert_eq!(prepared("wireguard", old.clone(), old.clone()), row(kept));
+        // The form writes the column, pasted options the other name: the one that is new counts.
+        let mut form = row(old.clone());
+        form.insert("private_key".to_owned(), "b".into());
+        assert_eq!(prepared("wireguard", form.into(), old)["private_key"], "b");
+        let pasted = json!({"private_key": "a", "private-key": "c"});
+        let settings = prepared("wireguard", pasted, json!({"private_key": "a"}));
+        assert_eq!(settings, row(json!({"private_key": "c"})));
+    }
+
+    #[test]
+    fn another_mode_starts_without_the_credentials_of_the_last() {
+        let before = json!({"managed": 1, "username": "{{uuid}}", "private-key": "pem", "certificate": "pem"});
+        let mut settings = row(before.clone());
+        settings.insert("managed".to_owned(), 0.into());
+        assert_eq!(
+            prepared("http", settings.clone().into(), before.clone()),
+            row(json!({"managed": 0}))
+        );
+        // What was typed for the new mode stays.
+        settings.insert("username".to_owned(), "provider".into());
+        let settings = prepared("http", settings.into(), before);
+        assert_eq!(settings, row(json!({"managed": 0, "username": "provider"})));
+    }
+
+    #[test]
+    fn a_masque_profile_has_no_transport_the_export_made_up() {
+        let customer = Customer { id: 1, uuid: "u" };
+        let network = |network: &str| {
+            let settings = row(json!({"network": network, "private_key": "k"}));
+            let node = Source {
+                kind: "masque",
+                name: "M",
+                host: "m.example.org",
+                port: 443,
+                server_port: 443,
+                settings: &settings,
+            };
+            render(node, customer).unwrap().get("network").cloned()
+        };
+        assert_eq!(network("tcp"), None);
+        assert_eq!(network("h2"), Some(json!("h2")));
     }
 }
