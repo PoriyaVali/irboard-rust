@@ -25,3 +25,4 @@ pub mod renewals;
 pub mod settings;
 pub mod smtp;
 pub mod subscription_links;
+pub mod user_removal;
