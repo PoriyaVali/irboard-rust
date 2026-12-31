@@ -6,6 +6,10 @@ use crate::models::{
     Product, ProductDelivery, ProductItem, ResellerLog, ReservedPlan, ServerGroup, ServerRoute, Subscription, Ticket,
     TicketMessage, TunnelMap, User, UserGroupUsage, UserNetwork, UserProfile,
 };
+use crate::services::payments::{
+    cards, methods, proxy, receipts,
+    recovery::{self, Recovery},
+};
 use crate::services::{auth_api, billing, commerce, content, device, logging, platform, protocols, settings};
 use axum::extract::Query as UrlQuery;
 use axum::http::header;
@@ -16,7 +20,6 @@ use laravel::{
     inertia::{self, Page, props},
     model::{create, update},
     prelude::*,
-    storage,
     validation::invalid,
 };
 use serde_json::{Map, Value, json};
@@ -517,34 +520,19 @@ pub async fn render_admin_page(user_id: u64, q: BTreeMap<String, String>) -> lar
     let routes = ServerRoute::query().order_by(ServerRoute::id.asc()).get().await?;
     let tunnels = protocols::tunnel_status(q.get("probe").is_some_and(|v| v == "1")).await?;
 
-    let card_payments_all = CardPayment::query().order_by(CardPayment::id.desc()).get().await?;
-    let card_stats = json!({
-        "pending": card_payments_all.iter().filter(|c| c.status == "pending").count(),
-        "claimed": card_payments_all.iter().filter(|c| c.status == "claimed").count(),
-        "verified": card_payments_all.iter().filter(|c| c.status == "verified").count(),
-        "rejected": card_payments_all.iter().filter(|c| c.status == "rejected").count(),
-        "total_verified_amount": card_payments_all
-            .iter()
-            .filter(|c| c.status == "verified")
-            .map(|c| c.paid_amount.unwrap_or(c.expected_amount))
-            .sum::<i64>(),
-    });
-    let card_payments: Vec<Value> = card_payments_all
-        .into_iter()
-        .take(50)
-        .map(|cp| {
-            json!({
-                "id": cp.id,
-                "trade_no": cp.trade_no,
-                "user_id": cp.user_id,
-                "email": user_emails.get(&cp.user_id).cloned().unwrap_or_default(),
-                "expected_amount": cp.expected_amount,
-                "paid_amount": cp.paid_amount,
-                "status": cp.status,
-                "tracking_number": cp.tracking_number,
-                "reject_reason": cp.reject_reason,
-                "has_receipt": cp.receipt_path.is_some(),
-            })
+    let card_stats = cards::stats().await?;
+    // Attempts that came to nothing would only hide the claims an admin has to look at.
+    let card_payments: Vec<Value> = CardPayment::query()
+        .filter(CardPayment::status.is_not_in(["expired", "cancelled"]))
+        .order_by(CardPayment::id.desc())
+        .limit(50)
+        .get()
+        .await?
+        .iter()
+        .map(|card| {
+            let mut row = cards::admin_json(card);
+            row["email"] = json!(user_emails.get(&card.user_id).cloned().unwrap_or_default());
+            row
         })
         .collect();
 
@@ -603,9 +591,17 @@ pub async fn render_admin_page(user_id: u64, q: BTreeMap<String, String>) -> lar
                 "payment": p.payment,
                 "name": p.name,
                 "enable": p.enable,
+                "handling_fee_fixed": p.handling_fee_fixed,
+                "handling_fee_percent": p.handling_fee_percent,
+                "notify_domain": p.notify_domain,
                 "notify_url": format!("{domain}/api/v1/guest/payment/notify/{}/{}", p.payment, p.uuid),
+                "form": methods::form(&p.payment, Some(&p)).ok(),
             })
         })
+        .collect();
+    let payment_forms: Map<String, Value> = methods::NAMES
+        .into_iter()
+        .filter_map(|name| Some((name.to_owned(), methods::form(name, None).ok()?)))
         .collect();
 
     let shared_devices = device::shared_devices().await?;
@@ -627,7 +623,7 @@ pub async fn render_admin_page(user_id: u64, q: BTreeMap<String, String>) -> lar
         "texts": BotText::query().order_by(BotText::platform.asc()).get().await?,
     });
     let agent_model = content::agent_model_status().await?;
-    let payment_health = commerce::local_payment_health().await?;
+    let payment_health = recovery::local_health().await?;
     let payment_proxy = json!({
         "enabled": settings::get_bool("payment_proxy_enable", false).await?,
         "url": settings::get_or("payment_proxy_url", "").await?,
@@ -759,6 +755,7 @@ pub async fn render_admin_page(user_id: u64, q: BTreeMap<String, String>) -> lar
             notices,
             articles,
             payments,
+            payment_forms,
             payment_health,
             payment_proxy,
             bot_channels,
@@ -1044,43 +1041,58 @@ pub async fn admin_giftcard_drop(user: Authenticated<User>, Params(id): Params<u
 #[laravel::input]
 #[validate(anyone)]
 pub struct AdminPaymentInput {
-    #[validate(required, max_length(80))]
-    name: String,
-    #[validate(required, max_length(40))]
-    payment: String,
-    #[validate(max_length(2000))]
+    /// The method to change; a new one without it.
+    id: Option<u64>,
+    #[validate(max_length(80))]
+    name: Option<String>,
+    #[validate(max_length(40))]
+    payment: Option<String>,
+    /// The fields of the method's form as JSON.
+    #[validate(max_length(8000))]
     config_json: Option<String>,
     #[validate(max_length(253))]
     notify_domain: Option<String>,
+    #[validate(max_length(20))]
+    handling_fee_fixed: Option<String>,
+    #[validate(max_length(20))]
+    handling_fee_percent: Option<String>,
 }
 
-pub async fn admin_payment_create(
+pub async fn admin_payment_save(
     user: Authenticated<User>,
+    session: Session,
     Valid(form): Valid<AdminPaymentInput>,
 ) -> laravel::Result<Redirect> {
     require_web_admin(user.id).await?;
-    let cfg_raw = form.config_json.as_deref().unwrap_or("").trim();
-    let cfg = if cfg_raw.is_empty() {
-        "{}".to_owned()
-    } else {
-        serde_json::from_str::<Value>(cfg_raw)
-            .map(|v| v.to_string())
-            .unwrap_or_else(|_| "{}".to_owned())
-    };
-    let notify = form.notify_domain.as_deref().unwrap_or("").trim();
-    create!(Payment {
-        uuid: &uuid::Uuid::new_v4().simple().to_string(),
-        payment: form.payment.trim(),
-        name: form.name.trim(),
-        icon: None::<String>,
-        config_json: &cfg,
-        notify_domain: (!notify.is_empty()).then_some(notify.to_owned()),
-        handling_fee_fixed: None::<i64>,
-        handling_fee_percent: None::<String>,
-        enable: true,
-        sort: 0_i32,
-    })
-    .await?;
+    let typed = |field: Option<String>| Some(field.map(|text| text.trim().to_owned()).filter(|text| !text.is_empty()));
+    let saved = methods::save(
+        form.id,
+        methods::Changes {
+            name: form.name,
+            payment: form.payment,
+            config: form
+                .config_json
+                .as_deref()
+                .and_then(|text| serde_json::from_str(text).ok()),
+            notify_domain: typed(form.notify_domain),
+            handling_fee_fixed: typed(form.handling_fee_fixed),
+            handling_fee_percent: typed(form.handling_fee_percent),
+            ..methods::Changes::default()
+        },
+    )
+    .await;
+    flash(
+        &session,
+        match saved {
+            Ok(method) if method.enable => format!("درگاه «{}» ذخیره شد.", method.name),
+            Ok(method) => format!(
+                "درگاه «{}» ذخیره شد و خاموش است؛ برای استفاده آن را فعال کنید.",
+                method.name
+            ),
+            Err(error) if error.status().is_client_error() => format!("❌ {error}"),
+            Err(error) => return Err(error),
+        },
+    );
     Ok(admin_redirect("finance").await)
 }
 
@@ -1092,16 +1104,16 @@ pub async fn admin_payment_drop(user: Authenticated<User>, Params(id): Params<u6
 
 pub async fn admin_payment_proxy_check(user: Authenticated<User>, request: Request) -> laravel::Result<Redirect> {
     require_web_admin(user.id).await?;
-    let res = commerce::payment_proxy_check().await?;
+    let report = proxy::check().await?;
     if let Ok(session) = request.session() {
-        flash(session, commerce::payment_proxy_describe(&res));
+        flash(session, proxy::describe(&report));
     }
     Ok(admin_redirect("finance").await)
 }
 
 pub async fn admin_payment_check_pending(user: Authenticated<User>, request: Request) -> laravel::Result<Redirect> {
     require_web_admin(user.id).await?;
-    let res = commerce::check_pending_payments().await?;
+    let res = recovery::check_pending(Recovery::default()).await?;
     if let Ok(session) = request.session() {
         let checked = res.get("checked").and_then(Value::as_i64).unwrap_or(0);
         let settled = res.get("settled").and_then(Value::as_i64).unwrap_or(0);
@@ -1679,16 +1691,44 @@ pub async fn admin_node_drop(user: Authenticated<User>, Params(id): Params<u64>)
     Ok(admin_redirect("nodes").await)
 }
 
-pub async fn admin_card_approve(user: Authenticated<User>, Params(id): Params<u64>) -> laravel::Result<Redirect> {
-    require_web_admin(user.id).await?;
-    commerce::card_verify_full(user.id, id).await?;
+/// Back to the payments with what a decision led to, or why it was refused.
+async fn card_decided(session: &Session, decided: laravel::Result<String>) -> laravel::Result<Redirect> {
+    flash(
+        session,
+        match decided {
+            Ok(outcome) => format!("✅ {outcome}"),
+            Err(error) if error.status().is_client_error() => format!("❌ {error}"),
+            Err(error) => return Err(error),
+        },
+    );
     Ok(admin_redirect("finance").await)
 }
 
-pub async fn admin_card_reject_web(user: Authenticated<User>, Params(id): Params<u64>) -> laravel::Result<Redirect> {
+pub async fn admin_card_approve(
+    user: Authenticated<User>,
+    session: Session,
+    Params(id): Params<u64>,
+) -> laravel::Result<Redirect> {
     require_web_admin(user.id).await?;
-    commerce::card_reject(user.id, id, "رد شده توسط مدیر").await?;
-    Ok(admin_redirect("finance").await)
+    card_decided(&session, cards::verify_full(user.id, id).await).await
+}
+
+#[laravel::input]
+#[validate(anyone)]
+pub struct AdminCardRejectInput {
+    #[validate(max_length(255))]
+    reason: Option<String>,
+}
+
+pub async fn admin_card_reject_web(
+    user: Authenticated<User>,
+    session: Session,
+    Params(id): Params<u64>,
+    Valid(form): Valid<AdminCardRejectInput>,
+) -> laravel::Result<Redirect> {
+    require_web_admin(user.id).await?;
+    let reason = form.reason.unwrap_or_default();
+    card_decided(&session, cards::reject(user.id, id, &reason).await).await
 }
 
 #[laravel::input]
@@ -1939,9 +1979,6 @@ pub struct AdminBulkSettingsInput {
     payment_proxy_url: Option<String>,
     payment_proxy_secret: Option<String>,
     mirror_secret: Option<String>,
-    card_to_card_enable: Option<String>,
-    card_number: Option<String>,
-    card_holder: Option<String>,
     recaptcha_enable: Option<String>,
     recaptcha_key: Option<String>,
     recaptcha_site_key: Option<String>,
@@ -1954,7 +1991,7 @@ pub async fn admin_settings_bulk(
 ) -> laravel::Result<Redirect> {
     require_web_admin(user.id).await?;
     let mut entries = Map::new();
-    let plain_fields: [(&str, Option<String>); 37] = [
+    let plain_fields: [(&str, Option<String>); 34] = [
         ("app_name", form.app_name),
         ("app_url", form.app_url),
         ("subscribe_url", form.subscribe_url),
@@ -1986,9 +2023,6 @@ pub async fn admin_settings_bulk(
         ("telegram_discuss_link", form.telegram_discuss_link),
         ("payment_proxy_enable", form.payment_proxy_enable),
         ("payment_proxy_url", form.payment_proxy_url),
-        ("card_to_card_enable", form.card_to_card_enable),
-        ("card_number", form.card_number),
-        ("card_holder", form.card_holder),
         ("recaptcha_enable", form.recaptcha_enable),
         ("recaptcha_site_key", form.recaptcha_site_key),
         (
@@ -2343,46 +2377,13 @@ pub async fn admin_order_assign(
         flash(&session, format!("کاربر با ایمیل {email} یافت نشد."));
         return Ok(admin_redirect("finance").await);
     };
-    let plan = Plan::find_or_fail(form.plan_id).await?;
     let period = form.period.as_deref().unwrap_or("month_price").trim();
-    let amount = form.total_amount.unwrap_or(plan.price).max(0);
-    let order = create!(Order {
-        user_id: target.id,
-        plan_id: plan.id,
-        name: &plan.name,
-        amount,
-        status: "pending",
-    })
-    .await?;
-    let trade_no = format!("ADM-{}", uuid::Uuid::new_v4().simple().to_string()[..12].to_uppercase());
-    create!(OrderExtra {
-        order_id: order.id,
-        trade_no: &trade_no,
-        period,
-        order_type: 1_i32,
-        coupon_id: None::<i64>,
-        discount_amount: 0_i64,
-        balance_amount: 0_i64,
-        surplus_amount: 0_i64,
-        refund_amount: 0_i64,
-        loyalty_points: 0_i64,
-        loyalty_amount: 0_i64,
-        payment_id: None::<i64>,
-        callback_no: None::<String>,
-        is_gift: false,
-        gift_coupon_id: None::<i64>,
-        gift_code: None::<String>,
-        custom_snapshot: None::<String>,
-        product_id: None::<i64>,
-        product_snapshot: None::<String>,
-        exchange_rate: settings::current_exchange_rate().await.unwrap_or(600_000),
-        source: "admin",
-        paid_at: None::<i64>,
-        commission_status: 0_i32,
-        commission_balance: 0_i64,
-        invite_user_id: None::<i64>,
-    })
-    .await?;
+    let amount = match form.total_amount {
+        Some(amount) => amount,
+        None => Plan::find_or_fail(form.plan_id).await?.price,
+    };
+    let (order, extra) = commerce::assign_order(target.id, form.plan_id, period, amount).await?;
+    let trade_no = extra.trade_no;
     commerce::open_order(order.id, Some("admin_assign"), false).await?;
     flash(&session, format!("سفارش {trade_no} به {email} تخصیص و فعال شد."));
     Ok(admin_redirect("finance").await)
@@ -2857,24 +2858,13 @@ pub async fn admin_tunnels_probe(user: Authenticated<User>, session: Session) ->
 
 pub async fn admin_card_receipt(user: Authenticated<User>, Params(id): Params<u64>) -> laravel::Result<AxumResponse> {
     require_web_admin(user.id).await?;
-    let cp = CardPayment::find_or_fail(id).await?;
-    let Some(rel) = cp.receipt_path.as_deref().filter(|s| !s.trim().is_empty()) else {
+    let card = CardPayment::find_or_fail(id).await?;
+    if !receipts::attached(&card) {
         return Err(laravel::abort_with(404, "رسیدی ثبت نشده است."));
-    };
-    if rel.contains("..") {
-        return Err(laravel::abort_with(403, "مسیر نامعتبر است."));
     }
-    let bytes = storage::disk("local")?.get(rel).await?;
-    let lower = rel.to_ascii_lowercase();
-    let mime = if lower.ends_with(".png") {
-        "image/png"
-    } else if lower.ends_with(".webp") {
-        "image/webp"
-    } else if lower.ends_with(".pdf") {
-        "application/pdf"
-    } else {
-        "image/jpeg"
-    };
+    let (bytes, mime) = receipts::read(&card)
+        .await?
+        .ok_or_else(|| laravel::abort_with(404, "فایل رسید پیدا نشد."))?;
     Ok((
         [
             (header::CONTENT_TYPE, mime),
@@ -2898,9 +2888,7 @@ pub async fn admin_card_verify_different(
     Valid(form): Valid<AdminCardDiffInput>,
 ) -> laravel::Result<Redirect> {
     require_web_admin(user.id).await?;
-    commerce::card_verify_different(user.id, id, form.paid_amount.max(1)).await?;
-    flash(&session, format!("رسید #{id} با مبلغ {} تأیید شد.", form.paid_amount));
-    Ok(admin_redirect("finance").await)
+    card_decided(&session, cards::verify_amount(user.id, id, form.paid_amount).await).await
 }
 
 pub async fn admin_payment_toggle(

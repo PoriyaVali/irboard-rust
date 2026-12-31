@@ -3,17 +3,19 @@ use crate::models::{
     Notice, Order, OrderExtra, Payment, Plan, PlanExtra, ProductDelivery, ReservedPlan, StatUserDevice, Subscription,
     Ticket, TicketMessage, TrafficLog, User,
 };
+use crate::services::payments::{self, Checkout, cards, receipts};
 use crate::services::{access, auth_api, billing, commerce, content, platform, protocols, settings};
-use axum::{extract::Query as UrlQuery, http::HeaderMap};
+use axum::{
+    extract::Query as UrlQuery,
+    http::{HeaderMap, header},
+};
 use laravel::{
     db, hash,
     model::{create, update},
     prelude::*,
-    storage,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use uuid::Uuid;
 
 fn q_auth(q: &BTreeMap<String, String>) -> Option<&str> {
     q.get("auth_data").map(String::as_str)
@@ -622,24 +624,13 @@ pub async fn order_checkout(headers: HeaderMap, axum::Json(body): axum::Json<Val
         commerce::open_order(order.id, Some("wallet"), order.amount > 0).await?;
         return Ok(Json(json!({ "type": -1, "data": true })));
     }
-    let payment = if let Some(pid) = method_id {
-        Payment::query()
-            .filter(Payment::id.eq(pid) & Payment::enable.eq(true))
-            .first_or_fail()
-            .await?
-    } else {
-        Payment::query()
-            .filter(Payment::enable.eq(true))
-            .order_by(Payment::sort.asc())
-            .first_or_fail()
-            .await?
+    let source = body.get("source").and_then(Value::as_str);
+    let (kind, data) = match payments::start(auth.user.id, trade_no, method_id, source).await? {
+        Checkout::Opened => (-1, json!(true)),
+        Checkout::Card(card) => (0, card),
+        Checkout::Redirect(url) => (1, json!(url)),
     };
-    if payment.payment.eq_ignore_ascii_case("card2card") {
-        let info = commerce::card_payment_info(auth.user.id, trade_no).await?;
-        return Ok(Json(json!({ "type": 2, "data": info })));
-    }
-    let url = commerce::initiate_zibal(&order, &extra, &payment).await?;
-    Ok(Json(json!({ "type": 1, "data": url })))
+    Ok(Json(json!({ "type": kind, "data": data })))
 }
 
 fn gift_receipt<'a>(
@@ -711,14 +702,9 @@ pub async fn order_fetch(
             let ex = extras.get(&o.id);
             let coupon = ex.and_then(|e| e.gift_coupon_id).and_then(|id| coupons.get(&id));
             let (code, kind, state) = gift_receipt(&o.status, ex, coupon);
-            let status_code = match o.status.as_str() {
-                "pending" => 0,
-                "paid" => 3,
-                "cancelled" => 2,
-                _ => 0,
-            };
+            let status_code = commerce::order_status_code(&o.status);
             if let Some(sf) = status_filter {
-                let matched = match sf.parse::<i64>() {
+                let matched = match sf.parse::<i32>() {
                     Ok(code) => code == status_code,
                     Err(_) => o.status.eq_ignore_ascii_case(sf),
                 };
@@ -777,12 +763,6 @@ pub async fn order_detail(
     } else {
         None
     };
-    let status_code = match order.status.as_str() {
-        "pending" => 0,
-        "paid" => 3,
-        "cancelled" => 2,
-        _ => 0,
-    };
     Ok(Json(json!({
         "data": {
             "id": order.id,
@@ -800,7 +780,9 @@ pub async fn order_detail(
             "callback_no": extra.callback_no,
             "loyalty_points": extra.loyalty_points,
             "loyalty_amount": extra.loyalty_amount,
-            "status": status_code,
+            "handling_amount": extra.handling_amount,
+            "payment_id": extra.payment_id,
+            "status": commerce::order_status_code(&order.status),
             "is_gift": extra.is_gift,
             "gift_code": code,
             "gift_code_type": kind,
@@ -826,13 +808,7 @@ pub async fn order_check(
     if order.user_id != auth.user.id {
         return Err(laravel::abort_with(403, "دسترسی غیرمجاز"));
     }
-    let code = match order.status.as_str() {
-        "pending" => 0,
-        "paid" => 3,
-        "cancelled" => 2,
-        _ => 0,
-    };
-    Ok(Json(json!({ "data": code })))
+    Ok(Json(json!({ "data": commerce::order_status_code(&order.status) })))
 }
 
 pub async fn order_cancel(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
@@ -876,87 +852,78 @@ pub async fn payment_methods(
 
 // ── Card-to-Card ───────────────────────────────────────────────────────────
 
+fn missing_trade_no() -> laravel::Error {
+    laravel::abort_with(400, "شماره سفارش الزامی است")
+}
+
+/// A field the app sends as text and a form may have turned into a number.
+fn text_field(body: &Value, names: &[&str]) -> Option<String> {
+    names
+        .iter()
+        .find_map(|name| match body.get(*name)? {
+            Value::String(text) => Some(text.trim().to_owned()),
+            Value::Number(number) => Some(number.to_string()),
+            _ => None,
+        })
+        .filter(|text| !text.is_empty())
+}
+
 pub async fn card_info(
     headers: HeaderMap,
     UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
 ) -> laravel::Result<Json<Value>> {
     let auth = auth_api::authenticate(&headers, q_auth(&q)).await?;
-    let trade_no = q
-        .get("trade_no")
-        .ok_or_else(|| laravel::abort_with(422, "شماره سفارش الزامی است."))?;
-    Ok(Json(
-        json!({ "data": commerce::card_payment_info(auth.user.id, trade_no).await? }),
-    ))
+    let trade_no = q.get("trade_no").ok_or_else(missing_trade_no)?;
+    Ok(Json(json!({ "data": cards::info(auth.user.id, trade_no).await? })))
 }
 
 pub async fn card_claim(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
     let auth = auth_api::authenticate(&headers, body.get("auth_data").and_then(Value::as_str)).await?;
-    let trade_no = body
-        .get("trade_no")
-        .and_then(Value::as_str)
-        .ok_or_else(|| laravel::abort_with(422, "شماره سفارش الزامی است."))?;
-    let tracking = body
-        .get("tracking_number")
-        .or_else(|| body.get("reference_code"))
-        .and_then(Value::as_str);
-    if crate::models::CardPayment::first_where(crate::models::CardPayment::trade_no.eq(trade_no))
-        .await?
-        .is_none()
-    {
-        let _ = commerce::card_payment_info(auth.user.id, trade_no).await?;
-    }
-    let cp = commerce::card_payment_claim(auth.user.id, trade_no, tracking, None).await?;
-    Ok(Json(json!({ "data": cp })))
+    let trade_no = text_field(&body, &["trade_no"]).ok_or_else(missing_trade_no)?;
+    let tracking = text_field(&body, &["tracking_number", "reference_code"]);
+    let receipt = match text_field(&body, &["receipt", "receipt_base64"]) {
+        Some(picture) => Some(receipts::decode(&picture)?),
+        None => None,
+    };
+    let card = cards::claim(
+        auth.user.id,
+        &trade_no,
+        cards::Claim {
+            tracking_number: tracking.as_deref(),
+            receipt,
+            telegram_file: None,
+            ip: Some(auth_api::client_ip(&headers)),
+            user_agent: headers
+                .get(header::USER_AGENT)
+                .and_then(|agent| agent.to_str().ok())
+                .map(|agent| agent.chars().take(500).collect()),
+        },
+    )
+    .await?;
+    Ok(Json(json!({
+        "data": {
+            "success": true,
+            "message": "درخواست شما ثبت شد. پس از تأیید ادمین، سفارش فعال می‌شود.",
+            "status": card.status,
+            "status_label": cards::label(&card.status),
+            "receipt": receipts::attached(&card),
+        }
+    })))
 }
 
 pub async fn card_receipt(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
     let auth = auth_api::authenticate(&headers, body.get("auth_data").and_then(Value::as_str)).await?;
-    let trade_no = body
-        .get("trade_no")
-        .and_then(Value::as_str)
-        .ok_or_else(|| laravel::abort_with(422, "شماره سفارش الزامی است."))?;
-    let raw_b64 = body
-        .get("receipt_base64")
-        .and_then(Value::as_str)
-        .ok_or_else(|| laravel::abort_with(422, "فایل رسید الزامی است."))?;
-    use base64::prelude::{BASE64_STANDARD, Engine as _};
-    let bytes = BASE64_STANDARD
-        .decode(raw_b64.trim())
-        .map_err(|_| laravel::abort_with(422, "فرمت فایل رسید نامعتبر است."))?;
-    if bytes.is_empty() || bytes.len() > 3 * 1024 * 1024 {
-        return Err(laravel::abort_with(422, "حجم فایل رسید باید کمتر از ۳ مگابایت باشد."));
-    }
-    let path = format!("card_receipts/{}.bin", Uuid::new_v4().simple());
-    storage::put(&path, bytes).await?;
-    let mut cp = CardPayment::query()
-        .filter(CardPayment::trade_no.eq(trade_no) & CardPayment::user_id.eq(auth.user.id))
-        .first_or_fail()
-        .await?;
-    update!(cp {
-        receipt_path: Some(path),
-    })
-    .await?;
-    if cp.status == "claimed" {
-        let _ = platform::notify_admins_card_receipt_attached(&cp).await;
-    }
-    Ok(Json(json!({ "data": true })))
+    let trade_no = text_field(&body, &["trade_no"]).ok_or_else(missing_trade_no)?;
+    let picture = text_field(&body, &["receipt", "receipt_base64"]).unwrap_or_default();
+    cards::attach_receipt(auth.user.id, &trade_no, receipts::decode(&picture)?).await?;
+    Ok(Json(json!({ "data": { "receipt": true } })))
 }
 
 pub async fn card_cancel(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
     let auth = auth_api::authenticate(&headers, body.get("auth_data").and_then(Value::as_str)).await?;
-    let trade_no = body
-        .get("trade_no")
-        .and_then(Value::as_str)
-        .ok_or_else(|| laravel::abort_with(422, "شماره سفارش الزامی است."))?;
-    let mut cp = CardPayment::query()
-        .filter(CardPayment::trade_no.eq(trade_no) & CardPayment::user_id.eq(auth.user.id))
-        .first_or_fail()
-        .await?;
-    if cp.status != "pending" {
-        return Err(laravel::abort_with(422, "فقط پرداخت در انتظار قابل لغو است."));
-    }
-    update!(cp { status: "cancelled" }).await?;
-    Ok(Json(json!({ "data": true })))
+    let trade_no = text_field(&body, &["trade_no"]).ok_or_else(missing_trade_no)?;
+    cards::cancel(auth.user.id, &trade_no).await?;
+    Ok(Json(json!({ "data": { "success": true, "message": "پرداخت لغو شد" } })))
 }
 
 // ── Coupons, Invites, Loyalty, Add-ons ─────────────────────────────────────

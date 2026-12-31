@@ -455,8 +455,15 @@ async fn telegram_force_join_trial_and_interactive_purchase(app: Application) ->
     let bot_token = "555555:BOT-FLOW-TOKEN";
     settings::set("telegram_bot_enable", "1").await?;
     settings::set("telegram_bot_token", bot_token).await?;
-    settings::set("card_payment_enable", "1").await?;
-    settings::set("card_payment_card_number", "6037-9911-2233-4455").await?;
+    create!(Payment {
+        uuid: "card-method",
+        payment: "Card2Card",
+        name: "کارت به کارت",
+        config_json: r#"{"card_number":"6037-9911-2233-4455","card_holder":"Irboard"}"#,
+        enable: true,
+        sort: 0_i32,
+    })
+    .await?;
 
     let plan = create!(Plan {
         name: "Gold Monthly",

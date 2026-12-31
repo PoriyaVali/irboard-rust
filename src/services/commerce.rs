@@ -1,13 +1,12 @@
 use crate::models::{
     CardPayment, CommissionLog, Coupon, CouponUsage, Giftcard, GiftcardUsage, InviteCode, LoyaltyLog, Order,
-    OrderExtra, Payment, PaymentTrack, Plan, PlanExtra, Posting, Product, ProductDelivery, ProductItem, ReservedPlan,
-    ServerGroup, Subscription, User, UserGroup, UserGroupUsage, UserProfile,
+    OrderExtra, Plan, PlanExtra, Posting, Product, ProductDelivery, ProductItem, ReservedPlan, ServerGroup,
+    Subscription, User, UserGroup, UserGroupUsage, UserProfile,
 };
 use crate::services::{access, auth_api, billing, protocols::BYTES_PER_GB, settings};
 use icu_calendar::{Date, cal::Persian};
 use laravel::{
     crypt, db,
-    http::client,
     model::{create, update},
     time::{Timestamp, ToSpan},
 };
@@ -18,6 +17,19 @@ use uuid::Uuid;
 
 pub const MAX_RESERVED_PLANS: usize = 10;
 const STREAK_GAP_SECONDS: i64 = 2 * 86400;
+
+/// An order's status as the PHP API numbers it. 4 is an order that was settled without being
+/// opened: used up as credit for another plan, or paid after it had been cancelled and put into the
+/// wallet.
+pub fn order_status_code(status: &str) -> i32 {
+    match status {
+        "processing" => 1,
+        "cancelled" => 2,
+        "paid" | "completed" => 3,
+        "discounted" | "refunded" => 4,
+        _ => 0,
+    }
+}
 
 pub fn generate_trade_no() -> String {
     let now = laravel::now().timestamp().as_second();
@@ -539,15 +551,8 @@ pub async fn validate_coupon(
     {
         return Err(laravel::abort_with(422, "ظرفیت استفاده از کد تخفیف تکمیل شده است."));
     }
-    if let Some(per_user) = coupon.limit_use_with_user {
-        let count = CouponUsage::query()
-            .filter(CouponUsage::coupon_id.eq(coupon.id) & CouponUsage::user_id.eq(user_id))
-            .get()
-            .await?
-            .len() as i32;
-        if count >= per_user {
-            return Err(laravel::abort_with(422, "سقف استفاده شما از این کد تخفیف پر شده است."));
-        }
+    if !coupon_uses_left(&coupon, user_id).await? {
+        return Err(laravel::abort_with(422, "سقف استفاده شما از این کد تخفیف پر شده است."));
     }
     let allowed_plans: Vec<u64> = serde_json::from_str::<Vec<Value>>(&coupon.limit_plan_ids)
         .unwrap_or_default()
@@ -575,6 +580,131 @@ pub async fn validate_coupon(
     .min(amount)
     .max(0);
     Ok((coupon, discount))
+}
+
+/// Whether this customer may use a coupon once more. An order holds its use until it is cancelled.
+pub async fn coupon_uses_left(coupon: &Coupon, user_id: u64) -> laravel::Result<bool> {
+    let Some(limit) = coupon.limit_use_with_user else {
+        return Ok(true);
+    };
+    let used = CouponUsage::query()
+        .filter(CouponUsage::coupon_id.eq(coupon.id) & CouponUsage::user_id.eq(user_id))
+        .get()
+        .await?
+        .len();
+    Ok((used as i64) < i64::from(limit))
+}
+
+/// Why a discount code cannot be put on an order that was placed without one.
+fn refuses_coupon(extra: &OrderExtra) -> Option<&'static str> {
+    if extra.order_type == 9 || extra.period == "deposit" {
+        Some("کد تخفیف برای شارژ کیف پول قابل استفاده نیست.")
+    } else if extra.is_gift {
+        Some("کد تخفیف برای خرید هدیه مجاز نیست.")
+    } else if extra.product_id.is_some() || extra.custom_snapshot.is_some() {
+        Some("کد تخفیف برای این سفارش قابل استفاده نیست.")
+    } else if extra.coupon_id.is_some() {
+        Some("برای این سفارش قبلاً کد تخفیف ثبت شده است.")
+    } else if extra.loyalty_points > 0 {
+        Some("این سفارش با امتیاز پرداخت شده است؛ اول امتیاز را برگردانید، بعد کد تخفیف را وارد کنید.")
+    } else {
+        None
+    }
+}
+
+pub fn takes_coupon(extra: &OrderExtra) -> bool {
+    refuses_coupon(extra).is_none()
+}
+
+pub struct AppliedCoupon {
+    pub order: Order,
+    pub discount: i64,
+    /// What went back to the wallet: the order had taken more from it than is left to pay.
+    pub refund: i64,
+}
+
+/// Put a discount code on an unpaid order. The discount is taken from the plan's price, as when an
+/// order is placed with a code, and what it covers beyond the part still due goes back to the wallet
+/// the order was partly paid from.
+pub async fn apply_coupon(user_id: u64, trade_no: &str, code: &str) -> laravel::Result<AppliedCoupon> {
+    let refuse = |why: &'static str| laravel::abort_with(422, why);
+    Box::pin(db::transaction(async |_| {
+        let gone = || refuse("سفارش یافت نشد یا دیگر در انتظار پرداخت نیست.");
+        let mut extra = OrderExtra::first_where(OrderExtra::trade_no.eq(trade_no))
+            .await?
+            .ok_or_else(gone)?;
+        let mut order = Order::find(extra.order_id)
+            .await?
+            .filter(|order| order.user_id == user_id && order.status == "pending")
+            .ok_or_else(gone)?;
+        if let Some(why) = refuses_coupon(&extra) {
+            return Err(refuse(why));
+        }
+        let claimed = CardPayment::query()
+            .filter(CardPayment::order_id.eq(order.id as i64) & CardPayment::status.eq("claimed"))
+            .first()
+            .await?;
+        if claimed.is_some() {
+            return Err(refuse("واریز این سفارش ثبت شده و در انتظار تأیید ادمین است."));
+        }
+        let plan = Plan::find_or_fail(order.plan_id).await?;
+        let plan_extra = PlanExtra::first_where(PlanExtra::plan_id.eq(plan.id)).await?;
+        let price = plan_period_price(&plan, plan_extra.as_ref(), &extra.period)
+            .ok_or_else(|| refuse("این دوره از پلن دیگر قابل خرید نیست."))?;
+        let (mut coupon, discount) = validate_coupon(code, user_id, Some(plan.id), Some(&extra.period), price).await?;
+        let discount = discount.min(order.amount + extra.balance_amount);
+        let refund = (discount - order.amount).max(0);
+
+        let amount = (order.amount - discount).max(0);
+        update!(order { amount }).await?;
+        let (discounts, wallet) = (extra.discount_amount + discount, extra.balance_amount - refund);
+        update!(extra {
+            coupon_id: Some(coupon.id as i64),
+            discount_amount: discounts,
+            balance_amount: wallet,
+        })
+        .await?;
+        if refund > 0 {
+            create!(Posting {
+                user_id,
+                amount: refund,
+                reference: &format!("coupon_refund:{}", order.id),
+            })
+            .await?;
+        }
+        create!(CouponUsage {
+            coupon_id: coupon.id,
+            user_id,
+            order_id: Some(order.id as i64),
+        })
+        .await?;
+        let used = coupon.used_count + 1;
+        update!(coupon { used_count: used }).await?;
+        Ok(AppliedCoupon {
+            order,
+            discount,
+            refund,
+        })
+    }))
+    .await
+}
+
+/// Give a cancelled order's use of its coupon back to the customer. A code that belongs to one
+/// person or works once, a purchased gift or a loyalty reward, can be redeemed again; the total
+/// of a public code is not raised, as in PHP Irboard.
+async fn release_coupon(order_id: u64, coupon_id: u64) -> laravel::Result<()> {
+    let released = CouponUsage::query()
+        .filter(CouponUsage::order_id.eq(Some(order_id as i64)) & CouponUsage::coupon_id.eq(coupon_id))
+        .delete()
+        .await?;
+    if released > 0
+        && let Some(mut coupon) = Coupon::find(coupon_id).await?
+        && (coupon.is_gift || coupon.owner_user_id.is_some())
+    {
+        let used = (coupon.used_count - 1).max(0);
+        update!(coupon { used_count: used }).await?;
+    }
+    Ok(())
 }
 
 // ── Order Creation & Fulfillment ───────────────────────────────────────────
@@ -619,7 +749,7 @@ pub async fn create_order_with_options(
 ) -> laravel::Result<(Order, OrderExtra)> {
     let OrderOptions { source, use_wallet } = options;
     let rate = settings::current_exchange_rate().await?;
-    db::transaction(async |_| {
+    Box::pin(db::transaction(async |_| {
         if Order::query()
             .filter(Order::user_id.eq(user_id) & Order::status.eq("pending"))
             .first()
@@ -810,6 +940,71 @@ pub async fn create_order_with_options(
         })
         .await?;
         Ok((order, extra))
+    }))
+    .await
+}
+
+/// An order an admin writes for a customer, for the amount the admin names. It waits for its payment
+/// like any other.
+pub async fn assign_order(
+    user_id: u64,
+    plan_id: u64,
+    period: &str,
+    amount: i64,
+) -> laravel::Result<(Order, OrderExtra)> {
+    if period_months(period).is_none() && !matches!(period, "onetime_price" | "reset_price") {
+        return Err(laravel::abort_with(422, "دوره‌ی اشتراک دارای فرمت نامعتبر است."));
+    }
+    let exchange_rate = settings::current_exchange_rate().await?;
+    db::transaction(async |_| {
+        let plan = Plan::find(plan_id)
+            .await?
+            .ok_or_else(|| laravel::abort_with(404, "این اشتراک یافت نشد."))?;
+        let waiting = Order::query()
+            .filter(Order::user_id.eq(user_id) & Order::status.is_in(["pending", "processing"]))
+            .exists()
+            .await?;
+        if waiting {
+            return Err(laravel::abort_with(
+                422,
+                "این کاربر سفارش پرداخت‌نشده دارد؛ امکان تخصیص نیست.",
+            ));
+        }
+        let current = Subscription::first_where(Subscription::user_id.eq(user_id)).await?;
+        let order_type = match &current {
+            _ if period == "reset_price" => 4,
+            Some(sub) if sub.plan_id != plan.id => 3,
+            Some(sub) if access::active(sub) => 2,
+            _ => 1,
+        };
+        let order = create!(Order {
+            user_id,
+            plan_id: plan.id,
+            name: &plan.name,
+            amount: amount.max(0),
+            status: "pending",
+        })
+        .await?;
+        let extra = create!(OrderExtra {
+            order_id: order.id,
+            trade_no: &generate_trade_no(),
+            period,
+            order_type,
+            discount_amount: 0_i64,
+            balance_amount: 0_i64,
+            surplus_amount: 0_i64,
+            refund_amount: 0_i64,
+            loyalty_points: 0_i64,
+            loyalty_amount: 0_i64,
+            is_gift: false,
+            exchange_rate,
+            source: "admin",
+            commission_status: 0_i32,
+            commission_balance: 0_i64,
+            invite_user_id: auth_api::ensure_profile(user_id).await?.invite_user_id,
+        })
+        .await?;
+        Ok((order, extra))
     })
     .await
 }
@@ -994,7 +1189,7 @@ pub async fn create_product_order(user_id: u64, product_id: u64, source: &str) -
 }
 
 pub async fn cancel_order_by_id(user_id: u64, order_id: u64, allow_any: bool) -> laravel::Result<()> {
-    db::transaction(async |_| {
+    Box::pin(db::transaction(async |_| {
         let mut order = if allow_any {
             Order::find_or_fail(order_id).await?
         } else {
@@ -1006,18 +1201,20 @@ pub async fn cancel_order_by_id(user_id: u64, order_id: u64, allow_any: bool) ->
         if order.status != "pending" {
             return Err(laravel::abort_with(422, "فقط سفارش در انتظار قابل لغو است."));
         }
-        if let Some(cp) = CardPayment::query()
+        let claimed = CardPayment::query()
             .filter(CardPayment::order_id.eq(order.id as i64) & CardPayment::status.eq("claimed"))
             .first()
-            .await?
-        {
-            let _ = cp;
+            .await?;
+        if claimed.is_some() {
             return Err(laravel::abort_with(
                 422,
-                "رسید کارت به کارت در حال بررسی است و لغو ممکن نیست.",
+                "این سفارش یک پرداختِ کارت‌به‌کارتِ در انتظارِ تأیید دارد و قابلِ لغو نیست. لطفاً تا بررسیِ ادمین صبر کنید.",
             ));
         }
         if let Some(extra) = OrderExtra::first_where(OrderExtra::order_id.eq(order.id)).await? {
+            if let Some(coupon_id) = extra.coupon_id {
+                release_coupon(order.id, coupon_id as u64).await?;
+            }
             // Release reserved stock item
             if extra.period == "product"
                 && let Some(mut item) = ProductItem::query()
@@ -1046,19 +1243,19 @@ pub async fn cancel_order_by_id(user_id: u64, order_id: u64, allow_any: bool) ->
             }
             // Refund locked loyalty points
             if extra.loyalty_points > 0 {
-                let _ = adjust_loyalty_points(
+                adjust_loyalty_points(
                     order.user_id,
                     extra.loyalty_points,
                     "order_cancel",
                     &extra.trade_no,
                     Some(order.id as i64),
                 )
-                .await;
+                .await?;
             }
         }
         update!(order { status: "cancelled" }).await?;
         Ok(())
-    })
+    }))
     .await
 }
 
@@ -1077,9 +1274,18 @@ pub async fn deposit_bonus(amount: i64) -> laravel::Result<i64> {
     Ok(best)
 }
 
+/// Whether an opened order's plan waits for the current subscription to run out.
+pub async fn is_reserved(order_id: u64) -> laravel::Result<bool> {
+    Ok(ReservedPlan::query()
+        .filter(ReservedPlan::order_id.eq(Some(order_id as i64)) & ReservedPlan::status.eq(0_i32))
+        .first()
+        .await?
+        .is_some())
+}
+
 pub async fn open_order(order_id: u64, callback_no: Option<&str>, use_wallet_now: bool) -> laravel::Result<()> {
     let now = laravel::now().timestamp().as_second();
-    db::transaction(async |_| {
+    Box::pin(db::transaction(async |_| {
         let mut order = Order::find_or_fail(order_id).await?;
         if order.status == "paid" {
             return Ok(());
@@ -1254,15 +1460,9 @@ pub async fn open_order(order_id: u64, callback_no: Option<&str>, use_wallet_now
 
             let should_reserve = period != "reset_price" && prior_sub.as_ref().is_some_and(wait_for_plan);
 
+            // How many may wait is checked when an order is placed; money that has come in is
+            // never turned away.
             if should_reserve {
-                let queued = ReservedPlan::query()
-                    .filter(ReservedPlan::user_id.eq(order.user_id) & ReservedPlan::status.eq(0_i32))
-                    .get()
-                    .await?
-                    .len();
-                if queued >= MAX_RESERVED_PLANS {
-                    return Err(laravel::abort_with(422, "حداکثر ۱۰ بسته رزرو مجاز است."));
-                }
                 create!(ReservedPlan {
                     user_id: order.user_id,
                     order_id: Some(order.id as i64),
@@ -1321,7 +1521,7 @@ pub async fn open_order(order_id: u64, callback_no: Option<&str>, use_wallet_now
             }
         }
         Ok(())
-    })
+    }))
     .await
 }
 
@@ -2054,482 +2254,6 @@ pub async fn addon_usage(user_id: u64) -> laravel::Result<Vec<UserGroupUsage>> {
         .await
 }
 
-// ── Payment Gateways: Zibal (+ Iran PaymentProxy) & Card-to-Card ───────────
-
-const PAYMENT_PROXY_DEFAULT_URL: &str = "https://127.0.0.1:19443/payment_proxy.php";
-const PAYMENT_PROXY_DERIVE_LABEL: &str = "drmobjay-payment-proxy-v1";
-const PAYMENT_PROXY_LEGACY_SECRET: &str = "DrMobj_Proxy_Secret_2026_XyZ";
-pub const PAYMENT_PROXY_KEY_CACHE: &str = "payment_proxy_working_key";
-pub const PAYMENT_PROXY_HEALTH_CACHE: &str = "payment_proxy_health";
-
-async fn payment_proxy_credentials() -> laravel::Result<Vec<(String, &'static str)>> {
-    let mut keys: Vec<(String, &'static str)> = Vec::new();
-    let cached = laravel::cache::get::<String>(PAYMENT_PROXY_KEY_CACHE)
-        .await
-        .ok()
-        .flatten();
-    if let Some(mirror) = settings::get("mirror_secret")
-        .await?
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-    {
-        let mac = auth_api::hmac_sha256(mirror.as_bytes(), PAYMENT_PROXY_DERIVE_LABEL.as_bytes());
-        let hex: String = mac.iter().map(|b| format!("{b:02x}")).collect();
-        keys.push((hex, "derived"));
-    }
-    if let Some(typed) = settings::get("payment_proxy_secret")
-        .await?
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        && !keys.iter().any(|(k, _)| k == &typed)
-    {
-        keys.push((typed, "typed"));
-    }
-    if !keys.iter().any(|(k, _)| k == PAYMENT_PROXY_LEGACY_SECRET) {
-        keys.push((PAYMENT_PROXY_LEGACY_SECRET.to_owned(), "legacy"));
-    }
-    if let Some(working) = cached
-        && let Some(pos) = keys.iter().position(|(k, _)| k == &working)
-        && pos > 0
-    {
-        let item = keys.remove(pos);
-        keys.insert(0, item);
-    }
-    Ok(keys)
-}
-
-async fn zibal_post(action: &str, direct_url: &str, payload: Value) -> laravel::Result<Value> {
-    if settings::get_bool("payment_proxy_enable", false).await? {
-        let proxy_url = settings::get("payment_proxy_url")
-            .await?
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| PAYMENT_PROXY_DEFAULT_URL.to_owned());
-        if !(proxy_url.starts_with("http://") || proxy_url.starts_with("https://")) {
-            return Err(laravel::abort_with(502, "نشانی پروکسی درگاه پرداخت معتبر نیست."));
-        }
-        let creds = payment_proxy_credentials().await?;
-        for (secret, _) in creds {
-            let mut body = payload.as_object().cloned().unwrap_or_default();
-            body.insert("_action".into(), json!(action));
-            body.insert("_secret".into(), json!(secret));
-            let resp = client::post(&proxy_url)
-                .json(Value::Object(body))
-                .accept_json()
-                .await
-                .map_err(|_| laravel::abort_with(502, "ارتباط با پروکسی درگاه پرداخت برقرار نشد."))?;
-            if resp.status().as_u16() == 403 {
-                continue;
-            }
-            let parsed: Value = resp.json().unwrap_or_else(|_| json!({}));
-            if parsed.get("result").is_some() {
-                let _ = laravel::cache::put(PAYMENT_PROXY_KEY_CACHE, &secret, 24.hours()).await;
-                return Ok(parsed);
-            }
-            return Err(laravel::abort_with(502, "پاسخ پروکسی درگاه پرداخت نامعتبر است."));
-        }
-        return Err(laravel::abort_with(502, "کلید پروکسی درگاه پرداخت پذیرفته نشد."));
-    }
-
-    let resp = client::post(direct_url)
-        .json(payload)
-        .accept_json()
-        .await
-        .map_err(|_| laravel::abort_with(502, "ارتباط با درگاه زیبال برقرار نشد."))?;
-    resp.json()
-        .map_err(|_| laravel::abort_with(502, "پاسخ درگاه زیبال نامعتبر است."))
-}
-
-pub async fn initiate_zibal(order: &Order, extra: &OrderExtra, payment: &Payment) -> laravel::Result<String> {
-    let cfg: Value = serde_json::from_str(&payment.config_json).unwrap_or_else(|_| json!({}));
-    let merchant = cfg
-        .get("zibal_merchant")
-        .or_else(|| cfg.get("merchant"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| laravel::abort_with(422, "تنظیمات مرچنت زیبال ناقص است."))?;
-    let base_cb = cfg
-        .get("zibal_callback")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| {
-            let domain = payment
-                .notify_domain
-                .clone()
-                .unwrap_or_else(|| laravel::config().app.url.clone());
-            format!(
-                "{}/api/v1/guest/payment/notify/ZibalPayment/{}",
-                domain.trim_end_matches('/'),
-                payment.uuid
-            )
-        });
-    let endpoint = cfg
-        .get("zibal_endpoint")
-        .and_then(Value::as_str)
-        .unwrap_or("https://gateway.zibal.ir/v1/request");
-
-    let amount_rial = order.amount * 10;
-    let body = zibal_post(
-        "request",
-        endpoint,
-        json!({
-            "merchant": merchant,
-            "amount": amount_rial,
-            "callbackUrl": format!("{}/{}", base_cb.trim_end_matches('/'), extra.trade_no),
-            "orderId": extra.trade_no,
-            "description": format!("پرداخت سفارش {}", extra.trade_no),
-        }),
-    )
-    .await?;
-    if body.get("result").and_then(Value::as_i64) != Some(100) {
-        return Err(laravel::abort_with(502, "درخواست پرداخت زیبال رد شد."));
-    }
-    let track_id = body
-        .get("trackId")
-        .map(|v| v.as_str().map(ToOwned::to_owned).unwrap_or_else(|| v.to_string()))
-        .ok_or_else(|| laravel::abort_with(502, "شناسه پیگیری زیبال دریافت نشد."))?;
-
-    if PaymentTrack::first_where(PaymentTrack::track_id.eq(&track_id))
-        .await?
-        .is_none()
-    {
-        create!(PaymentTrack {
-            track_id: &track_id,
-            order_id: order.id as i64,
-            user_id: order.user_id as i64,
-            trade_no: &extra.trade_no,
-            amount: order.amount,
-            method: "zibal",
-            is_used: false,
-            used_at: None::<i64>,
-            status: "pending",
-            inquiry_fails: 0_i32,
-            last_checked_at: None::<i64>,
-        })
-        .await?;
-    }
-    let start_url = format!("https://gateway.zibal.ir/start/{track_id}");
-    if settings::get_bool("payment_transit_enable", false).await?
-        && let Some(transit) = settings::get("payment_transit_url")
-            .await?
-            .filter(|s| s.starts_with("https://"))
-    {
-        use base64::prelude::{BASE64_STANDARD, Engine as _};
-        return Ok(format!(
-            "{}?url={}",
-            transit.trim_end_matches('/'),
-            BASE64_STANDARD.encode(&start_url)
-        ));
-    }
-    Ok(start_url)
-}
-
-pub async fn verify_zibal_callback(
-    payment_uuid: &str,
-    track_id: &str,
-    order_id_param: Option<&str>,
-) -> laravel::Result<bool> {
-    let payment = Payment::first_where(Payment::uuid.eq(payment_uuid))
-        .await?
-        .ok_or_else(|| laravel::abort_with(404, "درگاه پرداخت یافت نشد."))?;
-    let cfg: Value = serde_json::from_str(&payment.config_json).unwrap_or_else(|_| json!({}));
-    let merchant = cfg
-        .get("zibal_merchant")
-        .or_else(|| cfg.get("merchant"))
-        .and_then(Value::as_str)
-        .ok_or_else(|| laravel::abort_with(422, "مرچنت زیبال تنظیم نشده است."))?;
-    let verify_url = cfg
-        .get("zibal_verify_endpoint")
-        .and_then(Value::as_str)
-        .unwrap_or("https://gateway.zibal.ir/v1/verify");
-
-    let track = PaymentTrack::first_where(PaymentTrack::track_id.eq(track_id)).await?;
-    let trade_no = order_id_param
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .or_else(|| track.as_ref().map(|t| t.trade_no.clone()))
-        .ok_or_else(|| laravel::abort_with(422, "شناسه سفارش مشخص نیست."))?;
-    let extra = OrderExtra::first_where(OrderExtra::trade_no.eq(&trade_no))
-        .await?
-        .ok_or_else(|| laravel::abort_with(404, "سفارش یافت نشد."))?;
-    let order = Order::find_or_fail(extra.order_id).await?;
-
-    let body = zibal_post(
-        "verify",
-        verify_url,
-        json!({
-            "merchant": merchant,
-            "trackId": track_id.parse::<i64>().unwrap_or(0),
-        }),
-    )
-    .await?;
-    let result = body.get("result").and_then(Value::as_i64).unwrap_or(0);
-    if !matches!(result, 100 | 201) {
-        return Ok(false);
-    }
-    let verified_amount = body.get("amount").and_then(Value::as_i64).unwrap_or(0);
-    if verified_amount != order.amount * 10 {
-        return Ok(false);
-    }
-
-    let now = laravel::now().timestamp().as_second();
-    if let Some(mut tr) = track {
-        update!(tr {
-            is_used: true,
-            used_at: Some(now),
-            status: "verified",
-        })
-        .await?;
-    }
-
-    // Late callback on cancelled order -> refund safely to wallet once
-    if order.status == "cancelled" {
-        let ref_id = format!("zibal_late_refund:{track_id}");
-        if Posting::first_where(Posting::reference.eq(&ref_id)).await?.is_none() {
-            create!(Posting {
-                user_id: order.user_id,
-                amount: order.amount,
-                reference: &ref_id,
-            })
-            .await?;
-        }
-        return Ok(true);
-    }
-
-    open_order(order.id, Some(track_id), false).await?;
-    Ok(true)
-}
-
-pub async fn card_payment_info(user_id: u64, trade_no: &str) -> laravel::Result<Value> {
-    let extra = OrderExtra::first_where(OrderExtra::trade_no.eq(trade_no))
-        .await?
-        .ok_or_else(|| laravel::abort_with(404, "سفارش یافت نشد."))?;
-    let order = Order::find_or_fail(extra.order_id).await?;
-    if order.user_id != user_id {
-        return Err(laravel::abort_with(403, "دسترسی غیرمجاز"));
-    }
-    let now = laravel::now().timestamp().as_second();
-    let card_number = settings::get_or("card_number", "6037-9975-0000-0000").await?;
-    let card_holder = settings::get_or("card_holder", "پشتیبانی ایربورد").await?;
-    let expire_min = settings::get_i64("card_expire_minutes", 30).await?.max(5);
-
-    let cp = if let Some(existing) = CardPayment::first_where(CardPayment::trade_no.eq(trade_no)).await? {
-        existing
-    } else {
-        create!(CardPayment {
-            order_id: order.id as i64,
-            user_id,
-            trade_no,
-            expected_amount: order.amount,
-            paid_amount: None::<i64>,
-            card_number: &card_number,
-            card_holder: &card_holder,
-            tracking_number: None::<String>,
-            tracking_fingerprint: None::<String>,
-            amount_fingerprint: None::<String>,
-            receipt_path: None::<String>,
-            receipt_file_id: None::<String>,
-            status: "pending",
-            duplicate_warning: false,
-            reject_reason: None::<String>,
-            claimed_at: None::<i64>,
-            verified_at: None::<i64>,
-            verified_by: None::<i64>,
-            expires_at: now + expire_min * 60,
-            telegram_message_id: None::<i64>,
-            telegram_chat_id: None::<String>,
-        })
-        .await?
-    };
-    Ok(json!({
-        "id": cp.id,
-        "trade_no": cp.trade_no,
-        "expected_amount": cp.expected_amount,
-        "card_number": cp.card_number,
-        "card_holder": cp.card_holder,
-        "status": cp.status,
-        "expires_at": cp.expires_at,
-        "tracking_number": cp.tracking_number,
-        "has_receipt": cp.receipt_path.is_some(),
-        "duplicate_warning": cp.duplicate_warning,
-    }))
-}
-
-pub async fn card_payment_claim(
-    user_id: u64,
-    trade_no: &str,
-    tracking_number: Option<&str>,
-    receipt_path: Option<&str>,
-) -> laravel::Result<CardPayment> {
-    card_payment_claim_with_receipt(user_id, trade_no, tracking_number, receipt_path, None).await
-}
-
-pub async fn card_payment_claim_with_receipt(
-    user_id: u64,
-    trade_no: &str,
-    tracking_number: Option<&str>,
-    receipt_path: Option<&str>,
-    receipt_file_id: Option<&str>,
-) -> laravel::Result<CardPayment> {
-    let now = laravel::now().timestamp().as_second();
-    let mut cp = CardPayment::query()
-        .filter(CardPayment::trade_no.eq(trade_no) & CardPayment::user_id.eq(user_id))
-        .first_or_fail()
-        .await?;
-    if cp.status != "pending" {
-        return Err(laravel::abort_with(422, "این پرداخت دیگر در وضعیت انتظار نیست."));
-    }
-    if cp.expires_at < now {
-        update!(cp { status: "expired" }).await?;
-        return Err(laravel::abort_with(422, "مهلت پرداخت کارت به کارت تمام شده است."));
-    }
-    let clean_track = tracking_number.map(str::trim).filter(|s| !s.is_empty());
-    let clean_file_id = receipt_file_id.map(str::trim).filter(|s| !s.is_empty());
-    let has_receipt =
-        receipt_path.is_some() || cp.receipt_path.is_some() || clean_file_id.is_some() || cp.receipt_file_id.is_some();
-    if clean_track.is_none() && !has_receipt {
-        return Err(laravel::abort_with(422, "شماره پیگیری یا تصویر رسید الزامی است."));
-    }
-    let track_fp = clean_track.filter(|t| *t != "receipt_photo").map(access::hash);
-    if let Some(ref fp) = track_fp
-        && CardPayment::query()
-            .filter(CardPayment::tracking_fingerprint.eq(Some(fp.clone())) & CardPayment::id.ne(cp.id))
-            .first()
-            .await?
-            .is_some()
-    {
-        return Err(laravel::abort_with(422, "این شماره پیگیری قبلاً ثبت شده است."));
-    }
-    let amt_fp = access::hash(&format!("{}:{}", cp.expected_amount, now / 600));
-    let dup_warn = CardPayment::query()
-        .filter(CardPayment::amount_fingerprint.eq(Some(amt_fp.clone())) & CardPayment::id.ne(cp.id))
-        .first()
-        .await?
-        .is_some();
-    let final_receipt = receipt_path.map(ToOwned::to_owned).or(cp.receipt_path.clone());
-    let final_file_id = clean_file_id.map(ToOwned::to_owned).or(cp.receipt_file_id.clone());
-    update!(cp {
-        tracking_number: clean_track.map(ToOwned::to_owned),
-        tracking_fingerprint: track_fp,
-        amount_fingerprint: Some(amt_fp),
-        receipt_path: final_receipt,
-        receipt_file_id: final_file_id,
-        duplicate_warning: dup_warn,
-        status: "claimed",
-        claimed_at: Some(now),
-    })
-    .await?;
-    let _ = crate::services::platform::notify_admins_card_claim(&cp).await;
-    Ok(cp)
-}
-
-pub async fn card_verify_full(admin_id: u64, card_payment_id: u64) -> laravel::Result<()> {
-    let now = laravel::now().timestamp().as_second();
-    let mut cp = CardPayment::find_or_fail(card_payment_id).await?;
-    if cp.status != "claimed" && cp.status != "pending" {
-        return Err(laravel::abort_with(422, "این درخواست قبلاً تعیین تکلیف شده است."));
-    }
-    let order_id = cp.order_id as u64;
-    let expected = cp.expected_amount;
-    open_order(order_id, Some(&format!("card:{}", cp.id)), false).await?;
-    update!(cp {
-        paid_amount: Some(expected),
-        status: "verified",
-        verified_at: Some(now),
-        verified_by: Some(admin_id as i64),
-    })
-    .await?;
-    let _ = crate::services::platform::notify_user_card_decision(&cp, "verified", None).await;
-    Ok(())
-}
-
-pub async fn card_verify_different(admin_id: u64, card_payment_id: u64, actual_amount: i64) -> laravel::Result<()> {
-    if actual_amount <= 0 {
-        return Err(laravel::abort_with(422, "مبلغ واقعی باید مثبت باشد."));
-    }
-    let now = laravel::now().timestamp().as_second();
-    let order_id = db::transaction(async |_| {
-        let mut cp = CardPayment::find_or_fail(card_payment_id).await?;
-        if cp.status != "claimed" && cp.status != "pending" {
-            return Err(laravel::abort_with(422, "این درخواست قبلاً تعیین تکلیف شده است."));
-        }
-        let diff = actual_amount - cp.expected_amount;
-        if diff != 0 {
-            let ref_id = format!("card_diff:{}", cp.id);
-            create!(Posting {
-                user_id: cp.user_id,
-                amount: diff,
-                reference: &ref_id,
-            })
-            .await?;
-        }
-        let oid = cp.order_id as u64;
-        if actual_amount < cp.expected_amount {
-            let ref_id = format!("card_partial_credit:{}", cp.id);
-            create!(Posting {
-                user_id: cp.user_id,
-                amount: cp.expected_amount, // net with `diff` = actual_amount
-                reference: &ref_id,
-            })
-            .await?;
-        }
-        update!(cp {
-            paid_amount: Some(actual_amount),
-            status: "verified",
-            verified_at: Some(now),
-            verified_by: Some(admin_id as i64),
-        })
-        .await?;
-        Ok((oid, cp.user_id, actual_amount >= cp.expected_amount))
-    })
-    .await?;
-
-    if order_id.2 {
-        open_order(order_id.0, Some(&format!("card_diff:{card_payment_id}")), false).await?;
-    } else {
-        let _ = cancel_order_by_id(order_id.1, order_id.0, true).await;
-    }
-    if let Some(cp) = CardPayment::find(card_payment_id).await? {
-        let kind = if order_id.2 { "excess" } else { "partial" };
-        let actual_s = actual_amount.to_string();
-        let _ = crate::services::platform::notify_user_card_decision(&cp, kind, Some(&actual_s)).await;
-    }
-    tracing::info!(
-        target: "irboard::payment",
-        admin_id,
-        card_payment_id,
-        actual_amount,
-        "card payment verified with different amount"
-    );
-    Ok(())
-}
-
-pub async fn card_reject(admin_id: u64, card_payment_id: u64, reason: &str) -> laravel::Result<()> {
-    let now = laravel::now().timestamp().as_second();
-    let mut cp = CardPayment::find_or_fail(card_payment_id).await?;
-    if cp.status != "claimed" && cp.status != "pending" {
-        return Err(laravel::abort_with(422, "این درخواست قبلاً تعیین تکلیف شده است."));
-    }
-    let clean_reason = reason.trim();
-    update!(cp {
-        status: "rejected",
-        reject_reason: Some(clean_reason.to_owned()),
-        verified_at: Some(now),
-        verified_by: Some(admin_id as i64),
-    })
-    .await?;
-    let _ = crate::services::platform::notify_user_card_decision(&cp, "rejected", Some(clean_reason)).await;
-    tracing::info!(
-        target: "irboard::payment",
-        admin_id,
-        card_payment_id,
-        "card payment rejected"
-    );
-    Ok(())
-}
-
 /// Foreign-key safe deletion of a coupon and its usage history.
 pub async fn drop_coupon(id: u64) -> laravel::Result<()> {
     db::transaction(async |_| {
@@ -2556,19 +2280,12 @@ pub async fn drop_giftcard(id: u64) -> laravel::Result<()> {
     .await
 }
 
+/// Cancel what nobody paid in time: card transfers past their own deadline, with their orders, and
+/// any order after two hours. Returns how many of each.
 pub async fn expire_pending_orders_and_cards() -> laravel::Result<(usize, usize)> {
-    let now = laravel::now().timestamp().as_second();
-    let mut expired_cards = 0;
-    for mut cp in CardPayment::query()
-        .filter(CardPayment::status.eq("pending") & CardPayment::expires_at.lt(now))
-        .get()
-        .await?
-    {
-        update!(cp { status: "expired" }).await?;
-        expired_cards += 1;
-    }
+    let expired_cards = super::payments::cards::expire_overdue().await?;
+    let cutoff = laravel::now().timestamp().as_second() - 7200;
     let mut expired_orders = 0;
-    let cutoff = now - 7200;
     for order in Order::query().filter(Order::status.eq("pending")).get().await? {
         if order.created_at.as_second() < cutoff && cancel_order_by_id(order.user_id, order.id, true).await.is_ok() {
             expired_orders += 1;
@@ -2636,249 +2353,6 @@ pub async fn run_auto_renewals() -> laravel::Result<usize> {
         }
     }
     Ok(renewed)
-}
-
-pub async fn payment_proxy_check() -> laravel::Result<Value> {
-    if !settings::get_bool("payment_proxy_enable", false).await? {
-        let report = json!({ "ok": false, "state": "off", "routes": [] });
-        let _ = laravel::cache::put(PAYMENT_PROXY_HEALTH_CACHE, &report.to_string(), 24.hours()).await;
-        return Ok(report);
-    }
-    let proxy_url = settings::get("payment_proxy_url")
-        .await?
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| PAYMENT_PROXY_DEFAULT_URL.to_owned());
-    let creds = payment_proxy_credentials().await?;
-    let mut status = "unreachable";
-    let mut detail = String::new();
-    for (secret, kind) in creds {
-        match client::post(&proxy_url)
-            .json(json!({ "_action": "ping", "_secret": secret }))
-            .accept_json()
-            .await
-        {
-            Ok(resp) => {
-                let code = resp.status().as_u16();
-                let body: Value = resp.json().unwrap_or_else(|_| json!({}));
-                if code == 403 {
-                    status = "secret_rejected";
-                    detail = kind.to_owned();
-                    continue;
-                }
-                if code == 400
-                    && body
-                        .get("error")
-                        .and_then(Value::as_str)
-                        .is_some_and(|e| e.eq_ignore_ascii_case("Invalid action"))
-                {
-                    let _ = laravel::cache::put(PAYMENT_PROXY_KEY_CACHE, &secret, 24.hours()).await;
-                    status = "ok_old_proxy";
-                    detail = kind.to_owned();
-                } else if (200..300).contains(&code) && body.get("ok").and_then(Value::as_bool) == Some(true) {
-                    let _ = laravel::cache::put(PAYMENT_PROXY_KEY_CACHE, &secret, 24.hours()).await;
-                    status = if body.get("gateway").and_then(Value::as_bool) == Some(true) {
-                        "ok"
-                    } else {
-                        "gateway_unreachable"
-                    };
-                    detail = kind.to_owned();
-                } else {
-                    status = "bad_answer";
-                    detail = format!("HTTP {code}");
-                }
-                break;
-            }
-            Err(e) => {
-                status = "unreachable";
-                detail = e.to_string();
-                break;
-            }
-        }
-    }
-    let state = if matches!(status, "ok" | "ok_old_proxy") {
-        "ok"
-    } else {
-        "down"
-    };
-    let report = json!({
-        "ok": state == "ok",
-        "state": state,
-        "url": proxy_url,
-        "routes": [{ "label": "proxy", "status": status, "detail": detail }],
-    });
-    let prev = laravel::cache::get::<String>(PAYMENT_PROXY_HEALTH_CACHE)
-        .await
-        .ok()
-        .flatten()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| v.get("state").and_then(Value::as_str).map(ToOwned::to_owned));
-    let _ = laravel::cache::put(PAYMENT_PROXY_HEALTH_CACHE, &report.to_string(), 24.hours()).await;
-    if prev.as_deref() != Some(state) {
-        let msg = payment_proxy_describe(&report);
-        let _ = crate::services::platform::notify_admins_telegram(&msg).await;
-    }
-    Ok(report)
-}
-
-pub fn payment_proxy_describe(report: &Value) -> String {
-    match report.get("state").and_then(Value::as_str).unwrap_or("down") {
-        "off" => "⚠️ پروکسی درگاه پرداخت خاموش است؛ درخواست‌های زیبال مستقیم ارسال می‌شوند.".into(),
-        "ok" => "✅ پروکسی درگاه پرداخت سالم است و به زیبال دسترسی دارد.".into(),
-        _ => "❌ پروکسی درگاه پرداخت قطع یا دچار خطاست؛ تا رفع مشکل پرداخت زیبال متوقف می‌ماند.".into(),
-    }
-}
-
-pub async fn check_pending_payments() -> laravel::Result<Value> {
-    let now = laravel::now().timestamp().as_second();
-    let tracks = PaymentTrack::query()
-        .filter(PaymentTrack::status.eq("pending") & PaymentTrack::is_used.eq(false))
-        .order_by(PaymentTrack::id.asc())
-        .limit(100)
-        .get()
-        .await?;
-    let payments = Payment::query().filter(Payment::enable.eq(true)).get().await?;
-    let zibal = payments
-        .into_iter()
-        .find(|p| p.payment.eq_ignore_ascii_case("zibal") || p.payment.eq_ignore_ascii_case("zibalpayment"));
-    let Some(payment) = zibal else {
-        return Ok(json!({ "checked": 0, "settled": 0, "expired": 0 }));
-    };
-    let cfg: Value = serde_json::from_str(&payment.config_json).unwrap_or_else(|_| json!({}));
-    let merchant = cfg
-        .get("zibal_merchant")
-        .or_else(|| cfg.get("merchant"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let inquiry_url = cfg
-        .get("zibal_inquiry_endpoint")
-        .and_then(Value::as_str)
-        .unwrap_or("https://gateway.zibal.ir/v1/inquiry");
-    if merchant.trim().is_empty() {
-        return Ok(json!({ "checked": 0, "settled": 0, "expired": 0 }));
-    }
-
-    let mut checked = 0usize;
-    let mut settled = 0usize;
-    let mut expired = 0usize;
-    for mut tr in tracks {
-        if tr.inquiry_fails >= 10 || now - tr.created_at.as_second() > 7 * 86400 {
-            update!(tr {
-                status: "expired",
-                last_checked_at: Some(now)
-            })
-            .await?;
-            expired += 1;
-            continue;
-        }
-        checked += 1;
-        let res = zibal_post(
-            "inquiry",
-            inquiry_url,
-            json!({
-                "merchant": merchant,
-                "trackId": tr.track_id.parse::<i64>().unwrap_or(0),
-            }),
-        )
-        .await;
-        match res {
-            Ok(body) => {
-                let status_code = body.get("status").and_then(Value::as_i64).unwrap_or(0);
-                // Zibal status 1 = paid & verified, 2 = paid awaiting verify
-                if matches!(status_code, 1 | 2) {
-                    if verify_zibal_callback(&payment.uuid, &tr.track_id, Some(&tr.trade_no))
-                        .await
-                        .unwrap_or(false)
-                    {
-                        settled += 1;
-                    }
-                } else {
-                    let fails = tr.inquiry_fails + 1;
-                    update!(tr {
-                        inquiry_fails: fails,
-                        last_checked_at: Some(now),
-                    })
-                    .await?;
-                }
-            }
-            Err(_) => {
-                let fails = tr.inquiry_fails + 1;
-                update!(tr {
-                    inquiry_fails: fails,
-                    last_checked_at: Some(now),
-                })
-                .await?;
-            }
-        }
-    }
-    Ok(json!({ "checked": checked, "settled": settled, "expired": expired }))
-}
-
-pub async fn local_payment_health() -> laravel::Result<Value> {
-    let now = laravel::now().timestamp().as_second();
-    let cached_proxy = laravel::cache::get::<String>(PAYMENT_PROXY_HEALTH_CACHE)
-        .await
-        .ok()
-        .flatten()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .unwrap_or_else(|| json!({ "state": "unknown" }));
-    let gateways = Payment::query().filter(Payment::enable.eq(true)).get().await?;
-    let pending_rows = PaymentTrack::query()
-        .filter(PaymentTrack::status.eq("pending"))
-        .get()
-        .await?;
-    let pending_tracks = pending_rows.len();
-    let stale_tracks = pending_rows
-        .iter()
-        .filter(|t| now - t.created_at.as_second() > 1800)
-        .count();
-    let pending_cards = CardPayment::query()
-        .filter(CardPayment::status.eq("claimed"))
-        .get()
-        .await?
-        .len();
-    let proxy_state = cached_proxy.get("state").and_then(Value::as_str).unwrap_or("unknown");
-    let healthy = proxy_state != "down" && stale_tracks == 0;
-    Ok(json!({
-        "enabled_gateways": gateways.len(),
-        "proxy": cached_proxy,
-        "pending_tracks": pending_tracks,
-        "stale_tracks": stale_tracks,
-        "pending_cards": pending_cards,
-        "pending_card_claims": pending_cards,
-        "healthy": healthy,
-    }))
-}
-
-pub async fn payment_health_check() -> laravel::Result<Value> {
-    let now = laravel::now().timestamp().as_second();
-    let proxy = payment_proxy_check().await?;
-    let gateways = Payment::query().filter(Payment::enable.eq(true)).get().await?;
-    let pending_rows = PaymentTrack::query()
-        .filter(PaymentTrack::status.eq("pending"))
-        .get()
-        .await?;
-    let pending_tracks = pending_rows.len();
-    let stale_tracks = pending_rows
-        .iter()
-        .filter(|t| now - t.created_at.as_second() > 1800)
-        .count();
-    let pending_cards = CardPayment::query()
-        .filter(CardPayment::status.eq("claimed"))
-        .get()
-        .await?
-        .len();
-    let proxy_state = proxy.get("state").and_then(Value::as_str).unwrap_or("off");
-    let healthy = proxy_state != "down" && stale_tracks == 0;
-    Ok(json!({
-        "enabled_gateways": gateways.len(),
-        "proxy": proxy,
-        "pending_tracks": pending_tracks,
-        "stale_tracks": stale_tracks,
-        "pending_cards": pending_cards,
-        "pending_card_claims": pending_cards,
-        "healthy": healthy,
-    }))
 }
 
 // PHP's ResetTraffic uses Gregorian dates in config/app.php's timezone.
@@ -3183,57 +2657,6 @@ pub async fn loyalty_backfill(apply: bool, only_user: Option<u64>) -> laravel::R
         "eligible_orders": would_award,
         "awarded_orders": awarded,
         "total_points": total_points,
-    }))
-}
-
-/// Audit recent paid orders and card-to-card payment claims for common anomalies.
-pub async fn audit_payments(hours: i64) -> laravel::Result<Value> {
-    let window = hours.clamp(1, 24 * 90);
-    let now = laravel::now().timestamp().as_second();
-    let since = now - window * 3600;
-    let orders = Order::query().filter(Order::status.eq("paid")).get().await?;
-    let mut paid_checked = 0usize;
-    let mut anomalies = Vec::new();
-    for o in orders {
-        let Some(extra) = OrderExtra::first_where(OrderExtra::order_id.eq(o.id)).await? else {
-            anomalies.push(json!({ "kind": "missing_order_extra", "order_id": o.id }));
-            continue;
-        };
-        let ts = extra.paid_at.unwrap_or_else(|| o.updated_at.as_second());
-        if ts < since {
-            continue;
-        }
-        paid_checked += 1;
-        if o.amount < 0 {
-            anomalies.push(json!({ "kind": "negative_amount", "order_id": o.id, "trade_no": extra.trade_no }));
-        }
-        if o.amount > 0 && extra.balance_amount == 0 && extra.payment_id.is_none() && extra.callback_no.is_none() {
-            anomalies.push(json!({
-                "kind": "paid_without_settlement_ref",
-                "order_id": o.id,
-                "trade_no": extra.trade_no,
-                "amount": o.amount,
-            }));
-        }
-    }
-    let cards = CardPayment::query().get().await?;
-    let mut stale_cards = 0usize;
-    for cp in cards {
-        if cp.status == "pending" && cp.expires_at > 0 && cp.expires_at < now {
-            stale_cards += 1;
-            anomalies.push(json!({
-                "kind": "expired_pending_card_payment",
-                "card_payment_id": cp.id,
-                "trade_no": cp.trade_no,
-            }));
-        }
-    }
-    Ok(json!({
-        "hours": window,
-        "paid_checked": paid_checked,
-        "stale_card_payments": stale_cards,
-        "anomaly_count": anomalies.len(),
-        "anomalies": anomalies,
     }))
 }
 

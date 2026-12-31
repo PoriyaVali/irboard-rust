@@ -560,6 +560,16 @@ async fn telegram_sales_card_receipt_photo_and_admin_decisions(app: Application)
         sort: 1_i32,
     })
     .await?;
+    let card = create!(Payment {
+        uuid: "card-uuid-1",
+        payment: "Card2Card",
+        name: "کارت به کارت",
+        config_json: json!({ "card_number": "6037991122334455", "card_holder": "Irboard", "min_amount": "10,000" })
+            .to_string(),
+        enable: true,
+        sort: 2_i32,
+    })
+    .await?;
 
     let fake = client::fake()
         .with(
@@ -627,7 +637,8 @@ async fn telegram_sales_card_receipt_photo_and_admin_decisions(app: Application)
     .await?;
     assert_eq!(Order::find_or_fail(dep_ord.id).await?.status, "cancelled");
 
-    // 3. Plan order -> coupon (100k -> 50k) -> Zibal link -> Card-to-Card photo receipt!
+    // 3. Plan order -> the 25k of the wallet go towards it -> coupon (75k -> 25k) -> Zibal link ->
+    // Card-to-Card photo receipt!
     platform::handle_telegram_webhook(&cb_update(
         73001,
         "cb-ord",
@@ -642,12 +653,14 @@ async fn telegram_sales_card_receipt_photo_and_admin_decisions(app: Application)
         .unwrap();
     let extra = OrderExtra::first_where(OrderExtra::order_id.eq(ord.id)).await?.unwrap();
     let trade_no = extra.trade_no.clone();
+    assert_eq!((ord.amount, extra.balance_amount), (75_000, 25_000));
+    assert_eq!(billing::balance(buyer.id).await?, 0);
 
     // Apply coupon HALF50
     platform::handle_telegram_webhook(&cb_update(73001, "cb-cpn", 5, &format!("tg_coupon_{trade_no}"))).await?;
     let cpn_res = platform::handle_telegram_webhook(&msg_update(73001, "HALF50")).await?;
-    assert!(cpn_res["reply"].as_str().unwrap().contains("50000"));
-    assert_eq!(Order::find_or_fail(ord.id).await?.amount, 50_000);
+    assert!(cpn_res["reply"].as_str().unwrap().contains("50,000"));
+    assert_eq!(Order::find_or_fail(ord.id).await?.amount, 25_000);
 
     // Zibal link
     let zib =
@@ -709,7 +722,7 @@ async fn telegram_sales_card_receipt_photo_and_admin_decisions(app: Application)
 
     // Admin approves card_verify_full -> subscription activated + markup edited + user notified
     platform::handle_telegram_webhook(&cb_update(73000, "cb-ok", 601, &format!("card_verify_full_{}", cp.id))).await?;
-    assert_eq!(CardPayment::find_or_fail(cp.id).await?.status, "verified");
+    assert_eq!(CardPayment::find_or_fail(cp.id).await?.status, "verified_full");
     assert!(
         Subscription::first_where(Subscription::user_id.eq(buyer.id))
             .await?
@@ -724,9 +737,14 @@ async fn telegram_sales_card_receipt_photo_and_admin_decisions(app: Application)
 
     // 4. Web API card claim -> admin diff amount (excess) + reject flow
     let (ord2, extra2) = commerce::create_api_order(buyer.id, plan.id, "month_price", None, None, false, "web").await?;
+    app.post("/api/v1/user/order/checkout")
+        .header("Authorization", &buyer_jwt)
+        .json(json!({ "trade_no": extra2.trade_no, "method": card.id }))
+        .await
+        .assert_ok();
     app.post("/api/v1/user/card-payment/claim")
         .header("Authorization", &buyer_jwt)
-        .json(json!({ "trade_no": extra2.trade_no, "tracking_number": "DIFF-777" }))
+        .json(json!({ "trade_no": extra2.trade_no, "tracking_number": "777001" }))
         .await
         .assert_ok();
     let cp2 = CardPayment::first_where(CardPayment::trade_no.eq(&extra2.trade_no))
@@ -740,18 +758,23 @@ async fn telegram_sales_card_receipt_photo_and_admin_decisions(app: Application)
     ))
     .await?;
     let diff_res = platform::handle_telegram_webhook(&msg_update(73000, "۱۲۰,۰۰۰")).await?;
-    assert!(diff_res["reply"].as_str().unwrap().contains("120000"));
+    assert!(diff_res["reply"].as_str().unwrap().contains("120,000"));
     assert_eq!(CardPayment::find_or_fail(cp2.id).await?.paid_amount, Some(120_000));
     assert_eq!(Order::find_or_fail(ord2.id).await?.status, "paid");
-    // Initial 25,000 giftcard + 20,000 excess = 45,000
-    assert_eq!(billing::balance(buyer.id).await?, 45_000);
+    // What was over; the 25,000 of the gift card went into the first order.
+    assert_eq!(billing::balance(buyer.id).await?, 20_000);
 
     // Reject via card_confirm_reject_<id>_no_deposit
     let (_ord3, extra3) =
         commerce::create_api_order(buyer.id, plan.id, "month_price", None, None, false, "web").await?;
+    app.post("/api/v1/user/order/checkout")
+        .header("Authorization", &buyer_jwt)
+        .json(json!({ "trade_no": extra3.trade_no, "method": card.id }))
+        .await
+        .assert_ok();
     app.post("/api/v1/user/card-payment/claim")
         .header("Authorization", &buyer_jwt)
-        .json(json!({ "trade_no": extra3.trade_no, "tracking_number": "REJ-888" }))
+        .json(json!({ "trade_no": extra3.trade_no, "tracking_number": "888001" }))
         .await
         .assert_ok();
     let cp3 = CardPayment::first_where(CardPayment::trade_no.eq(&extra3.trade_no))

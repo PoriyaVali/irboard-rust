@@ -8,10 +8,15 @@ pub fn routes(route: &mut Router) {
     route.get("/music/t/{file}", api_guest::music_stream_redirect);
     route.get("/music/{*path}", api_guest::music_static_file);
     route.get("/monitor/api/stats", api_guest::monitor_stats);
-    route.get("/payment/notify/{method}/{uuid}", api_guest::payment_notify);
-    route
-        .post("/payment/notify/{method}/{uuid}", api_guest::payment_notify)
-        .without_middleware::<laravel::http::middleware::PreventRequestForgery>();
+    for path in [
+        "/payment/notify/{method}/{trade_no}",
+        "/payment/notify/{method}/{uuid}/{trade_no}",
+    ] {
+        route.get(path, api_guest::payment_return);
+        route
+            .post(path, api_guest::payment_return)
+            .without_middleware::<laravel::http::middleware::PreventRequestForgery>();
+    }
 
     // Umi User & Admin entrypoints (falls back to React Inertia when `X-Inertia` or `frontend_theme=irboard`)
     route.get("/", umi::user_entry);
@@ -134,7 +139,7 @@ pub fn routes(route: &mut Router) {
             web_pages::admin_card_verify_different,
         );
         route.post("/admin/cards/{id}/reject", web_pages::admin_card_reject_web);
-        route.post("/admin/payments", web_pages::admin_payment_create);
+        route.post("/admin/payments", web_pages::admin_payment_save);
         route.post("/admin/payments/{id}/toggle", web_pages::admin_payment_toggle);
         route.post("/admin/payments/{id}/drop", web_pages::admin_payment_drop);
         route.post("/admin/payments/proxy-check", web_pages::admin_payment_proxy_check);

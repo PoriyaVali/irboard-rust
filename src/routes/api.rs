@@ -52,8 +52,13 @@ pub fn routes(route: &mut Router) {
     route.get("/v1/guest/exchange-rate", api_guest::exchange_rate);
     route.post("/v1/guest/telegram/webhook", api_guest::telegram_webhook);
     route.get("/v1/guest/telegram/auth", api_guest::telegram_sso_auth);
-    route.get("/v1/guest/payment/notify/{method}/{uuid}", api_guest::payment_notify);
-    route.post("/v1/guest/payment/notify/{method}/{uuid}", api_guest::payment_notify);
+    for path in [
+        "/v1/guest/payment/notify/{method}/{trade_no}",
+        "/v1/guest/payment/notify/{method}/{uuid}/{trade_no}",
+    ] {
+        route.get(path, api_guest::payment_return);
+        route.post(path, api_guest::payment_return);
+    }
 
     // Passport Auth APIs
     route.post("/v1/passport/auth/register", api_guest::passport_register);

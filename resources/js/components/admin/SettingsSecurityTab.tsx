@@ -187,31 +187,11 @@ export function SettingsSecurityTab({
                 </section>
 
                 <section className="box">
-                    <h2>کارت‌به‌کارت و پروکسی پرداخت</h2>
+                    <h2>پروکسی پرداخت</h2>
                     <Form action={`${basePath}/settings/bulk`} method="post">
                         {({ processing }) => (
                             <>
-                                <label>
-                                    وضعیت کارت‌به‌کارت
-                                    <select
-                                        name="card_to_card_enable"
-                                        defaultValue={flagVal(config, 'card_to_card_enable')}
-                                    >
-                                        <option value="0">غیرفعال</option>
-                                        <option value="1">فعال</option>
-                                    </select>
-                                </label>
-                                <label>
-                                    شماره کارت / نام صاحب کارت
-                                    <div className="flex gap-2">
-                                        <input
-                                            name="card_number"
-                                            dir="ltr"
-                                            defaultValue={strVal(config, 'card_number')}
-                                        />
-                                        <input name="card_holder" defaultValue={strVal(config, 'card_holder')} />
-                                    </div>
-                                </label>
+                                <p>شماره کارت و درگاه‌ها در بخش «مالی، سفارش و کارت» تنظیم می‌شوند.</p>
                                 <label>
                                     پروکسی پرداخت / آدرس
                                     <div className="flex gap-2">

@@ -1,5 +1,5 @@
 use app::{
-    models::{Administrator, CardPayment, OrderExtra, Plan, Posting, Subscription, User},
+    models::{Administrator, CardPayment, OrderExtra, Payment, Plan, Posting, Subscription, User},
     services::{auth_api, billing, commerce, settings},
 };
 use axum::http::HeaderMap;
@@ -216,7 +216,7 @@ async fn custom_plan_gift_reserved_coupons_giftcards_invites_and_loyalty(app: Ap
 }
 
 #[laravel::test]
-async fn zibal_gateway_late_refund_and_card_to_card_flows(app: Application) -> laravel::Result<()> {
+async fn zibal_late_payment_and_card_to_card_flows(app: Application) -> laravel::Result<()> {
     let admin = User::factory().create().await?;
     create!(Administrator { user_id: admin.id }).await?;
     let user = User::factory().create().await?;
@@ -252,17 +252,37 @@ async fn zibal_gateway_late_refund_and_card_to_card_flows(app: Application) -> l
     let methods = methods_val["data"].as_array().unwrap();
     let zibal_id = methods[0]["id"].as_u64().unwrap();
     let zibal_uuid = methods[0]["uuid"].as_str().unwrap().to_owned();
+    app.post("/api/v1/admin/payment/save")
+        .header("Authorization", &admin_jwt)
+        .json(json!({
+            "name": "Card",
+            "payment": "Card2Card",
+            "config": { "card_number": "6037991122334455", "card_holder": "Irboard" },
+            "enable": true,
+        }))
+        .await
+        .assert_ok();
+    let card_id = Payment::first_where(Payment::payment.eq("Card2Card"))
+        .await?
+        .unwrap()
+        .id;
 
-    // Fake Zibal HTTP endpoints offline
+    // Fake Zibal HTTP endpoints offline: a new link for each checkout
     let _http = client::fake()
         .with(
             "gateway.zibal.ir/v1/request",
-            json!({ "result": 100, "trackId": 777123 }),
+            client::sequence()
+                .push(json!({ "result": 100, "trackId": 777123 }))
+                .push(json!({ "result": 100, "trackId": 777124 })),
         )
-        .with(
-            "gateway.zibal.ir/v1/verify",
-            json!({ "result": 100, "amount": 1_500_000, "refNumber": "REF-991" }),
-        );
+        .with("gateway.zibal.ir/v1/verify", |sent: &client::Request| {
+            let amount = if sent.data()["trackId"] == 777123 {
+                1_500_000
+            } else {
+                1_400_000
+            };
+            client::response().json(json!({ "result": 100, "amount": amount, "refNumber": "REF-991" }))
+        });
 
     // 1. Zibal normal checkout & callback
     let o1 = app
@@ -291,7 +311,14 @@ async fn zibal_gateway_late_refund_and_card_to_card_flows(app: Application) -> l
             .is_some()
     );
 
-    // 2. Late Zibal callback after user cancelled order -> auto wallet refund!
+    // 2. A payment that arrives after the customer cancelled: the order had taken 10,000 from the
+    // wallet and gave it back, so the payment goes to the wallet as well.
+    create!(Posting {
+        user_id: user.id,
+        amount: 10_000_i64,
+        reference: "seed-late",
+    })
+    .await?;
     let o2 = app
         .post("/api/v1/user/order/save")
         .header("Authorization", &user_jwt)
@@ -299,21 +326,28 @@ async fn zibal_gateway_late_refund_and_card_to_card_flows(app: Application) -> l
         .await;
     o2.assert_ok();
     let trade2 = o2.json()["data"].as_str().unwrap().to_owned();
+    app.post("/api/v1/user/order/checkout")
+        .header("Authorization", &user_jwt)
+        .json(json!({ "trade_no": trade2, "method": zibal_id }))
+        .await
+        .assert_ok();
     app.post("/api/v1/user/order/cancel")
         .header("Authorization", &user_jwt)
         .json(json!({ "trade_no": trade2 }))
         .await
         .assert_ok();
-    app.get(format!(
-        "/api/v1/guest/payment/notify/Zibal/{zibal_uuid}?trackId=777123&orderId={trade2}&success=1"
-    ))
-    .await
-    .assert_ok();
-    assert_eq!(billing::balance(user.id).await?, 150_000);
+    assert_eq!(billing::balance(user.id).await?, 10_000);
+    // The first order's receipt pays for nothing else; the order's own does, once.
+    for (track_id, balance) in [(777123, 10_000), (777124, 150_000), (777124, 150_000)] {
+        app.get(format!(
+            "/api/v1/guest/payment/notify/Zibal/{zibal_uuid}?trackId={track_id}&orderId={trade2}&success=1"
+        ))
+        .await
+        .assert_ok();
+        assert_eq!(billing::balance(user.id).await?, balance, "{track_id}");
+    }
 
     // 3. Card-to-Card: claim -> verify-different (overpaid -> surplus credited to wallet!)
-    settings::set("card_payment_number", "6037991122334455").await?;
-    settings::set("card_payment_holder", "Irboard").await?;
     let o3 = app
         .post("/api/v1/user/order/save")
         .header("Authorization", &user_jwt)
@@ -321,6 +355,11 @@ async fn zibal_gateway_late_refund_and_card_to_card_flows(app: Application) -> l
         .await;
     o3.assert_ok();
     let trade3 = o3.json()["data"].as_str().unwrap().to_owned();
+    app.post("/api/v1/user/order/checkout")
+        .header("Authorization", &user_jwt)
+        .json(json!({ "trade_no": trade3, "method": card_id }))
+        .await
+        .assert_ok();
     app.get(format!("/api/v1/user/card-payment/info?trade_no={trade3}"))
         .header("Authorization", &user_jwt)
         .await
@@ -331,7 +370,7 @@ async fn zibal_gateway_late_refund_and_card_to_card_flows(app: Application) -> l
         .json(json!({
             "trade_no": trade3,
             "claimed_amount": 170_000,
-            "reference_code": "RRN-554433",
+            "reference_code": "۵۵۴۴۳۳",
             "card_last4": "4321",
         }))
         .await
@@ -339,6 +378,7 @@ async fn zibal_gateway_late_refund_and_card_to_card_flows(app: Application) -> l
     let cp = CardPayment::first_where(CardPayment::trade_no.eq(&trade3))
         .await?
         .unwrap();
+    assert_eq!(cp.tracking_number.as_deref(), Some("554433"));
 
     // Admin verifies actual amount 170,000 vs expected 150,000 -> +20,000 added to user's wallet!
     app.post("/api/v1/admin/card-payment/verify-different")

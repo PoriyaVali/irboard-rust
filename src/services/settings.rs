@@ -54,8 +54,8 @@ pub async fn set(key: &str, value: impl Into<String>) -> laravel::Result<()> {
         key,
         "mirror_secret" | "payment_proxy_secret" | "payment_proxy_url" | "payment_proxy_enable"
     ) {
-        let _ = cache::forget(crate::services::commerce::PAYMENT_PROXY_KEY_CACHE).await;
-        let _ = cache::forget(crate::services::commerce::PAYMENT_PROXY_HEALTH_CACHE).await;
+        let _ = cache::forget(crate::services::payments::proxy::KEY_CACHE).await;
+        let _ = cache::forget(crate::services::payments::proxy::HEALTH_CACHE).await;
     }
     Ok(())
 }

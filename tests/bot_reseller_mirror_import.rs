@@ -1,5 +1,5 @@
 use app::{
-    models::{Administrator, CardPayment, Plan, Posting, Subscription, Ticket, User, UserProfile},
+    models::{Administrator, CardPayment, Payment, Plan, Posting, Subscription, Ticket, User, UserProfile},
     services::{auth_api, billing, platform, settings},
 };
 use axum::http::HeaderMap;
@@ -114,6 +114,15 @@ async fn telegram_bot_reseller_mirror_and_legacy_php_import(app: Application) ->
         enabled: true,
     })
     .await?;
+    let card = create!(Payment {
+        uuid: "card-method",
+        payment: "Card2Card",
+        name: "کارت به کارت",
+        config_json: r#"{"card_number":"6037991122334455","card_holder":"Irboard"}"#,
+        enable: true,
+        sort: 0_i32,
+    })
+    .await?;
     let ord = app
         .post("/api/v1/user/order/save")
         .header("Authorization", &user_jwt)
@@ -121,9 +130,14 @@ async fn telegram_bot_reseller_mirror_and_legacy_php_import(app: Application) ->
         .await;
     ord.assert_ok();
     let trade_no = ord.json()["data"].as_str().unwrap().to_owned();
+    app.post("/api/v1/user/order/checkout")
+        .header("Authorization", &user_jwt)
+        .json(json!({ "trade_no": trade_no, "method": card.id }))
+        .await
+        .assert_ok();
     app.post("/api/v1/user/card-payment/claim")
         .header("Authorization", &user_jwt)
-        .json(json!({ "trade_no": trade_no, "claimed_amount": 100_000, "reference_code": "TG-999" }))
+        .json(json!({ "trade_no": trade_no, "claimed_amount": 100_000, "reference_code": "999888" }))
         .await
         .assert_ok();
     let cp = CardPayment::first_where(CardPayment::trade_no.eq(&trade_no))
@@ -142,7 +156,7 @@ async fn telegram_bot_reseller_mirror_and_legacy_php_import(app: Application) ->
         }))
         .await
         .assert_ok();
-    assert_eq!(CardPayment::find_or_fail(cp.id).await?.status, "verified");
+    assert_eq!(CardPayment::find_or_fail(cp.id).await?.status, "verified_full");
 
     // 2. Reseller / Staff workflow with 20% discount
     let mut staff_prof = auth_api::ensure_profile(staff.id).await?;

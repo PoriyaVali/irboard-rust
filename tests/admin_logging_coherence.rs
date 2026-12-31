@@ -4,7 +4,7 @@ use app::{
         MusicSectionTrack, MusicTrack, Node, NodeExtra, Order, OrderExtra, Payment, Plan, Posting, ServerGroup, Ticket,
         TicketMessage, TunnelMap, User, UserProfile,
     },
-    services::{auth_api, commerce, content, logging, platform, protocols, settings},
+    services::{auth_api, commerce, content, logging, payments::cards, platform, protocols, settings},
 };
 use axum::http::HeaderMap;
 use laravel::{hash, model::create, testing::prelude::*};
@@ -506,8 +506,8 @@ async fn cascade_deletes_and_card_verify_different_tx(app: Application) -> larav
         expires_at: now + 3600,
     })
     .await?;
-    commerce::card_verify_different(admin.id, cp.id, 120_000_i64).await?;
-    assert_eq!(CardPayment::find(cp.id).await?.unwrap().status, "verified");
+    cards::verify_amount(admin.id, cp.id, 120_000_i64).await?;
+    assert_eq!(CardPayment::find(cp.id).await?.unwrap().status, "verified_excess");
     assert_eq!(Order::find(order.id).await?.unwrap().status, "paid");
     let postings = Posting::query().filter(Posting::user_id.eq(buyer.id)).get().await?;
     let bal: i64 = postings.iter().map(|p| p.amount).sum();

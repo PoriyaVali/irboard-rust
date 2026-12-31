@@ -155,6 +155,7 @@ export default function Admin(props: AdminProps) {
                     cardPayments={props.card_payments}
                     cardStats={props.card_stats}
                     payments={props.payments}
+                    paymentForms={props.payment_forms}
                     paymentHealth={props.payment_health}
                     paymentProxy={props.payment_proxy}
                     coupons={props.coupons}

@@ -1,10 +1,14 @@
 use crate::models::{
-    AccessKey, Administrator, AppBanner, AppCatalogItem, BotChannel, BotText, CardPayment, Coupon, CouponUsage,
-    DailyStat, Giftcard, InviteCode, KnowledgeArticle, MirrorExport, MusicSection, MusicTrack, MusicUpload, Node,
-    Notice, Order, OrderExtra, Payment, Plan, PlanExtra, Posting, Product, ResellerLog, ServerGroup, ServerRoute,
-    StatServer, Subscription, TelegramBotState, TelegramLinkCode, Ticket, TicketMessage, TrafficLog, User, UserProfile,
+    AccessKey, Administrator, AppBanner, AppCatalogItem, BotChannel, BotText, CardPayment, Coupon, DailyStat, Giftcard,
+    InviteCode, KnowledgeArticle, MirrorExport, MusicSection, MusicTrack, MusicUpload, Node, Notice, Order, OrderExtra,
+    Payment, Plan, PlanExtra, Posting, Product, ResellerLog, ServerGroup, ServerRoute, StatServer, Subscription,
+    TelegramBotState, TelegramLinkCode, Ticket, TicketMessage, TrafficLog, User, UserProfile,
 };
-use crate::services::{access, auth_api, billing, commerce, protocols, settings};
+use crate::services::{
+    access, auth_api, billing, commerce,
+    payments::{self, bot},
+    protocols, settings,
+};
 use base64::prelude::{BASE64_STANDARD, BASE64_URL_SAFE_NO_PAD, Engine as _};
 use laravel::{
     db, hash,
@@ -53,7 +57,10 @@ fn telegram_resp_ok(resp: &client::Response) -> Option<Value> {
     Some(body)
 }
 
-async fn admin_telegram_targets(respect_notify_switch: bool, card_gateway_fallback: bool) -> laravel::Result<Vec<i64>> {
+pub(crate) async fn admin_telegram_targets(
+    respect_notify_switch: bool,
+    card_gateway_fallback: bool,
+) -> laravel::Result<Vec<i64>> {
     if respect_notify_switch && !settings::get_bool("notify_all_admins", false).await? {
         if card_gateway_fallback {
             let payments = Payment::query().filter(Payment::enable.eq(true)).get().await?;
@@ -303,6 +310,22 @@ pub async fn edit_telegram_message_text(
     Ok(resp.ok().and_then(|r| telegram_resp_ok(&r)).is_some())
 }
 
+/// Replace the caption of a photo that was sent, and take its buttons away.
+pub(crate) async fn edit_telegram_message_caption(
+    chat_id: i64,
+    message_id: i64,
+    caption: &str,
+) -> laravel::Result<bool> {
+    let Some(token) = telegram_token().await?.filter(|_| message_id > 0) else {
+        return Ok(false);
+    };
+    let resp = client::post(format!("https://api.telegram.org/bot{token}/editMessageCaption"))
+        .json(json!({ "chat_id": chat_id, "message_id": message_id, "caption": caption }))
+        .accept_json()
+        .await;
+    Ok(resp.ok().and_then(|r| telegram_resp_ok(&r)).is_some())
+}
+
 /// Resolve a Telegram `file_id` via `getFile` and download up to 5 MiB of file bytes.
 pub async fn fetch_telegram_file_bytes(file_id: &str) -> laravel::Result<Option<Vec<u8>>> {
     let fid = file_id.trim();
@@ -444,184 +467,6 @@ pub async fn setup_telegram_webhook(token: &str) -> laravel::Result<Value> {
     }))
 }
 
-fn card_decision_keyboard(card_payment_id: u64) -> Value {
-    json!({
-        "inline_keyboard": [
-            [
-                { "text": "✅ تأیید کامل", "callback_data": format!("card_verify_full_{card_payment_id}") },
-                { "text": "💰 مبلغ متفاوت", "callback_data": format!("card_verify_diff_{card_payment_id}") }
-            ],
-            [
-                { "text": "❌ رد کردن", "callback_data": format!("card_reject_{card_payment_id}") }
-            ]
-        ]
-    })
-}
-
-/// Notify admin Telegram chats about a claimed card-to-card payment with inline decision buttons.
-pub async fn notify_admins_card_claim(cp: &CardPayment) -> laravel::Result<bool> {
-    let targets = admin_telegram_targets(true, true).await?;
-    if targets.is_empty() {
-        return Ok(false);
-    }
-    let user_email = User::find(cp.user_id)
-        .await?
-        .map(|u| u.email)
-        .unwrap_or_else(|| "نامشخص".to_owned());
-    let currency = tg_currency().await;
-    let tracking = cp
-        .tracking_number
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("— (در تصویر رسید)");
-    let warning = if cp.duplicate_warning {
-        "\n⚠️ هشدار: واریز مشابه در ۱۰ دقیقه اخیر ثبت شده است!"
-    } else {
-        ""
-    };
-    let receipt_note = if cp.receipt_file_id.is_some() || cp.receipt_path.is_some() {
-        "\n🧾 تصویر رسید: پیوست شد"
-    } else {
-        ""
-    };
-    let text = format!(
-        "💳 درخواست تأیید پرداخت کارت‌به‌کارت #{}\nسفارش: {}\nکاربر: {} (#{})\nمبلغ: {} {currency}\nکد پیگیری: {tracking}{receipt_note}{warning}",
-        cp.id, cp.trade_no, user_email, cp.user_id, cp.expected_amount
-    );
-    let kb = card_decision_keyboard(cp.id);
-    let stored_receipt = if let Some(ref rp) = cp.receipt_path {
-        storage::get(rp).await.ok().map(|b| b.as_ref().to_vec())
-    } else {
-        None
-    };
-
-    let mut first_msg: Option<i64> = None;
-    let mut first_chat: Option<String> = None;
-    for cid in targets {
-        let msg_id = if let Some(fid) = cp.receipt_file_id.as_deref().filter(|s| !s.is_empty()) {
-            send_telegram_photo_by_id(cid, fid, &text, Some(kb.clone()))
-                .await
-                .unwrap_or(None)
-        } else {
-            let sent_id = send_telegram_message_ex(cid, &text, Some(kb.clone()))
-                .await
-                .unwrap_or(None);
-            if sent_id.is_some()
-                && let Some(ref bytes) = stored_receipt
-            {
-                let caption = format!("🧾 رسید سفارش {}", cp.trade_no);
-                let _ = send_telegram_photo_bytes(cid, "receipt.jpg", bytes.clone(), &caption, sent_id).await;
-            }
-            sent_id
-        };
-        if let Some(mid) = msg_id
-            && first_msg.is_none()
-        {
-            first_msg = Some(mid);
-            first_chat = Some(cid.to_string());
-        }
-    }
-    if let (Some(mid), Some(cid)) = (first_msg, first_chat)
-        && let Some(mut row) = CardPayment::find(cp.id).await?
-    {
-        update!(row {
-            telegram_message_id: Some(mid),
-            telegram_chat_id: Some(cid),
-        })
-        .await?;
-    }
-    Ok(first_msg.is_some())
-}
-
-/// Forward a late-uploaded card-to-card receipt photo to admin Telegram chats.
-pub async fn notify_admins_card_receipt_attached(cp: &CardPayment) -> laravel::Result<bool> {
-    let targets = admin_telegram_targets(true, true).await?;
-    if targets.is_empty() {
-        return Ok(false);
-    }
-    let Some(ref rp) = cp.receipt_path else {
-        return Ok(false);
-    };
-    let Ok(raw) = storage::get(rp).await else {
-        return Ok(false);
-    };
-    let bytes = raw.as_ref().to_vec();
-    let caption = format!("🧾 رسید سفارش {}", cp.trade_no);
-    let mut sent = false;
-    for cid in targets {
-        let reply_to = if cp.telegram_chat_id.as_deref() == Some(cid.to_string().as_str()) {
-            cp.telegram_message_id
-        } else {
-            None
-        };
-        if send_telegram_photo_bytes(cid, "receipt.jpg", bytes.clone(), &caption, reply_to)
-            .await
-            .unwrap_or(None)
-            .is_some()
-        {
-            sent = true;
-        }
-    }
-    Ok(sent)
-}
-
-/// Update original admin Telegram buttons and notify the buyer when a card-to-card payment is decided.
-pub async fn notify_user_card_decision(cp: &CardPayment, kind: &str, detail: Option<&str>) -> laravel::Result<bool> {
-    let (btn_label, user_msg) = match kind {
-        "verified" => (
-            "✅ تأیید شد".to_owned(),
-            format!(
-                "✅ پرداخت کارت‌به‌کارت سفارش {} تأیید شد و اشتراک شما فعال گردید.",
-                cp.trade_no
-            ),
-        ),
-        "partial" => {
-            let actual = detail.unwrap_or("0");
-            (
-                format!("💰 واریز ناقص ({actual})"),
-                format!(
-                    "💰 واریز سفارش {} کمتر از مبلغ سفارش بود. مبلغ {actual} به کیف پول شما اضافه شد.",
-                    cp.trade_no
-                ),
-            )
-        }
-        "excess" => {
-            let actual = detail.unwrap_or("0");
-            (
-                "✅ تأیید + مابقی به کیف پول".to_owned(),
-                format!(
-                    "✅ پرداخت سفارش {} تأیید شد. مبلغ واقعی {actual} ثبت و مازاد به کیف پول شما اضافه شد.",
-                    cp.trade_no
-                ),
-            )
-        }
-        _ => {
-            let reason = detail.unwrap_or("رد شده");
-            (
-                format!("❌ رد شد: {reason}"),
-                format!("❌ پرداخت کارت‌به‌کارت سفارش {} رد شد.\nدلیل: {reason}", cp.trade_no),
-            )
-        }
-    };
-    if let (Some(chat_s), Some(mid)) = (cp.telegram_chat_id.as_deref(), cp.telegram_message_id)
-        && let Ok(chat_id) = chat_s.parse::<i64>()
-        && mid > 0
-    {
-        let _ = edit_telegram_message_reply_markup(
-            chat_id,
-            mid,
-            json!({ "inline_keyboard": [[{ "text": btn_label, "callback_data": "card_done" }]] }),
-        )
-        .await;
-    }
-    if let Some(prof) = UserProfile::first_where(UserProfile::user_id.eq(cp.user_id)).await?
-        && let Some(tg_id) = prof.telegram_id
-    {
-        return send_telegram_message(tg_id, &user_msg, None).await;
-    }
-    Ok(false)
-}
-
 /// Notify admin Telegram chats about a new support ticket or user reply, honoring `notify_all_admins`.
 pub async fn notify_admins_ticket(
     ticket: &Ticket,
@@ -633,8 +478,7 @@ pub async fn notify_admins_ticket(
         .await?
         .map(|u| u.email)
         .unwrap_or_else(|| format!("#{user_id}"));
-    let bal = billing::balance(user_id).await.unwrap_or(0);
-    let currency = tg_currency().await;
+    let bal = tg_money(billing::balance(user_id).await.unwrap_or(0)).await;
     let sub_line = match Subscription::first_where(Subscription::user_id.eq(user_id)).await? {
         Some(sub) => {
             let used = sub.used_bytes as f64 / protocols::BYTES_PER_GB as f64;
@@ -649,7 +493,7 @@ pub async fn notify_admins_ticket(
         format!("📮 تیکت جدید #{}", ticket.id)
     };
     let text = format!(
-        "{title}\nکاربر: {user_email}\nاشتراک: {sub_line}\nموجودی: {bal} {currency}\nموضوع: {}\n\n{message}\n\n(برای پاسخ، روی همین پیام ریپلای کنید)",
+        "{title}\nکاربر: {user_email}\nاشتراک: {sub_line}\nموجودی: {bal}\nموضوع: {}\n\n{message}\n\n(برای پاسخ، روی همین پیام ریپلای کنید)",
         ticket.subject
     );
     notify_admins_telegram_by_switch(&text).await
@@ -686,7 +530,7 @@ pub async fn verify_telegram_webhook_token(provided: Option<&str>) -> laravel::R
         || auth_api::constant_time_eq(token.as_bytes(), sha.as_bytes()))
 }
 
-async fn ensure_bot_state(telegram_id: i64, user_id: Option<u64>) -> laravel::Result<TelegramBotState> {
+pub(crate) async fn ensure_bot_state(telegram_id: i64, user_id: Option<u64>) -> laravel::Result<TelegramBotState> {
     if let Some(mut st) = TelegramBotState::first_where(TelegramBotState::telegram_id.eq(telegram_id)).await? {
         if let Some(uid) = user_id
             && st.user_id != Some(uid as i64)
@@ -846,18 +690,26 @@ async fn telegram_plans_menu() -> laravel::Result<(String, Option<Value>)> {
         .order_by(Plan::price.asc())
         .get()
         .await?;
-    if plans.is_empty() {
-        return Ok(("فعلاً پلن فعالی ثبت نشده است.".into(), None));
-    }
-    let currency = tg_currency().await;
     let mut lines = vec!["پلن‌های فعال اشتراک (برای خرید روی پلن بزنید):".to_owned()];
     let mut rows = Vec::new();
     for p in plans {
-        lines.push(format!("• {} — {} GiB — {} {currency}", p.name, p.quota_gib, p.price));
+        let extra = PlanExtra::first_where(PlanExtra::plan_id.eq(p.id)).await?;
+        if !commerce::visible_to(&p, extra.as_ref(), None) {
+            continue;
+        }
+        lines.push(format!(
+            "• {} — {} GiB — {}",
+            p.name,
+            p.quota_gib,
+            tg_money(p.price).await
+        ));
         rows.push(json!([{
             "text": format!("خرید {} ({} GiB)", p.name, p.quota_gib),
             "callback_data": format!("tg_plan_{}", p.id)
         }]));
+    }
+    if rows.is_empty() {
+        return Ok(("فعلاً پلن فعالی ثبت نشده است.".into(), None));
     }
     Ok((lines.join("\n"), Some(json!({ "inline_keyboard": rows }))))
 }
@@ -868,31 +720,30 @@ async fn tg_currency() -> String {
         .unwrap_or_else(|_| "تومان".to_owned())
 }
 
+/// An amount as the bot shows it: `50,000 تومان`.
+pub(crate) async fn tg_money(amount: i64) -> String {
+    format!("{} {}", payments::money(amount), tg_currency().await)
+}
+
 async fn telegram_plan_periods(plan_id: u64) -> laravel::Result<(String, Option<Value>)> {
     let Some(plan) = Plan::find(plan_id).await? else {
         return Ok(("پلن یافت نشد.".into(), None));
     };
-    let currency = tg_currency().await;
-    let pe = PlanExtra::first_where(PlanExtra::plan_id.eq(plan.id)).await?;
+    let extra = PlanExtra::first_where(PlanExtra::plan_id.eq(plan.id)).await?;
     let mut rows = Vec::new();
-    let periods: Vec<(&str, &str, Option<i64>)> = vec![
-        (
-            "month_price",
-            "ماهانه",
-            pe.as_ref().and_then(|e| e.month_price).or(Some(plan.price)),
-        ),
-        ("quarter_price", "سه‌ماهه", pe.as_ref().and_then(|e| e.quarter_price)),
-        ("half_year_price", "شش‌ماهه", pe.as_ref().and_then(|e| e.half_year_price)),
-        ("year_price", "سالانه", pe.as_ref().and_then(|e| e.year_price)),
-        ("onetime_price", "یک‌بارمصرف", pe.as_ref().and_then(|e| e.onetime_price)),
-    ];
-    for (key, label, price) in periods {
-        if let Some(val) = price
-            && val >= 0
-        {
+    for (period, label) in [
+        ("month_price", "ماهانه"),
+        ("quarter_price", "سه‌ماهه"),
+        ("half_year_price", "شش‌ماهه"),
+        ("year_price", "سالانه"),
+        ("two_year_price", "دوساله"),
+        ("three_year_price", "سه‌ساله"),
+        ("onetime_price", "حجمی (بدون انقضا)"),
+    ] {
+        if let Some(price) = commerce::plan_period_price(&plan, extra.as_ref(), period).filter(|price| *price >= 0) {
             rows.push(json!([{
-                "text": format!("{label} — {val} {currency}"),
-                "callback_data": format!("tg_order_{}_{}", plan.id, key)
+                "text": format!("{label} — {}", tg_money(price).await),
+                "callback_data": format!("tg_order_{}_{period}", plan.id)
             }]));
         }
     }
@@ -905,7 +756,7 @@ async fn telegram_plan_periods(plan_id: u64) -> laravel::Result<(String, Option<
     ))
 }
 
-fn parse_tg_amount(raw: &str) -> Option<i64> {
+pub(crate) fn parse_tg_amount(raw: &str) -> Option<i64> {
     let mut digits = String::new();
     for ch in raw.chars() {
         match ch {
@@ -917,19 +768,6 @@ fn parse_tg_amount(raw: &str) -> Option<i64> {
         }
     }
     digits.parse::<i64>().ok().filter(|&v| v > 0)
-}
-
-fn telegram_checkout_keyboard(trade_no: &str) -> Value {
-    json!({
-        "inline_keyboard": [
-            [{ "text": "💳 پرداخت آنلاین (زیبال)", "callback_data": format!("tg_pay_zibal_{trade_no}") }],
-            [{ "text": "🏦 پرداخت کارت‌به‌کارت", "callback_data": format!("tg_pay_card_{trade_no}") }],
-            [
-                { "text": "🏷 کد تخفیف", "callback_data": format!("tg_coupon_{trade_no}") },
-                { "text": "❌ لغو سفارش", "callback_data": format!("tg_order_cancel_{trade_no}") }
-            ]
-        ]
-    })
 }
 
 async fn telegram_main_menu(from_id: i64) -> laravel::Result<(String, Option<Value>)> {
@@ -1042,55 +880,19 @@ async fn telegram_help_platform(
     Ok((text, Some(json!({ "inline_keyboard": rows }))))
 }
 
-async fn telegram_orders_menu(from_id: i64) -> laravel::Result<(String, Option<Value>)> {
-    let Some(prof) = UserProfile::first_where(UserProfile::telegram_id.eq(Some(from_id))).await? else {
-        return Ok(("ابتدا حساب خود را با دستور /bind <کد> متصل کنید.".into(), None));
-    };
-    let orders = Order::query()
-        .filter(Order::user_id.eq(prof.user_id))
-        .order_by(Order::id.desc())
-        .limit(10)
-        .get()
-        .await?;
-    if orders.is_empty() {
-        return Ok(("هنوز سفارشی ثبت نکرده‌اید.".into(), None));
+async fn telegram_orders_menu(from_id: i64) -> laravel::Result<bot::Screen> {
+    match UserProfile::first_where(UserProfile::telegram_id.eq(Some(from_id))).await? {
+        Some(prof) => bot::orders(prof.user_id).await,
+        None => Ok(("ابتدا حساب خود را با دستور /bind <کد> متصل کنید.".into(), None)),
     }
-    let currency = tg_currency().await;
-    let mut lines = vec!["🧾 آخرین سفارش‌های شما:".to_owned()];
-    let mut rows = Vec::new();
-    for o in orders {
-        let extra = OrderExtra::first_where(OrderExtra::order_id.eq(o.id)).await?;
-        let trade_no = extra
-            .as_ref()
-            .map(|e| e.trade_no.clone())
-            .unwrap_or_else(|| format!("ORD{}", o.id));
-        lines.push(format!(
-            "• {trade_no} — {} — {} {currency} ({})",
-            o.name, o.amount, o.status
-        ));
-        if o.status == "pending" {
-            rows.push(json!([
-                { "text": format!("💳 پرداخت {trade_no}"), "callback_data": format!("tg_pay_card_{trade_no}") },
-                { "text": "❌ لغو", "callback_data": format!("tg_order_cancel_{trade_no}") }
-            ]));
-        }
-    }
-    let markup = if rows.is_empty() {
-        None
-    } else {
-        Some(json!({ "inline_keyboard": rows }))
-    };
-    Ok((lines.join("\n"), markup))
 }
 
 async fn telegram_wallet_menu(from_id: i64) -> laravel::Result<(String, Option<Value>)> {
     let Some(prof) = UserProfile::first_where(UserProfile::telegram_id.eq(Some(from_id))).await? else {
         return Ok(("ابتدا حساب خود را با دستور /bind <کد> متصل کنید.".into(), None));
     };
-    let bal = billing::balance(prof.user_id).await?;
-    let currency = tg_currency().await;
-    let text =
-        format!("💰 کیف پول شما\nموجودی فعلی: {bal} {currency}\nبرای شارژ کیف پول، یکی از مبالغ زیر را انتخاب کنید:");
+    let bal = tg_money(billing::balance(prof.user_id).await?).await;
+    let text = format!("💰 کیف پول شما\nموجودی فعلی: {bal}\nبرای شارژ کیف پول، یکی از مبالغ زیر را انتخاب کنید:");
     let kb = json!({
         "inline_keyboard": [
             [
@@ -1111,28 +913,37 @@ async fn telegram_create_deposit(from_id: i64, amount: i64) -> laravel::Result<(
         return Ok(("ابتدا حساب خود را با دستور /bind <کد> متصل کنید.".into(), None));
     };
     if amount < 10_000 {
-        return Ok(("حداقل مبلغ شارژ کیف پول ۱۰,۰۰۰ است.".into(), None));
+        return Ok(("حداقل مبلغ شارژ کیف پول ۱۰,۰۰۰ تومان است.".into(), None));
     }
-    let pending = Order::query()
-        .filter(Order::user_id.eq(prof.user_id) & Order::status.eq("pending"))
-        .get()
-        .await?;
-    for mut old in pending {
-        let _ = update!(old { status: "cancelled" }).await;
+    if amount > 9_999_999 {
+        return Ok(("مبلغ شارژ بیش از حد مجاز است.".into(), None));
     }
-    let (order, extra) =
-        match commerce::create_api_order(prof.user_id, 0, "deposit", None, Some(amount), false, "telegram").await {
-            Ok(res) => res,
-            Err(e) => return Ok((format!("خطا در ثبت سفارش شارژ: {e}"), None)),
+    if let Some(waits) = bot::held_back(prof.user_id).await? {
+        return Ok(waits);
+    }
+    match telegram_place_order(prof.user_id, 0, "deposit", Some(amount)).await {
+        Ok((_, extra)) => bot::checkout(prof.user_id, &extra.trade_no, "🛒 سفارش شارژ کیف پول ثبت شد.").await,
+        Err(error) => Ok((format!("❌ {}", payments::why(&error)), None)),
+    }
+}
+
+/// Place an order from the bot. What the customer left unpaid before is cancelled with it, or stays
+/// when the new order is refused.
+async fn telegram_place_order(
+    user_id: u64,
+    plan_id: u64,
+    period: &str,
+    deposit: Option<i64>,
+) -> laravel::Result<(Order, OrderExtra)> {
+    db::transaction(async |_| {
+        bot::cancel_unpaid(user_id).await?;
+        let options = commerce::OrderOptions {
+            source: "telegram",
+            use_wallet: true,
         };
-    let currency = tg_currency().await;
-    Ok((
-        format!(
-            "سفارش شارژ کیف پول {} ثبت شد.\nمبلغ: {} {currency}\nروش پرداخت را انتخاب کنید:",
-            extra.trade_no, order.amount
-        ),
-        Some(telegram_checkout_keyboard(&extra.trade_no)),
-    ))
+        commerce::create_order_with_options(user_id, plan_id, period, None, deposit, false, options).await
+    })
+    .await
 }
 
 async fn telegram_invite_menu(from_id: i64) -> laravel::Result<(String, Option<Value>)> {
@@ -1151,11 +962,10 @@ async fn telegram_invite_menu(from_id: i64) -> laravel::Result<(String, Option<V
         .await?
         .len();
     let bot_user = settings::get_or("telegram_bot_username", "").await?;
-    let currency = tg_currency().await;
     let mut lines = vec![
         "👥 دعوت دوستان".to_owned(),
         format!("تعداد زیرمجموعه‌ها: {invited}"),
-        format!("موجودی پورسانت: {} {currency}", prof.commission_balance),
+        format!("موجودی پورسانت: {}", tg_money(prof.commission_balance).await),
     ];
     for c in &codes {
         if bot_user.is_empty() {
@@ -1207,38 +1017,30 @@ async fn telegram_create_order(from_id: i64, plan_id: u64, period: &str) -> lara
     let Some(prof) = UserProfile::first_where(UserProfile::telegram_id.eq(Some(from_id))).await? else {
         return Ok(("ابتدا حساب خود را با دستور /bind <کد> متصل کنید.".into(), None));
     };
-    let pending = Order::query()
-        .filter(Order::user_id.eq(prof.user_id) & Order::status.eq("pending"))
-        .get()
-        .await?;
-    for mut old in pending {
-        let _ = update!(old { status: "cancelled" }).await;
+    if let Some(waits) = bot::held_back(prof.user_id).await? {
+        return Ok(waits);
     }
-    let (order, extra) =
-        match commerce::create_api_order(prof.user_id, plan_id, period, None, None, false, "telegram").await {
-            Ok(res) => res,
-            Err(e) => return Ok((format!("امکان ثبت سفارش نیست: {e}"), None)),
-        };
-    let bal = billing::balance(prof.user_id).await?;
-    if order.amount == 0 || bal >= order.amount {
-        commerce::open_order(order.id, Some("telegram_wallet"), order.amount > 0).await?;
+    let (order, extra) = match telegram_place_order(prof.user_id, plan_id, period, None).await {
+        Ok(placed) => placed,
+        Err(error) => return Ok((format!("❌ {}", payments::why(&error)), None)),
+    };
+    if order.amount > 0 {
+        return bot::checkout(prof.user_id, &extra.trade_no, "🛒 سفارش شما ثبت شد.").await;
+    }
+    commerce::open_order(order.id, Some("telegram_wallet"), false).await?;
+    let outcome = if commerce::is_reserved(order.id).await? {
+        "📦 بسته شما رزرو شد و بعد از تمام شدن اشتراک فعلی، خودکار فعال می‌شود.".to_owned()
+    } else {
         let key = auth_api::ensure_access_key(prof.user_id).await?;
-        let sub_url = super::subscription_links::url(&key).await?;
-        return Ok((
-            format!(
-                "سفارش {} با موفقیت از کیف پول پرداخت و اشتراک فعال شد.\nلینک اشتراک:\n{sub_url}",
-                extra.trade_no
-            ),
-            None,
-        ));
-    }
-    let currency = tg_currency().await;
+        let link = super::subscription_links::url(&key).await?;
+        format!("سرویس شما فعال شد!\nلینک اشتراک:\n{link}")
+    };
     Ok((
         format!(
-            "سفارش {} ثبت شد.\nمبلغ قابل پرداخت: {} {currency}\nموجودی کیف پول شما: {} {currency}\nروش پرداخت را انتخاب کنید:",
-            extra.trade_no, order.amount, bal
+            "✅ سفارش {} با موفقیت از کیف پول پرداخت شد.\n\n{outcome}",
+            extra.trade_no
         ),
-        Some(telegram_checkout_keyboard(&extra.trade_no)),
+        None,
     ))
 }
 
@@ -1322,7 +1124,10 @@ async fn handle_telegram_webhook_inner(payload: &Value) -> laravel::Result<Value
             let _ = send_telegram_message(chat_id, msg, None).await;
             return Ok(json!({ "ok": true, "banned": true, "reply": msg }));
         }
-        let (reply, markup, toast) = Box::pin(handle_telegram_callback(chat_id, from_id, cb_msg_id, data)).await?;
+        // An error handed on would have Telegram send the same button again and again.
+        let (reply, markup, toast) = Box::pin(handle_telegram_callback(chat_id, from_id, cb_msg_id, data))
+            .await
+            .unwrap_or_else(|error| (None, None, format!("❌ {}", payments::why(&error))));
         let _ = answer_callback_query(cb_id, Some(&toast)).await;
         if let Some(text) = reply {
             let _ = send_telegram_message(chat_id, &text, markup).await;
@@ -1484,20 +1289,19 @@ async fn handle_telegram_webhook_inner(payload: &Value) -> laravel::Result<Value
         }
         "/traffic" | "/services" | "/account" => {
             if let Some(prof) = UserProfile::first_where(UserProfile::telegram_id.eq(Some(from_id))).await? {
-                let bal = billing::balance(prof.user_id).await?;
-                let currency = tg_currency().await;
+                let bal = tg_money(billing::balance(prof.user_id).await?).await;
                 if let Some(sub) = Subscription::first_where(Subscription::user_id.eq(prof.user_id)).await? {
                     let used_gb = sub.used_bytes as f64 / protocols::BYTES_PER_GB as f64;
                     let total_gb = sub.quota_bytes as f64 / protocols::BYTES_PER_GB as f64;
                     (
                         format!(
-                            "مصرف: {used_gb:.2} از {total_gb:.2} GiB\nاعتبار کیف پول: {bal} {currency}\nامتیاز وفاداری: {}",
+                            "مصرف: {used_gb:.2} از {total_gb:.2} GiB\nاعتبار کیف پول: {bal}\nامتیاز وفاداری: {}",
                             prof.loyalty_points
                         ),
                         None,
                     )
                 } else {
-                    (format!("اشتراک فعالی ندارید.\nاعتبار کیف پول: {bal} {currency}"), None)
+                    (format!("اشتراک فعالی ندارید.\nاعتبار کیف پول: {bal}"), None)
                 }
             } else {
                 ("ابتدا حساب خود را با دستور /bind <کد> متصل کنید.".into(), None)
@@ -1582,180 +1386,47 @@ async fn handle_telegram_step(
         return Ok(None);
     }
     let current_step = st.step.clone();
-    if let Some(trade_no) = current_step.strip_prefix("card_tracking:")
+    let answered: Option<(bot::Screen, bool)> = if let Some(trade_no) = current_step.strip_prefix("card_tracking:")
+        && (photo_file_id.is_some() || !text.is_empty())
         && let Some(prof) = UserProfile::first_where(UserProfile::telegram_id.eq(Some(from_id))).await?
     {
-        let trade = trade_no.to_owned();
-        if CardPayment::first_where(CardPayment::trade_no.eq(&trade))
-            .await?
-            .is_none()
-        {
-            let _ = Box::pin(commerce::card_payment_info(prof.user_id, &trade)).await;
-        }
-        if let Some(fid) = photo_file_id {
-            let mut saved_path: Option<String> = None;
-            if let Some(bytes) = Box::pin(fetch_telegram_file_bytes(fid)).await.unwrap_or(None) {
-                let path = format!("card_receipts/{}.bin", Uuid::new_v4().simple());
-                if storage::put(&path, bytes).await.is_ok() {
-                    saved_path = Some(path);
-                }
-            }
-            let track = caption.or(Some("receipt_photo"));
-            let reply = match Box::pin(commerce::card_payment_claim_with_receipt(
-                prof.user_id,
-                &trade,
-                track,
-                saved_path.as_deref(),
-                Some(fid),
-            ))
-            .await
-            {
-                Ok(_) => {
-                    update!(st {
-                        step: "",
-                        data_json: "{}"
-                    })
-                    .await?;
-                    format!("تصویر رسید برای سفارش {trade} ثبت شد و در صف تأیید مدیر قرار گرفت.")
-                }
-                Err(e) => format!("خطا در ثبت رسید: {e}"),
-            };
-            let _ = send_telegram_message(chat_id, &reply, None).await;
-            return Ok(Some(json!({ "ok": true, "reply": reply })));
-        }
-        if !text.is_empty() {
-            let reply = match Box::pin(commerce::card_payment_claim(prof.user_id, &trade, Some(text), None)).await {
-                Ok(_) => {
-                    update!(st {
-                        step: "",
-                        data_json: "{}"
-                    })
-                    .await?;
-                    format!("کد پیگیری برای سفارش {trade} ثبت شد و در صف تأیید مدیر قرار گرفت.")
-                }
-                Err(e) => format!("خطا در ثبت کد پیگیری: {e}"),
-            };
-            let _ = send_telegram_message(chat_id, &reply, None).await;
-            return Ok(Some(json!({ "ok": true, "reply": reply })));
-        }
-    } else if let Some(cid_s) = current_step.strip_prefix("card_diff_amount:")
+        Some(Box::pin(bot::receipt(prof.user_id, trade_no, text, caption, photo_file_id)).await?)
+    } else if let Some(trade_no) = current_step.strip_prefix("enter_coupon:")
+        && !text.is_empty()
+        && let Some(prof) = UserProfile::first_where(UserProfile::telegram_id.eq(Some(from_id))).await?
+    {
+        Some(Box::pin(bot::coupon(prof.user_id, trade_no, text)).await?)
+    } else if let Some(id) = current_step.strip_prefix("card_diff_amount:")
+        && let Ok(id) = id.parse()
         && !text.is_empty()
         && let Some(prof) = UserProfile::first_where(UserProfile::telegram_id.eq(Some(from_id))).await?
         && Administrator::check(prof.user_id).await?
     {
-        let Some(actual) = parse_tg_amount(text) else {
-            let reply = "مبلغ را به‌صورت عدد صحیح و مثبت وارد کنید؛ مثل ۵۰۰۰۰.".to_owned();
-            let _ = send_telegram_message(chat_id, &reply, None).await;
-            return Ok(Some(json!({ "ok": true, "reply": reply })));
-        };
-        let reply = if let Ok(cid) = cid_s.parse::<u64>() {
-            let meta: Value = serde_json::from_str(&st.data_json).unwrap_or_else(|_| json!({}));
-            let res = Box::pin(commerce::card_verify_different(prof.user_id, cid, actual)).await;
+        let kept: Value = serde_json::from_str(&st.data_json).unwrap_or_default();
+        let (reply, waits) = Box::pin(bot::arrived(
+            chat_id,
+            prof.user_id,
+            id,
+            kept["message_id"].as_i64(),
+            text,
+        ))
+        .await?;
+        Some(((reply, None), waits))
+    } else {
+        None
+    };
+    if let Some(((reply, markup), waits)) = answered {
+        if !waits {
             update!(st {
                 step: "",
                 data_json: "{}"
             })
             .await?;
-            match res {
-                Ok(()) => {
-                    if let Some(mid) = meta.get("message_id").and_then(Value::as_i64)
-                        && mid > 0
-                    {
-                        let _ = edit_telegram_message_reply_markup(
-                            chat_id,
-                            mid,
-                            json!({ "inline_keyboard": [[{ "text": "✅ پردازش شد", "callback_data": "card_done" }]] }),
-                        )
-                        .await;
-                    }
-                    format!("پرداخت کارت‌به‌کارت #{cid} با مبلغ واقعی {actual} پردازش شد.")
-                }
-                Err(e) => format!("خطا در تأیید با مبلغ متفاوت: {e}"),
-            }
-        } else {
-            "شناسه پرداخت نامعتبر است.".to_owned()
-        };
-        let _ = send_telegram_message(chat_id, &reply, None).await;
-        return Ok(Some(json!({ "ok": true, "reply": reply })));
-    } else if let Some(trade_no) = current_step.strip_prefix("enter_coupon:")
-        && !text.is_empty()
-        && let Some(prof) = UserProfile::first_where(UserProfile::telegram_id.eq(Some(from_id))).await?
-    {
-        let trade = trade_no.to_owned();
-        let (reply, markup) = match OrderExtra::first_where(OrderExtra::trade_no.eq(&trade)).await? {
-            Some(mut extra) => match Order::find(extra.order_id).await? {
-                Some(mut order) if order.user_id == prof.user_id && order.status == "pending" => {
-                    match Box::pin(commerce::validate_coupon(
-                        text,
-                        prof.user_id,
-                        Some(order.plan_id),
-                        Some(&extra.period),
-                        order.amount,
-                    ))
-                    .await
-                    {
-                        Ok((mut coupon, discount)) => {
-                            let new_amount = (order.amount - discount).max(0);
-                            let new_discount = extra.discount_amount.saturating_add(discount);
-                            update!(order { amount: new_amount }).await?;
-                            update!(extra {
-                                coupon_id: Some(coupon.id as i64),
-                                discount_amount: new_discount,
-                            })
-                            .await?;
-                            let used = coupon.used_count + 1;
-                            update!(coupon { used_count: used }).await?;
-                            let _ = create!(CouponUsage {
-                                coupon_id: coupon.id,
-                                user_id: prof.user_id,
-                                order_id: Some(order.id as i64),
-                            })
-                            .await;
-                            update!(st {
-                                step: "",
-                                data_json: "{}"
-                            })
-                            .await?;
-                            if new_amount == 0 {
-                                Box::pin(commerce::open_order(order.id, Some("telegram_coupon"), false)).await?;
-                                (
-                                    format!("✅ کد تخفیف اعمال شد و سفارش {trade} به‌صورت کامل فعال گردید."),
-                                    None,
-                                )
-                            } else {
-                                let currency = tg_currency().await;
-                                (
-                                    format!(
-                                        "✅ کد تخفیف اعمال شد.\nتخفیف: {discount} {currency}\nمبلغ نهایی سفارش {trade}: {new_amount} {currency}"
-                                    ),
-                                    Some(telegram_checkout_keyboard(&trade)),
-                                )
-                            }
-                        }
-                        Err(e) => (format!("❌ {e}"), Some(telegram_checkout_keyboard(&trade))),
-                    }
-                }
-                _ => {
-                    update!(st {
-                        step: "",
-                        data_json: "{}"
-                    })
-                    .await?;
-                    ("سفارش یافت نشد یا دیگر در وضعیت انتظار نیست.".into(), None)
-                }
-            },
-            None => {
-                update!(st {
-                    step: "",
-                    data_json: "{}"
-                })
-                .await?;
-                ("سفارش یافت نشد.".into(), None)
-            }
-        };
+        }
         let _ = send_telegram_message(chat_id, &reply, markup).await;
         return Ok(Some(json!({ "ok": true, "reply": reply })));
-    } else if current_step == "enter_giftcard"
+    }
+    if current_step == "enter_giftcard"
         && !text.is_empty()
         && let Some(prof) = UserProfile::first_where(UserProfile::telegram_id.eq(Some(from_id))).await?
     {
@@ -1823,8 +1494,8 @@ async fn handle_telegram_callback(
     cb_msg_id: Option<i64>,
     data: &str,
 ) -> laravel::Result<(Option<String>, Option<Value>, String)> {
-    if data == "card_done" {
-        return Ok((None, None, "این پرداخت قبلاً پردازش شده است.".into()));
+    if let Some(decided) = Box::pin(bot::decide(chat_id, from_id, cb_msg_id, data)).await? {
+        return Ok(decided);
     }
     if data == "tg_check_channels" {
         if let Some((prompt, kb)) = check_bot_channels(from_id).await? {
@@ -2009,19 +1680,18 @@ async fn handle_telegram_callback(
     }
     if data == "tg_status" {
         if let Some(prof) = UserProfile::first_where(UserProfile::telegram_id.eq(Some(from_id))).await? {
-            let bal = billing::balance(prof.user_id).await?;
-            let currency = tg_currency().await;
+            let bal = tg_money(billing::balance(prof.user_id).await?).await;
             if let Some(sub) = Subscription::first_where(Subscription::user_id.eq(prof.user_id)).await? {
                 let used = sub.used_bytes as f64 / protocols::BYTES_PER_GB as f64;
                 let total = sub.quota_bytes as f64 / protocols::BYTES_PER_GB as f64;
                 return Ok((
-                    Some(format!("مصرف: {used:.2} / {total:.2} GiB | کیف پول: {bal} {currency}")),
+                    Some(format!("مصرف: {used:.2} / {total:.2} GiB | کیف پول: {bal}")),
                     None,
                     "وضعیت اشتراک".into(),
                 ));
             }
             return Ok((
-                Some(format!("اشتراک فعالی ندارید. کیف پول: {bal} {currency}")),
+                Some(format!("اشتراک فعالی ندارید. کیف پول: {bal}")),
                 None,
                 "وضعیت اشتراک".into(),
             ));
@@ -2045,12 +1715,43 @@ async fn handle_telegram_callback(
         let (msg, kb) = telegram_create_order(from_id, pid, period).await?;
         return Ok((Some(msg), kb, "ثبت سفارش".into()));
     }
-    if let Some(trade_no) = data.strip_prefix("tg_coupon_")
-        && let Some(prof) = UserProfile::first_where(UserProfile::telegram_id.eq(Some(from_id))).await?
+    // Everything below is about one order of the customer's.
+    let Some(prof) = UserProfile::first_where(UserProfile::telegram_id.eq(Some(from_id))).await? else {
+        return Ok((
+            Some("ابتدا حساب خود را با دستور /bind <کد> متصل کنید.".into()),
+            None,
+            "حساب متصل نیست.".into(),
+        ));
+    };
+    if let Some(trade_no) = data.strip_prefix("tg_order_view_") {
+        let (msg, kb) = bot::order(prof.user_id, trade_no).await?;
+        return Ok((Some(msg), kb, "وضعیت سفارش".into()));
+    }
+    if let Some(id) = data.strip_prefix("tg_remind_")
+        && let Ok(id) = id.parse()
     {
+        return bot::remind(prof.user_id, id).await;
+    }
+    if let Some((msg, kb)) = bot::held_back(prof.user_id).await? {
+        return Ok((Some(msg), kb, "⏳ منتظر پاسخ ادمین باشید.".into()));
+    }
+    if let Some(trade_no) = data.strip_prefix("tg_checkout_") {
+        // The step of a card transfer or a code the customer went back from.
         let mut st = ensure_bot_state(from_id, Some(prof.user_id)).await?;
-        let step = format!("enter_coupon:{trade_no}");
-        update!(st { step: &step }).await?;
+        update!(st {
+            step: "",
+            data_json: "{}"
+        })
+        .await?;
+        let (msg, kb) = bot::checkout(prof.user_id, trade_no, "🛒 تکمیل سفارش").await?;
+        return Ok((Some(msg), kb, "روش پرداخت را انتخاب کنید.".into()));
+    }
+    if let Some(trade_no) = data.strip_prefix("tg_coupon_") {
+        let mut st = ensure_bot_state(from_id, Some(prof.user_id)).await?;
+        update!(st {
+            step: &format!("enter_coupon:{trade_no}")
+        })
+        .await?;
         return Ok((
             Some(format!(
                 "کد تخفیف سفارش {trade_no} را ارسال کنید (یا /cancel برای انصراف):"
@@ -2060,163 +1761,30 @@ async fn handle_telegram_callback(
         ));
     }
     if let Some(trade_no) = data.strip_prefix("tg_order_cancel_")
-        && let Some(prof) = UserProfile::first_where(UserProfile::telegram_id.eq(Some(from_id))).await?
         && let Some(extra) = OrderExtra::first_where(OrderExtra::trade_no.eq(trade_no)).await?
     {
-        return match commerce::cancel_order_by_id(prof.user_id, extra.order_id, false).await {
-            Ok(()) => Ok((Some(format!("سفارش {trade_no} لغو شد.")), None, "سفارش لغو شد.".into())),
-            Err(e) => Ok((Some(format!("خطا در لغو سفارش: {e}")), None, "خطا در لغو.".into())),
-        };
-    }
-    if let Some(trade_no) = data.strip_prefix("tg_pay_zibal_")
-        && let Some(prof) = UserProfile::first_where(UserProfile::telegram_id.eq(Some(from_id))).await?
-        && let Some(extra) = OrderExtra::first_where(OrderExtra::trade_no.eq(trade_no)).await?
-        && let Some(order) = Order::find(extra.order_id).await?
-        && order.user_id == prof.user_id
-    {
-        let payments = Payment::query().filter(Payment::enable.eq(true)).get().await?;
-        if let Some(zibal) = payments
-            .into_iter()
-            .find(|p| p.payment.eq_ignore_ascii_case("zibal") || p.payment.eq_ignore_ascii_case("zibalpayment"))
-        {
-            return match commerce::initiate_zibal(&order, &extra, &zibal).await {
-                Ok(url) => Ok((
-                    Some(format!("لینک پرداخت آنلاین سفارش {trade_no}:\n{url}")),
-                    Some(json!({ "inline_keyboard": [[{ "text": "ورود به درگاه زیبال", "url": url }]] })),
-                    "لینک پرداخت ساخته شد.".into(),
-                )),
-                Err(e) => Ok((
-                    Some(format!("خطا در ایجاد لینک پرداخت: {e}")),
+        return Ok(
+            match commerce::cancel_order_by_id(prof.user_id, extra.order_id, false).await {
+                Ok(()) => {
+                    // No receipt or code is waited for any more.
+                    let mut st = ensure_bot_state(from_id, Some(prof.user_id)).await?;
+                    update!(st {
+                        step: "",
+                        data_json: "{}"
+                    })
+                    .await?;
+                    (Some(format!("سفارش {trade_no} لغو شد.")), None, "سفارش لغو شد.".into())
+                }
+                Err(error) => (
+                    Some(format!("❌ {}", payments::why(&error))),
                     None,
-                    "خطا در درگاه.".into(),
-                )),
-            };
-        }
-        return Ok((Some("درگاه زیبال فعال نیست.".into()), None, "درگاه غیرفعال است.".into()));
+                    "سفارش لغو نشد.".into(),
+                ),
+            },
+        );
     }
-    if let Some(trade_no) = data.strip_prefix("tg_pay_card_")
-        && let Some(prof) = UserProfile::first_where(UserProfile::telegram_id.eq(Some(from_id))).await?
-    {
-        let currency = tg_currency().await;
-        let info = commerce::card_payment_info(prof.user_id, trade_no).await?;
-        let mut st = ensure_bot_state(from_id, Some(prof.user_id)).await?;
-        let next_step = format!("card_tracking:{trade_no}");
-        update!(st { step: &next_step }).await?;
-        return Ok((
-            Some(format!(
-                "پرداخت کارت‌به‌کارت سفارش {trade_no}\nشماره کارت: {}\nبه نام: {}\nمبلغ: {} {currency}\nپس از واریز، تصویر رسید یا شماره پیگیری را همین‌جا ارسال کنید.",
-                info["card_number"].as_str().unwrap_or("—"),
-                info["card_holder"].as_str().unwrap_or("—"),
-                info["expected_amount"].as_i64().unwrap_or(0)
-            )),
-            None,
-            "اطلاعات کارت ارسال شد.".into(),
-        ));
-    }
-    if let Some(id_s) = data.strip_prefix("card_verify_full_")
-        && let Ok(cid) = id_s.parse::<u64>()
-    {
-        let Some(prof) = UserProfile::first_where(UserProfile::telegram_id.eq(Some(from_id))).await? else {
-            return Ok((None, None, "❌ دسترسی ندارید.".into()));
-        };
-        if !Administrator::check(prof.user_id).await? {
-            return Ok((None, None, "❌ دسترسی ندارید.".into()));
-        }
-        commerce::card_verify_full(prof.user_id, cid).await?;
-        if let Some(mid) = cb_msg_id.filter(|&m| m > 0) {
-            let _ = edit_telegram_message_reply_markup(
-                chat_id,
-                mid,
-                json!({ "inline_keyboard": [[{ "text": "✅ تأیید شد", "callback_data": "card_done" }]] }),
-            )
-            .await;
-        }
-        return Ok((
-            Some(format!("پرداخت کارت‌به‌کارت #{cid} تأیید کامل شد.")),
-            None,
-            "✅ تأیید شد.".into(),
-        ));
-    }
-    if let Some(id_s) = data.strip_prefix("card_verify_diff_")
-        && let Ok(cid) = id_s.parse::<u64>()
-    {
-        let Some(prof) = UserProfile::first_where(UserProfile::telegram_id.eq(Some(from_id))).await? else {
-            return Ok((None, None, "❌ دسترسی ندارید.".into()));
-        };
-        if !Administrator::check(prof.user_id).await? {
-            return Ok((None, None, "❌ دسترسی ندارید.".into()));
-        }
-        let mut st = ensure_bot_state(from_id, Some(prof.user_id)).await?;
-        let step = format!("card_diff_amount:{cid}");
-        let meta = json!({ "message_id": cb_msg_id.unwrap_or(0) }).to_string();
-        update!(st {
-            step: &step,
-            data_json: &meta,
-        })
-        .await?;
-        return Ok((
-            Some(format!(
-                "مبلغ واقعی واریز شده برای پرداخت #{cid} را وارد کنید (یا /cancel برای انصراف):"
-            )),
-            None,
-            "مبلغ واقعی را وارد کنید.".into(),
-        ));
-    }
-    if let Some(rest) = data.strip_prefix("card_confirm_reject_")
-        && let Some((id_s, reason_key)) = rest.split_once('_')
-        && let Ok(cid) = id_s.parse::<u64>()
-    {
-        let Some(prof) = UserProfile::first_where(UserProfile::telegram_id.eq(Some(from_id))).await? else {
-            return Ok((None, None, "❌ دسترسی ندارید.".into()));
-        };
-        if !Administrator::check(prof.user_id).await? {
-            return Ok((None, None, "❌ دسترسی ندارید.".into()));
-        }
-        let reason = match reason_key {
-            "no_deposit" => "واریزی مشاهده نشد",
-            "wrong_amount" => "مبلغ اشتباه است",
-            "invalid_tracking" => "شماره پیگیری نامعتبر است",
-            "fraud" => "تشخیص تقلب",
-            _ => "رد شده توسط مدیر",
-        };
-        commerce::card_reject(prof.user_id, cid, reason).await?;
-        if let Some(mid) = cb_msg_id.filter(|&m| m > 0) {
-            let _ = edit_telegram_message_reply_markup(
-                chat_id,
-                mid,
-                json!({ "inline_keyboard": [[{ "text": format!("❌ رد شد: {reason}"), "callback_data": "card_done" }]] }),
-            )
-            .await;
-        }
-        return Ok((
-            Some(format!("پرداخت کارت‌به‌کارت #{cid} رد شد: {reason}")),
-            None,
-            "❌ رد شد.".into(),
-        ));
-    }
-    if let Some(id_s) = data.strip_prefix("card_reject_")
-        && let Ok(cid) = id_s.parse::<u64>()
-    {
-        let Some(prof) = UserProfile::first_where(UserProfile::telegram_id.eq(Some(from_id))).await? else {
-            return Ok((None, None, "❌ دسترسی ندارید.".into()));
-        };
-        if !Administrator::check(prof.user_id).await? {
-            return Ok((None, None, "❌ دسترسی ندارید.".into()));
-        }
-        commerce::card_reject(prof.user_id, cid, "رد شده توسط مدیر از تلگرام").await?;
-        if let Some(mid) = cb_msg_id.filter(|&m| m > 0) {
-            let _ = edit_telegram_message_reply_markup(
-                chat_id,
-                mid,
-                json!({ "inline_keyboard": [[{ "text": "❌ رد شد", "callback_data": "card_done" }]] }),
-            )
-            .await;
-        }
-        return Ok((
-            Some(format!("پرداخت کارت‌به‌کارت #{cid} رد شد.")),
-            None,
-            "❌ رد شد.".into(),
-        ));
+    if let Some((method, trade_no)) = data.strip_prefix("tg_pay_").and_then(|rest| rest.split_once('_')) {
+        return Box::pin(bot::pay(from_id, prof.user_id, trade_no, method)).await;
     }
     Ok((Some("عملیات پردازش شد.".into()), None, "پردازش شد.".into()))
 }

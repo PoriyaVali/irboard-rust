@@ -195,6 +195,8 @@ export interface CardPayment {
     expected_amount: number;
     paid_amount: number | null;
     status: string;
+    status_label: string;
+    duplicate_warning: boolean;
     tracking_number: string | null;
     reject_reason?: string | null;
     has_receipt?: boolean;
@@ -214,8 +216,15 @@ export interface PaymentGateway {
     payment: string;
     name: string;
     enable: boolean;
+    handling_fee_fixed: number | null;
+    handling_fee_percent: string | null;
+    notify_domain: string | null;
     notify_url?: string;
+    /** Missing for a gateway this panel cannot use. */
+    form: PaymentForm | null;
 }
+
+export type PaymentForm = Record<string, { label: string; description: string; value?: string | number }>;
 
 export interface PaymentHealth {
     pending_tracks: number;
@@ -511,6 +520,7 @@ export interface AdminProps {
     notices: AdminNotice[];
     articles: AdminArticle[];
     payments: PaymentGateway[];
+    payment_forms: Record<string, PaymentForm>;
     payment_health: PaymentHealth;
     payment_proxy: PaymentProxyInfo;
     bot_channels: BotChannel[];

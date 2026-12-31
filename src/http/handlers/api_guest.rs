@@ -1,17 +1,20 @@
+use crate::http::middleware::api_compat::parse_php_form_to_json;
 use crate::models::{AccessKey, InviteCode, MusicTrack, User};
-use crate::services::{auth_api, commerce, device, platform, settings};
+use crate::services::{auth_api, commerce, device, payments, platform, settings};
 use axum::{
+    body::Bytes,
     extract::{Path as UrlPath, Query as UrlQuery},
-    http::HeaderMap,
+    http::{HeaderMap, header},
 };
 use laravel::{
     hash,
     model::{create, update},
     prelude::*,
     storage,
+    view::View,
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
 pub async fn guest_config() -> laravel::Result<Json<Value>> {
@@ -626,34 +629,31 @@ pub async fn telegram_sso_auth(
     }))))
 }
 
-pub async fn payment_notify(
-    UrlPath((method, uuid)): UrlPath<(String, String)>,
-    UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
-    body: Option<axum::Json<Value>>,
-) -> laravel::Result<Json<Value>> {
-    let track_id = q
-        .get("trackId")
-        .map(String::as_str)
-        .or_else(|| body.as_ref().and_then(|b| b.get("trackId").and_then(Value::as_str)))
-        .unwrap_or("");
-    let order_id = q
-        .get("orderId")
-        .map(String::as_str)
-        .or_else(|| body.as_ref().and_then(|b| b.get("orderId").and_then(Value::as_str)));
-    if method.eq_ignore_ascii_case("zibal") || method.eq_ignore_ascii_case("zibalpayment") {
-        let ok = commerce::verify_zibal_callback(&uuid, track_id, order_id).await?;
-        tracing::info!(
-            target: "irboard::payment",
-            method = %method,
-            gateway_uuid = %uuid,
-            track_id,
-            ok,
-            "payment gateway callback processed"
-        );
-        return Ok(Json(json!({ "success": ok })));
+/// Where the bank sends a customer back to: `{method}/{trade_no}`, or with the method's uuid in
+/// front of the trade number or in its place. Zibal comes with a GET; a relay may turn it into a
+/// POST with the same fields.
+pub async fn payment_return(
+    UrlPath(place): UrlPath<Vec<(String, String)>>,
+    UrlQuery(query): UrlQuery<BTreeMap<String, String>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> laravel::Result<View> {
+    let form = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|kind| kind.to_str().ok())
+        .is_some_and(|kind| kind.starts_with("application/x-www-form-urlencoded"));
+    let sent = if form {
+        parse_php_form_to_json(&body)
+    } else {
+        serde_json::from_slice(&body).unwrap_or_default()
+    };
+    let mut input: Map<String, Value> = query.into_iter().map(|(name, value)| (name, json!(value))).collect();
+    if let Value::Object(sent) = sent {
+        input.extend(sent);
     }
-    tracing::warn!(target: "irboard::payment", method = %method, "unsupported payment callback method");
-    Err(laravel::abort_with(404, "درگاه پشتیبانی نمی‌شود."))
+    let place: Vec<&str> = place.iter().map(|(_, segment)| segment.as_str()).collect();
+    let (method, place) = place.split_first().ok_or_else(|| laravel::abort(404))?;
+    payments::pages::bank_return(method, place, &Value::Object(input)).await
 }
 
 pub async fn music_stream_redirect(UrlPath(file): UrlPath<String>) -> laravel::Result<Response> {

@@ -1,5 +1,6 @@
 use crate::models::{AccessKey, Node, Plan, User};
-use crate::services::{access, commerce, content, platform, settings};
+use crate::services::payments::recovery::{self, Recovery};
+use crate::services::{access, commerce, content, payments, platform, settings};
 use laravel::console::{Console, command};
 use laravel::model::update;
 
@@ -166,23 +167,55 @@ async fn rotate_server_token(console: &mut Console) -> laravel::Result<()> {
 /// Check Iran payment proxy connectivity and alert admins on state transitions.
 #[command("payment:proxy-check")]
 async fn payment_proxy_check(console: &mut Console) -> laravel::Result<()> {
-    let report = commerce::payment_proxy_check().await?;
+    let report = payments::proxy::check().await?;
     console.line(serde_json::to_string_pretty(&report).unwrap_or_default());
     Ok(())
 }
 
-/// Poll pending Zibal payment tracks via inquiry API and settle verified orders.
+/// Ask Zibal what became of the payment links nobody came back from, and settle the paid ones.
 #[command("payment:check-pending")]
-async fn payment_check_pending(console: &mut Console) -> laravel::Result<()> {
-    let report = commerce::check_pending_payments().await?;
+async fn payment_check_pending(
+    /// Look at cancelled orders as well, and further back.
+    #[arg(long)]
+    check_cancelled: bool,
+    console: &mut Console,
+) -> laravel::Result<()> {
+    let recovery = if check_cancelled {
+        Recovery::with_cancelled()
+    } else {
+        Recovery::default()
+    };
+    let report = recovery::check_pending(recovery).await?;
     console.line(serde_json::to_string_pretty(&report).unwrap_or_default());
+    Ok(())
+}
+
+/// Give up payment links nobody paid through.
+#[command("payment:expire-old-tracks")]
+async fn payment_expire_old_tracks(
+    #[arg(long, default_value_t = 48)] hours: i64,
+    console: &mut Console,
+) -> laravel::Result<()> {
+    let n = recovery::expire_old_tracks(hours).await?;
+    console.success(format!("Expired {n} payment link(s)."));
+    Ok(())
+}
+
+/// Forget payment links that are done with.
+#[command("payment:cleanup-tracks")]
+async fn payment_cleanup_tracks(
+    #[arg(long, default_value_t = 48)] hours: i64,
+    console: &mut Console,
+) -> laravel::Result<()> {
+    let n = recovery::clean_up_tracks(hours).await?;
+    console.success(format!("Removed {n} payment link(s)."));
     Ok(())
 }
 
 /// Check overall payment gateway and card-to-card queue health.
 #[command("payment:health")]
 async fn payment_health(console: &mut Console) -> laravel::Result<()> {
-    let report = commerce::payment_health_check().await?;
+    let report = recovery::health_check().await?;
     console.line(serde_json::to_string_pretty(&report).unwrap_or_default());
     Ok(())
 }
@@ -294,9 +327,23 @@ async fn loyalty_backfill(
 
 /// Audit recent paid orders and card-to-card claims for anomalies.
 #[command("payment:audit")]
-async fn payment_audit(#[arg(long, default_value_t = 48)] hours: i64, console: &mut Console) -> laravel::Result<()> {
-    let report = commerce::audit_payments(hours).await?;
+async fn payment_audit(
+    #[arg(long, default_value_t = 48)] hours: i64,
+    /// Settle what Zibal can still confirm.
+    #[arg(long)]
+    fix: bool,
+    console: &mut Console,
+) -> laravel::Result<()> {
+    let report = payments::audit::audit(hours).await?;
     console.line(serde_json::to_string_pretty(&report).unwrap_or_default());
+    if fix {
+        let recovery = Recovery {
+            hours,
+            ..Recovery::with_cancelled()
+        };
+        let report = recovery::check_pending(recovery).await?;
+        console.line(serde_json::to_string_pretty(&report).unwrap_or_default());
+    }
     Ok(())
 }
 

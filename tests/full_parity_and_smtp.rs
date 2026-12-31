@@ -3,7 +3,7 @@ use app::{
         Administrator, CardPayment, CommissionLog, DailyStat, LoyaltyLog, MailLog, MusicSection, MusicSectionTrack,
         MusicTrack, Notice, Order, OrderExtra, Plan, Subscription, User, UserProfile,
     },
-    services::{auth_api, billing, commerce, platform, protocols, settings, smtp},
+    services::{auth_api, billing, commerce, payments, platform, protocols, settings, smtp},
 };
 use axum::http::HeaderMap;
 use base64::prelude::{BASE64_STANDARD, Engine as _};
@@ -562,7 +562,7 @@ async fn telegram_admin_commands_and_maintenance_helpers(_app: Application) -> l
     let applied2 = commerce::loyalty_backfill(true, Some(user.id)).await?;
     assert_eq!(applied2["awarded_orders"].as_u64(), Some(0));
 
-    let audit = commerce::audit_payments(48).await?;
+    let audit = payments::audit::audit(48).await?;
     assert_eq!(audit["paid_checked"].as_u64(), Some(1));
     assert_eq!(audit["stale_card_payments"].as_u64(), Some(1));
     assert!(audit["anomaly_count"].as_u64().unwrap() >= 2);

@@ -5,6 +5,10 @@ use crate::models::{
     ReservedPlan, ServerGroup, ServerRoute, Subscription, Ticket, TicketMessage, TunnelMap, User, UserGroup,
     UserGroupUsage, UserNetwork, UserProfile,
 };
+use crate::services::payments::{
+    self, cards, methods, receipts,
+    recovery::{self, Recovery},
+};
 use crate::services::{
     access, auth_api, billing, commerce, content, device, logging, media_meta, platform, protocols, settings,
 };
@@ -2694,17 +2698,6 @@ pub async fn device_identity_forget(
 
 // ── Orders, Payments, Card-to-Card, Coupons & Giftcards ────────────────────
 
-fn order_status_code(status: &str) -> i32 {
-    match status {
-        "pending" => 0,
-        "processing" => 1,
-        "cancelled" => 2,
-        "paid" | "completed" => 3,
-        "discounted" => 4,
-        _ => 0,
-    }
-}
-
 pub async fn order_fetch(
     headers: HeaderMap,
     UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
@@ -2737,7 +2730,7 @@ pub async fn order_fetch(
         .into_iter()
         .filter(|o| {
             status_filter.as_deref().is_none_or(|st| match st.parse::<i32>() {
-                Ok(code) => order_status_code(&o.status) == code,
+                Ok(code) => commerce::order_status_code(&o.status) == code,
                 Err(_) => o.status.eq_ignore_ascii_case(st),
             })
         })
@@ -2758,7 +2751,7 @@ pub async fn order_fetch(
             let ex = extras.get(&o.id);
             let tno = ex.map(|e| e.trade_no.as_str()).unwrap_or("");
             let email = users.get(&o.user_id).map(String::as_str).unwrap_or("");
-            let st_code = order_status_code(&o.status) as i64;
+            let st_code = commerce::order_status_code(&o.status) as i64;
             let comm_status = ex.map(|e| e.commission_status as i64).unwrap_or(0);
             let comm_bal = ex.map(|e| e.commission_balance).unwrap_or(0);
             let inv_uid = ex.and_then(|e| e.invite_user_id).unwrap_or(0);
@@ -2804,7 +2797,7 @@ pub async fn order_fetch(
                 "commission_status": ex.map(|e| e.commission_status).unwrap_or(0),
                 "commission_balance": ex.map(|e| e.commission_balance).unwrap_or(0),
                 "invite_user_id": ex.and_then(|e| e.invite_user_id),
-                "status": order_status_code(&o.status),
+                "status": commerce::order_status_code(&o.status),
                 "status_text": o.status,
                 "created_at": o.created_at.as_second(),
                 "updated_at": o.updated_at.as_second(),
@@ -2868,7 +2861,7 @@ pub async fn order_detail(headers: HeaderMap, axum::Json(body): axum::Json<Value
             "commission_status": ex.as_ref().map(|e| e.commission_status).unwrap_or(0),
             "commission_balance": ex.as_ref().map(|e| e.commission_balance).unwrap_or(0),
             "invite_user_id": ex.as_ref().and_then(|e| e.invite_user_id),
-            "status": order_status_code(&o.status),
+            "status": commerce::order_status_code(&o.status),
             "status_text": o.status,
             "created_at": o.created_at.as_second(),
             "updated_at": o.updated_at.as_second(),
@@ -2892,49 +2885,16 @@ pub async fn order_assign(headers: HeaderMap, axum::Json(body): axum::Json<Value
     let user = User::first_where(User::email.eq(&email))
         .await?
         .ok_or_else(|| laravel::abort_with(404, "کاربر یافت نشد."))?;
-    let plan = Plan::find_or_fail(plan_id).await?;
-    let amount = body.get("total_amount").and_then(j_i64).unwrap_or(plan.price).max(0);
-    let order = create!(Order {
-        user_id: user.id,
-        plan_id: plan.id,
-        name: &plan.name,
-        amount,
-        status: "pending",
-    })
-    .await?;
-    let trade_no = format!("ADM-{}", Uuid::new_v4().simple().to_string()[..12].to_uppercase());
-    create!(OrderExtra {
-        order_id: order.id,
-        trade_no: &trade_no,
-        period,
-        order_type: 1_i32,
-        coupon_id: None::<i64>,
-        discount_amount: 0_i64,
-        balance_amount: 0_i64,
-        surplus_amount: 0_i64,
-        refund_amount: 0_i64,
-        loyalty_points: 0_i64,
-        loyalty_amount: 0_i64,
-        payment_id: None::<i64>,
-        callback_no: None::<String>,
-        is_gift: false,
-        gift_coupon_id: None::<i64>,
-        gift_code: None::<String>,
-        custom_snapshot: None::<String>,
-        product_id: None::<i64>,
-        product_snapshot: None::<String>,
-        exchange_rate: settings::current_exchange_rate().await.unwrap_or(600_000),
-        source: "admin",
-        paid_at: None::<i64>,
-        commission_status: 0_i32,
-        commission_balance: 0_i64,
-        invite_user_id: None::<i64>,
-    })
-    .await?;
-    if body.get("mark_paid").and_then(j_bool).unwrap_or(true) {
+    let amount = match body.get("total_amount").and_then(j_i64) {
+        Some(amount) => amount,
+        None => Plan::find_or_fail(plan_id).await?.price,
+    };
+    let (order, extra) = commerce::assign_order(user.id, plan_id, period, amount).await?;
+    // Irboard leaves it to the customer to pay, or to an admin to open.
+    if body.get("mark_paid").and_then(j_bool).unwrap_or(false) {
         commerce::open_order(order.id, Some("admin_assign"), false).await?;
     }
-    Ok(Json(json!({ "data": trade_no, "order_id": order.id })))
+    Ok(Json(json!({ "data": extra.trade_no, "order_id": order.id })))
 }
 
 pub async fn order_update(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
@@ -2947,15 +2907,16 @@ pub async fn order_update(headers: HeaderMap, axum::Json(body): axum::Json<Value
     } else {
         body.get("id").and_then(j_u64).unwrap_or(0)
     };
-    let mut order = Order::find_or_fail(order_id).await?;
-    if let Some(status) = body.get("status").and_then(Value::as_str) {
-        update!(order { status }).await?;
-    }
-    if let Some(cs) = body.get("commission_status").and_then(j_i64)
-        && let Some(mut ex) = OrderExtra::first_where(OrderExtra::order_id.eq(order_id)).await?
-    {
-        update!(ex {
-            commission_status: cs.clamp(0, 3) as i32
+    let mut extra = OrderExtra::first_where(OrderExtra::order_id.eq(order_id))
+        .await?
+        .ok_or_else(|| laravel::abort_with(404, "سفارش یافت نشد."))?;
+    // The rest of an order changes only by paying, opening or cancelling it.
+    if let Some(status) = body.get("commission_status").filter(|status| !status.is_null()) {
+        let status = j_i64(status)
+            .filter(|status| matches!(status, 0 | 1 | 3))
+            .ok_or_else(|| laravel::abort_with(422, "وضعیت پورسانت دارای فرمت نادرست است."))?;
+        update!(extra {
+            commission_status: status as i32
         })
         .await?;
     }
@@ -3036,25 +2997,20 @@ pub async fn payment_methods_list(
     UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
 ) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
-    Ok(Json(json!({ "data": ["ZibalPayment", "Card2Card"] })))
+    Ok(Json(json!({ "data": methods::NAMES })))
 }
 
 pub async fn payment_form(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
-    let method = body.get("payment").and_then(Value::as_str).unwrap_or("ZibalPayment");
-    let form = if method == "Card2Card" {
-        json!({
-            "card_number": { "label": "شماره کارت", "type": "input" },
-            "card_holder": { "label": "نام صاحب کارت", "type": "input" },
-            "bank_name": { "label": "نام بانک", "type": "input" },
-        })
-    } else {
-        json!({
-            "merchant": { "label": "مرچنت کد زیبال", "type": "input" },
-            "description": { "label": "توضیحات پرداخت", "type": "input" },
-        })
+    let method = body.get("payment").and_then(Value::as_str).unwrap_or(methods::NAMES[0]);
+    // The settings of another kind of method are not this form's.
+    let row = match body.get("id").and_then(j_u64) {
+        Some(id) => Payment::find(id)
+            .await?
+            .filter(|row| row.payment.eq_ignore_ascii_case(method)),
+        None => None,
     };
-    Ok(Json(json!({ "data": form })))
+    Ok(Json(json!({ "data": methods::form(method, row.as_ref())? })))
 }
 
 pub async fn payment_show(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
@@ -3068,84 +3024,44 @@ pub async fn payment_show(headers: HeaderMap, axum::Json(body): axum::Json<Value
 
 pub async fn payment_sort(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
-    if let Some(ids) = body.get("ids").and_then(Value::as_array) {
-        for (idx, val) in ids.iter().enumerate() {
-            if let Some(id) = j_u64(val)
-                && let Some(mut p) = Payment::find(id).await?
-            {
-                update!(p { sort: idx as i32 }).await?;
-            }
-        }
-    }
+    let ids: Vec<u64> = body
+        .get("ids")
+        .and_then(Value::as_array)
+        .ok_or_else(|| laravel::abort_with(422, "پارامتر نامعتبر است"))?
+        .iter()
+        .filter_map(j_u64)
+        .collect();
+    methods::sort(&ids).await?;
     Ok(Json(json!({ "data": true })))
 }
 
 pub async fn payment_save(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
-    let name = body.get("name").and_then(Value::as_str).unwrap_or("درگاه پرداخت");
-    let payment = body.get("payment").and_then(Value::as_str).unwrap_or("ZibalPayment");
-    let cfg = match body.get("config") {
-        Some(Value::String(s)) => s.clone(),
-        Some(v) => v.to_string(),
-        None => "{}".into(),
+    // `None` for a field that was not sent, `Some(None)` for one that was emptied.
+    let optional = |name: &str| {
+        body.get(name)
+            .map(|value| j_str(value).filter(|text| !text.trim().is_empty()))
     };
-    let enable = body.get("enable").and_then(j_bool).unwrap_or(true);
-    let sort = body.get("sort").and_then(j_i64).unwrap_or(0) as i32;
-    let icon = body.get("icon").and_then(Value::as_str).map(ToOwned::to_owned);
-    let notify_domain = body.get("notify_domain").and_then(Value::as_str).map(ToOwned::to_owned);
-    let handling_fee_fixed = body.get("handling_fee_fixed").and_then(j_i64);
-    let handling_fee_percent = body.get("handling_fee_percent").and_then(j_str);
-    let row = if let Some(id) = body.get("id").and_then(j_u64) {
-        let mut p = Payment::find_or_fail(id).await?;
-        let next_icon = if body.get("icon").is_some() {
-            icon
-        } else {
-            p.icon.clone()
-        };
-        let next_domain = if body.get("notify_domain").is_some() {
-            notify_domain
-        } else {
-            p.notify_domain.clone()
-        };
-        let next_fixed = if body.get("handling_fee_fixed").is_some() {
-            handling_fee_fixed
-        } else {
-            p.handling_fee_fixed
-        };
-        let next_pct = if body.get("handling_fee_percent").is_some() {
-            handling_fee_percent
-        } else {
-            p.handling_fee_percent.clone()
-        };
-        update!(p {
-            name,
-            payment,
-            icon: next_icon,
-            config_json: &cfg,
-            notify_domain: next_domain,
-            handling_fee_fixed: next_fixed,
-            handling_fee_percent: next_pct,
-            enable,
-            sort,
-        })
-        .await?;
-        p
-    } else {
-        create!(Payment {
-            uuid: &Uuid::new_v4().simple().to_string(),
-            payment,
-            name,
-            icon,
-            config_json: &cfg,
-            notify_domain,
-            handling_fee_fixed,
-            handling_fee_percent,
-            enable,
-            sort,
-        })
-        .await?
+    let config = match body.get("config") {
+        Some(Value::String(text)) => serde_json::from_str(text).ok(),
+        other => other.cloned(),
     };
-    Ok(Json(json!({ "data": row })))
+    let row = methods::save(
+        body.get("id").and_then(j_u64),
+        methods::Changes {
+            name: optional("name").flatten(),
+            icon: optional("icon"),
+            payment: optional("payment").flatten(),
+            config,
+            notify_domain: optional("notify_domain"),
+            handling_fee_fixed: optional("handling_fee_fixed"),
+            handling_fee_percent: optional("handling_fee_percent"),
+            enable: body.get("enable").and_then(j_bool),
+            sort: body.get("sort").and_then(j_i64).map(|sort| sort as i32),
+        },
+    )
+    .await?;
+    Ok(Json(json!({ "data": true, "id": row.id })))
 }
 
 pub async fn payment_drop(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
@@ -3155,100 +3071,74 @@ pub async fn payment_drop(headers: HeaderMap, axum::Json(body): axum::Json<Value
     Ok(Json(json!({ "data": true })))
 }
 
+async fn card_payment(id: Option<u64>) -> laravel::Result<CardPayment> {
+    CardPayment::find(id.unwrap_or(0))
+        .await?
+        .ok_or_else(|| laravel::abort_with(404, "پرداخت یافت نشد"))
+}
+
 pub async fn card_list(
     headers: HeaderMap,
     UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
 ) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
+    let given = |names: &[&str]| {
+        names
+            .iter()
+            .find_map(|name| q.get(*name))
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+    };
     let mut query = CardPayment::query();
-    if let Some(st) = q.get("status").filter(|s| !s.is_empty()) {
-        query = query.filter(CardPayment::status.eq(st));
+    query = match given(&["status"]) {
+        Some(status) => query.filter(CardPayment::status.eq(status)),
+        // Attempts that came to nothing are only listed when asked for.
+        None => query.filter(CardPayment::status.is_not_in(["expired", "cancelled"])),
+    };
+    if let Some(id) = given(&["user_id"]).and_then(|id| id.parse::<u64>().ok()) {
+        query = query.filter(CardPayment::user_id.eq(id));
     }
-    if let Some(uid) = q.get("user_id").and_then(|s| s.parse::<u64>().ok()) {
-        query = query.filter(CardPayment::user_id.eq(uid));
+    if let Some(search) = given(&["search"]) {
+        let users: Vec<u64> = User::query()
+            .filter(User::email.contains(search))
+            .pluck(User::id)
+            .await?;
+        query = query.filter(
+            CardPayment::trade_no.contains(search)
+                | CardPayment::tracking_number.contains(search)
+                | CardPayment::user_id.is_in(users),
+        );
     }
-    let search = q
-        .get("search")
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty());
+    let number = |names: &[&str]| given(names).and_then(|value| value.parse::<u64>().ok());
+    let per_page = number(&["per_page", "pageSize", "page_size"])
+        .unwrap_or(20)
+        .clamp(1, 200);
+    let current_page = number(&["page", "current"]).unwrap_or(1).max(1);
+    let page = query
+        .order_by(CardPayment::id.desc())
+        .paginate(per_page)
+        .page(current_page)
+        .await?;
+    let (total, last_page) = (page.total(), page.last_page());
+    let cards = page.into_items();
     let users: BTreeMap<u64, String> = User::query()
+        .filter(User::id.is_in(cards.iter().map(|card| card.user_id).collect::<Vec<_>>()))
         .get()
         .await?
         .into_iter()
-        .map(|u| (u.id, u.email))
+        .map(|user| (user.id, user.email))
         .collect();
-    let card_number = settings::get_or("card2card_number", "").await.unwrap_or_default();
-    let rows = query.order_by(CardPayment::id.desc()).limit(500).get().await?;
-    let all: Vec<Value> = rows
-        .into_iter()
-        .filter(|cp| {
-            search.as_deref().is_none_or(|s| {
-                let email = users.get(&cp.user_id).map(String::as_str).unwrap_or("");
-                cp.trade_no.to_ascii_lowercase().contains(s)
-                    || cp
-                        .tracking_number
-                        .as_deref()
-                        .unwrap_or("")
-                        .to_ascii_lowercase()
-                        .contains(s)
-                    || email.to_ascii_lowercase().contains(s)
-            })
-        })
-        .map(|cp| {
-            let status_label = match cp.status.as_str() {
-                "pending" => "در انتظار پرداخت",
-                "claimed" => "در انتظار تایید",
-                "verified" => "تایید شده",
-                "rejected" => "رد شده",
-                "expired" => "منقضی شده",
-                other => other,
-            };
-            json!({
-                "id": cp.id,
-                "order_id": cp.order_id,
-                "user_id": cp.user_id,
-                "email": users.get(&cp.user_id).cloned().unwrap_or_default(),
-                "trade_no": cp.trade_no,
-                "expected_amount": cp.expected_amount,
-                "amount_toman": cp.expected_amount,
-                "paid_amount": cp.paid_amount,
-                "card_number": card_number,
-                "tracking_number": cp.tracking_number,
-                "status": cp.status,
-                "status_label": status_label,
-                "reject_reason": cp.reject_reason,
-                "receipt_path": cp.receipt_path,
-                "receipt_file_id": cp
-                    .receipt_file_id
-                    .clone()
-                    .or_else(|| cp.receipt_path.as_ref().map(|_| cp.id.to_string())),
-                "has_receipt": cp.receipt_path.is_some() || cp.receipt_file_id.is_some(),
-                "created_at": cp.created_at.as_second(),
-                "updated_at": cp.updated_at.as_second(),
-            })
+    let rows: Vec<Value> = cards
+        .iter()
+        .map(|card| {
+            let mut row = cards::admin_json(card);
+            row["email"] = json!(users.get(&card.user_id));
+            row
         })
         .collect();
-    let total = all.len();
-    let per_page = q
-        .get("per_page")
-        .or_else(|| q.get("pageSize"))
-        .or_else(|| q.get("page_size"))
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(20)
-        .clamp(1, 200);
-    let current_page = q
-        .get("page")
-        .or_else(|| q.get("current"))
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(1)
-        .max(1);
-    let last_page = total.max(1).div_ceil(per_page);
-    let start = (current_page - 1).saturating_mul(per_page).min(total);
-    let end = start.saturating_add(per_page).min(total);
-    let slice = all[start..end].to_vec();
     Ok(Json(json!({
         "data": {
-            "data": slice,
+            "data": rows,
             "current_page": current_page,
             "per_page": per_page,
             "total": total,
@@ -3263,15 +3153,21 @@ pub async fn card_detail(
     UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
 ) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
-    let id = q.get("id").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-    let cp = CardPayment::find_or_fail(id).await?;
-    let user = User::find(cp.user_id).await?;
-    Ok(Json(json!({
-        "data": {
-            "card_payment": cp,
-            "user_email": user.map(|u| u.email),
-        }
-    })))
+    let card = card_payment(q.get("id").and_then(|id| id.parse().ok())).await?;
+    let user = User::find(card.user_id).await?;
+    let order = Order::find(card.order_id as u64).await?;
+    let mut data = cards::admin_json(&card);
+    data["user"] = json!(user.as_ref().map(|user| json!({ "id": user.id, "email": user.email })));
+    data["order"] = json!(order.map(|order| json!({
+        "id": order.id,
+        "plan_id": order.plan_id,
+        "name": order.name,
+        "total_amount": order.amount,
+        "status": commerce::order_status_code(&order.status),
+        "created_at": order.created_at.as_second(),
+    })));
+    data["user_email"] = json!(user.map(|user| user.email));
+    Ok(Json(json!({ "data": data })))
 }
 
 pub async fn card_stats(
@@ -3279,34 +3175,14 @@ pub async fn card_stats(
     UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
 ) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
-    let all = CardPayment::query().get().await?;
-    let pending = all.iter().filter(|c| c.status == "pending").count();
-    let claimed = all.iter().filter(|c| c.status == "claimed").count();
-    let verified = all.iter().filter(|c| c.status == "verified").count();
-    let rejected = all.iter().filter(|c| c.status == "rejected").count();
-    let expired = all.iter().filter(|c| c.status == "expired").count();
-    let total_verified_amount: i64 = all
-        .iter()
-        .filter(|c| c.status == "verified")
-        .map(|c| c.paid_amount.unwrap_or(c.expected_amount))
-        .sum();
-    Ok(Json(json!({
-        "data": {
-            "pending": pending,
-            "claimed": claimed,
-            "verified": verified,
-            "rejected": rejected,
-            "expired": expired,
-            "total_verified_amount": total_verified_amount,
-        }
-    })))
+    Ok(Json(json!({ "data": cards::stats().await? })))
 }
 
 pub async fn card_verify_full(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
     let admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
     let id = body.get("id").and_then(j_u64).unwrap_or(0);
-    commerce::card_verify_full(admin.user.id, id).await?;
-    Ok(Json(json!({ "data": true })))
+    let message = cards::verify_full(admin.user.id, id).await?;
+    Ok(Json(json!({ "data": true, "message": message })))
 }
 
 pub async fn card_verify_different(
@@ -3320,16 +3196,16 @@ pub async fn card_verify_different(
         .or_else(|| body.get("paid_amount"))
         .and_then(j_i64)
         .unwrap_or(0);
-    commerce::card_verify_different(admin.user.id, id, amount).await?;
-    Ok(Json(json!({ "data": true })))
+    let message = cards::verify_amount(admin.user.id, id, amount).await?;
+    Ok(Json(json!({ "data": true, "message": message })))
 }
 
 pub async fn card_reject(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
     let admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
     let id = body.get("id").and_then(j_u64).unwrap_or(0);
-    let reason = body.get("reason").and_then(Value::as_str).unwrap_or("رد توسط مدیر");
-    commerce::card_reject(admin.user.id, id, reason).await?;
-    Ok(Json(json!({ "data": true })))
+    let reason = body.get("reason").and_then(j_str).unwrap_or_default();
+    let message = cards::reject(admin.user.id, id, &reason).await?;
+    Ok(Json(json!({ "data": true, "message": message })))
 }
 
 fn coupon_to_json(c: &Coupon) -> Value {
@@ -5521,36 +5397,16 @@ pub async fn card_receipt_download(
     UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
 ) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
-    let id = q.get("id").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-    let cp = CardPayment::find_or_fail(id).await?;
-    let bytes = if let Some(path) = cp.receipt_path.as_deref().filter(|p| !p.is_empty()) {
-        storage::get(path)
-            .await
-            .map_err(|_| laravel::abort(404))?
-            .as_ref()
-            .to_vec()
-    } else if let Some(fid) = cp.receipt_file_id.as_deref().filter(|f| !f.is_empty()) {
-        platform::fetch_telegram_file_bytes(fid)
-            .await?
-            .ok_or_else(|| laravel::abort(404))?
-    } else {
-        return Err(laravel::abort(404));
-    };
-    let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        "image/png"
-    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        "image/gif"
-    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        "image/webp"
-    } else {
-        "image/jpeg"
-    };
-    Ok(Json(json!({
-        "data": {
-            "image": BASE64_STANDARD.encode(&bytes),
-            "mime": mime,
-        }
-    })))
+    let card = card_payment(q.get("id").and_then(|id| id.parse().ok())).await?;
+    if !receipts::attached(&card) {
+        return Ok(Json(json!({ "data": null })));
+    }
+    let (bytes, mime) = receipts::read(&card)
+        .await?
+        .ok_or_else(|| laravel::abort_with(404, "فایل رسید پیدا نشد"))?;
+    Ok(Json(
+        json!({ "data": { "image": BASE64_STANDARD.encode(bytes), "mime": mime } }),
+    ))
 }
 
 pub async fn payment_proxy_check(
@@ -5558,7 +5414,7 @@ pub async fn payment_proxy_check(
     UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
 ) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
-    Ok(Json(json!({ "data": commerce::payment_proxy_check().await? })))
+    Ok(Json(json!({ "data": payments::proxy::check().await? })))
 }
 
 pub async fn payment_health(
@@ -5566,7 +5422,7 @@ pub async fn payment_health(
     UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
 ) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
-    Ok(Json(json!({ "data": commerce::payment_health_check().await? })))
+    Ok(Json(json!({ "data": recovery::health_check().await? })))
 }
 
 pub async fn payment_check_pending(
@@ -5574,7 +5430,9 @@ pub async fn payment_check_pending(
     body: Option<axum::Json<Value>>,
 ) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, body.as_ref().and_then(|b| b_auth(b))).await?;
-    Ok(Json(json!({ "data": commerce::check_pending_payments().await? })))
+    Ok(Json(
+        json!({ "data": recovery::check_pending(Recovery::default()).await? }),
+    ))
 }
 
 pub async fn bot_channel_fetch(

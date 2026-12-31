@@ -8,6 +8,7 @@ pub mod logging;
 pub mod mail_templates;
 pub mod media_meta;
 pub mod node_crypto;
+pub mod payments;
 pub mod platform;
 pub mod protocols;
 pub mod settings;

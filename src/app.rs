@@ -1,5 +1,5 @@
 use laravel::foundation::ApplicationBuilder;
-use laravel::{Application, inertia, model};
+use laravel::{Application, inertia, model, time::ToSpan};
 
 use crate::http::middleware::{ApiCompatMiddleware, AuditLogMiddleware, HandleInertiaRequests, SecurePathRewrite};
 use crate::models::User;
@@ -49,58 +49,81 @@ pub fn configure() -> ApplicationBuilder {
                 tracing::error!(target: "irboard::error", error = %err, "unhandled application error");
             });
         })
+        // The scheduler counts in UTC. An overlap lock always gets the time after which a run counts
+        // as dead: without one that is a day, and a restart in the middle of a run would stop the
+        // task until then.
         .with_schedule(|schedule, _| {
-            schedule
-                .command("schedule:heartbeat")
-                .every_minute()
-                .without_overlapping();
-            schedule
-                .command("reserved:activate")
-                .every_minute()
-                .without_overlapping();
-            schedule.command("orders:expire").every_minute().without_overlapping();
-            schedule
-                .command("payment:proxy-check")
-                .every_five_minutes()
-                .without_overlapping();
-            schedule
-                .command("payment:check-pending")
-                .every_five_minutes()
-                .without_overlapping();
-            schedule
-                .command("server:check")
-                .every_five_minutes()
-                .without_overlapping();
-            schedule
-                .command("renewal:check")
-                .every_ten_minutes()
-                .without_overlapping();
-            schedule
-                .command("exchange:sync")
-                .every_fifteen_minutes()
-                .without_overlapping();
-            schedule.command("mirror:build").hourly().without_overlapping();
-            schedule.command("check:commission").hourly().without_overlapping();
-            schedule.command("remind:send").hourly().without_overlapping();
-            schedule.command("ticket:check").hourly().without_overlapping();
-            schedule
-                .command("traffic:reset")
-                .daily_at("00:05")
-                .without_overlapping();
-            schedule
-                .command("stats:aggregate")
-                .daily_at("00:10")
-                .without_overlapping();
-            schedule
-                .command("renewal:daily-report")
-                .daily_at("00:10")
-                .without_overlapping();
-            schedule.command("music:clean").daily_at("03:00").without_overlapping();
-            schedule.command("log:prune").daily_at("03:30").without_overlapping();
+            schedule.command("schedule:heartbeat").every_minute();
+            for command in ["reserved:activate", "orders:expire"] {
+                schedule
+                    .command(command)
+                    .every_minute()
+                    .without_overlapping_for(10.minutes());
+            }
             schedule
                 .command("backup:send --scheduled")
                 .every_minute()
-                .without_overlapping();
+                .without_overlapping_for(2.hours());
+
+            // Payments nobody came back for, and the way to the bank.
+            schedule
+                .command("payment:proxy-check")
+                .every_five_minutes()
+                .without_overlapping_for(5.minutes());
+            schedule
+                .command("payment:check-pending")
+                .every_five_minutes()
+                .without_overlapping_for(10.minutes());
+            schedule
+                .command("payment:check-pending --check-cancelled")
+                .hourly()
+                .without_overlapping_for(55.minutes());
+            schedule
+                .command("payment:health")
+                .every_ten_minutes()
+                .without_overlapping_for(10.minutes());
+            for (command, at) in [
+                ("payment:expire-old-tracks", "18:00"),
+                ("payment:cleanup-tracks", "19:00"),
+                ("payment:audit --hours=72", "01:00"),
+            ] {
+                schedule
+                    .command(command)
+                    .daily_at(at)
+                    .without_overlapping_for(2.hours());
+            }
+
+            schedule
+                .command("server:check")
+                .every_five_minutes()
+                .without_overlapping_for(10.minutes());
+            schedule
+                .command("renewal:check")
+                .every_ten_minutes()
+                .without_overlapping_for(8.minutes());
+            schedule
+                .command("exchange:sync")
+                .every_fifteen_minutes()
+                .without_overlapping_for(14.minutes());
+            schedule
+                .command("mirror:build")
+                .hourly()
+                .without_overlapping_for(30.minutes());
+            for command in ["check:commission", "remind:send", "ticket:check"] {
+                schedule.command(command).hourly().without_overlapping_for(55.minutes());
+            }
+            for (command, at) in [
+                ("traffic:reset", "00:05"),
+                ("stats:aggregate", "00:10"),
+                ("renewal:daily-report", "00:10"),
+                ("music:clean", "03:00"),
+                ("log:prune", "03:30"),
+            ] {
+                schedule
+                    .command(command)
+                    .daily_at(at)
+                    .without_overlapping_for(2.hours());
+            }
         })
 }
 

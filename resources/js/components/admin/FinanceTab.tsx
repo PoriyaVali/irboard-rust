@@ -1,5 +1,6 @@
 import { Form, Link } from '@inertiajs/react';
 import { money, number } from '../../Panel';
+import { PaymentMethods } from './PaymentMethods';
 import type {
     AdminOrder,
     AdminPlan,
@@ -7,6 +8,7 @@ import type {
     CardStats,
     Coupon,
     Giftcard,
+    PaymentForm,
     PaymentGateway,
     PaymentHealth,
     PaymentProxyInfo,
@@ -20,6 +22,7 @@ interface Props {
     cardPayments: CardPayment[];
     cardStats: CardStats;
     payments: PaymentGateway[];
+    paymentForms: Record<string, PaymentForm>;
     paymentHealth: PaymentHealth;
     paymentProxy: PaymentProxyInfo;
     coupons: Coupon[];
@@ -34,6 +37,7 @@ export function FinanceTab({
     cardPayments,
     cardStats,
     payments,
+    paymentForms,
     paymentHealth,
     paymentProxy,
     coupons,
@@ -71,6 +75,11 @@ export function FinanceTab({
                 <section className="box">
                     <h2>صف رسیدهای کارت‌به‌کارت</h2>
                     {!cardPayments.length && <p className="empty">رسیدی ثبت نشده است.</p>}
+                    <datalist id="reject-reasons">
+                        <option value="واریزی مشاهده نشد" />
+                        <option value="مبلغ اشتباه است" />
+                        <option value="شماره پیگیری نامعتبر است" />
+                    </datalist>
                     {cardPayments.map((cp) => (
                         <div className="row flex-col items-stretch" key={cp.id}>
                             <div className="flex justify-between items-center gap-2 flex-wrap">
@@ -85,17 +94,21 @@ export function FinanceTab({
                                             ? ` · پرداختی: ${money(cp.paid_amount, currency)}`
                                             : ''}
                                     </p>
+                                    {cp.duplicate_warning && (
+                                        <p>⚠️ رسید دیگری با همین مبلغ در همان چند دقیقه ثبت شده است.</p>
+                                    )}
+                                    {cp.reject_reason && <p>دلیل رد: {cp.reject_reason}</p>}
                                 </div>
                                 <span
                                     className={
-                                        cp.status === 'verified'
+                                        cp.status.startsWith('verified')
                                             ? 'badge'
                                             : cp.status === 'rejected'
                                               ? 'badge badge-error'
                                               : 'badge badge-warn'
                                     }
                                 >
-                                    {cp.status}
+                                    {cp.status_label}
                                 </span>
                             </div>
                             <div className="flex flex-wrap gap-2 mt-2 items-center">
@@ -109,7 +122,7 @@ export function FinanceTab({
                                         مشاهده رسید
                                     </a>
                                 )}
-                                {(cp.status === 'pending' || cp.status === 'claimed') && (
+                                {(cp.status === 'claimed' || cp.status === 'expired') && (
                                     <>
                                         <Link
                                             as="button"
@@ -119,14 +132,29 @@ export function FinanceTab({
                                         >
                                             تأیید کامل
                                         </Link>
-                                        <Link
-                                            as="button"
+                                        <Form
+                                            action={`${basePath}/cards/${cp.id}/reject`}
                                             method="post"
-                                            className="danger-btn !px-3 !py-1 text-xs"
-                                            href={`${basePath}/cards/${cp.id}/reject`}
+                                            className="!mt-0 flex gap-1 items-center"
                                         >
-                                            رد رسید
-                                        </Link>
+                                            {({ processing }) => (
+                                                <>
+                                                    <input
+                                                        name="reason"
+                                                        list="reject-reasons"
+                                                        maxLength={255}
+                                                        placeholder="دلیل رد"
+                                                        className="!w-40 !py-1 text-xs"
+                                                    />
+                                                    <button
+                                                        disabled={processing}
+                                                        className="danger-btn !px-3 !py-1 text-xs"
+                                                    >
+                                                        رد رسید
+                                                    </button>
+                                                </>
+                                            )}
+                                        </Form>
                                         <Form
                                             action={`${basePath}/cards/${cp.id}/verify-different`}
                                             method="post"
@@ -237,78 +265,7 @@ export function FinanceTab({
                 </section>
             </div>
 
-            <section className="box">
-                <div className="flex justify-between items-center flex-wrap gap-2 mb-4">
-                    <h2 className="!mb-0">درگاه‌های پرداخت</h2>
-                    <div className="flex flex-wrap gap-2">
-                        <span className={paymentProxy.enabled ? 'badge' : 'badge muted'}>
-                            پروکسی پرداخت: {paymentProxy.enabled ? 'فعال' : 'غیرفعال'}
-                        </span>
-                        <Link as="button" method="post" className="quiet" href={`${basePath}/payments/proxy-check`}>
-                            تست پروکسی
-                        </Link>
-                        <Link as="button" method="post" className="quiet" href={`${basePath}/payments/check-pending`}>
-                            بررسی تراکنش‌های معلق
-                        </Link>
-                    </div>
-                </div>
-                <Form action={`${basePath}/payments`} method="post" resetOnSuccess>
-                    {({ processing }) => (
-                        <>
-                            <label>
-                                نام نمایشی / نوع (zibal, zarinpal, ...) / دامنه نوتیفای
-                                <div className="flex gap-2 flex-wrap">
-                                    <input name="name" required placeholder="زیبال اصلی" />
-                                    <input name="payment" dir="ltr" required placeholder="zibal" />
-                                    <input name="notify_domain" dir="ltr" placeholder="https://pay.example.com" />
-                                </div>
-                            </label>
-                            <label>
-                                تنظیمات درگاه (JSON)
-                                <input name="config_json" dir="ltr" defaultValue="{}" />
-                            </label>
-                            <button disabled={processing}>افزودن درگاه</button>
-                        </>
-                    )}
-                </Form>
-                <div className="mt-4">
-                    {payments.map((p) => (
-                        <div className="row" key={p.id}>
-                            <div>
-                                <strong>
-                                    {p.name} ({p.payment})
-                                </strong>
-                                {p.notify_url && (
-                                    <p dir="ltr" className="text-xs break-all">
-                                        {p.notify_url}
-                                    </p>
-                                )}
-                            </div>
-                            <div className="flex gap-1 items-center">
-                                <span className={p.enable ? 'badge' : 'badge muted'}>
-                                    {p.enable ? 'فعال' : 'غیرفعال'}
-                                </span>
-                                <Link
-                                    as="button"
-                                    method="post"
-                                    className="quiet !px-2 !py-1 text-xs"
-                                    href={`${basePath}/payments/${p.id}/toggle`}
-                                >
-                                    تغییر وضعیت
-                                </Link>
-                                <Link
-                                    as="button"
-                                    method="post"
-                                    className="danger-btn !px-2 !py-1 text-xs"
-                                    href={`${basePath}/payments/${p.id}/drop`}
-                                >
-                                    حذف
-                                </Link>
-                            </div>
-                        </div>
-                    ))}
-                </div>
-            </section>
+            <PaymentMethods basePath={basePath} payments={payments} forms={paymentForms} proxy={paymentProxy} />
 
             <div className="grid-2">
                 <section className="box">

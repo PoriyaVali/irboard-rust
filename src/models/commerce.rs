@@ -44,6 +44,8 @@ pub struct OrderExtra {
     pub loyalty_points: i64,
     pub loyalty_amount: i64,
     pub payment_id: Option<i64>,
+    /// The gateway fee checkout added; the bank is asked for the order's amount plus this.
+    pub handling_amount: Option<i64>,
     pub callback_no: Option<String>,
     pub is_gift: bool,
     pub gift_coupon_id: Option<i64>,
@@ -101,6 +103,8 @@ pub struct PaymentTrack {
     pub order_id: i64,
     pub user_id: i64,
     pub trade_no: String,
+    /// The method the link was asked from.
+    pub payment_id: Option<i64>,
     pub amount: i64,
     pub method: String,
     pub is_used: bool,
@@ -120,6 +124,8 @@ pub struct CardPayment {
     pub trade_no: String,
     pub expected_amount: i64,
     pub paid_amount: Option<i64>,
+    /// What an unequal transfer put into the customer's wallet.
+    pub wallet_amount: Option<i64>,
     pub card_number: String,
     pub card_holder: String,
     pub tracking_number: Option<String>,
@@ -131,6 +137,8 @@ pub struct CardPayment {
     pub duplicate_warning: bool,
     pub reject_reason: Option<String>,
     pub claimed_at: Option<i64>,
+    pub claim_ip: Option<String>,
+    pub claim_user_agent: Option<String>,
     pub verified_at: Option<i64>,
     pub verified_by: Option<i64>,
     pub expires_at: i64,
