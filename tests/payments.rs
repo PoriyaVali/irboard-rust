@@ -649,6 +649,25 @@ async fn a_payment_after_cancelling_opens_the_order_or_goes_to_the_wallet(app: A
 }
 
 #[laravel::test]
+async fn a_late_payment_opens_its_order_while_another_one_waits(app: Application) -> laravel::Result<()> {
+    let shop = Shop::open().await?;
+    let zibal = Zibal::default();
+    let _http = zibal.fake();
+    let customer = shop.order(0).await?;
+    customer.checkout(&app, &shop.zibal).await.assert_ok();
+    let track_id = zibal.last(2);
+    customer.post(&app, "order/cancel", json!({})).await.assert_ok();
+    let second = shop.another(customer.user.id).await?;
+    customer.back(&app, track_id).await.assert_see("پرداخت موفق");
+    assert_eq!(customer.status().await?, "paid");
+    let waits = OrderExtra::first_where(OrderExtra::trade_no.eq(&second))
+        .await?
+        .unwrap();
+    assert_eq!(Order::find_or_fail(waits.order_id).await?.status, "pending");
+    Ok(())
+}
+
+#[laravel::test]
 async fn an_older_link_pays_an_order_that_became_cheaper(app: Application) -> laravel::Result<()> {
     let shop = Shop::open().await?;
     let zibal = Zibal::default();

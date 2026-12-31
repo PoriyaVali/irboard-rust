@@ -1,16 +1,20 @@
 use crate::http::middleware::secure_path;
 use crate::models::{
     Administrator, AgentItem, AgentSource, ApiSession, AppBanner, AppCatalogItem, BotChannel, BotText, CardPayment,
-    CommissionLog, Coupon, DeviceBan, Giftcard, InviteCode, KnowledgeArticle, LoyaltyLog, MusicSection,
-    MusicSectionTrack, MusicTrack, Node, NodeExtra, Notice, Order, OrderExtra, Payment, Plan, PlanExtra, Posting,
-    Product, ProductDelivery, ProductItem, ResellerLog, ReservedPlan, ServerGroup, ServerRoute, Subscription, Ticket,
+    CommissionLog, Coupon, DeviceBan, Giftcard, InviteCode, KnowledgeArticle, MusicSection, MusicSectionTrack,
+    MusicTrack, Node, NodeExtra, Notice, Order, OrderExtra, Payment, Plan, PlanExtra, Posting, Product,
+    ProductDelivery, ProductItem, ResellerLog, ReservedPlan, ServerGroup, ServerRoute, Subscription, Ticket,
     TicketMessage, TunnelMap, User, UserGroupUsage, UserNetwork, UserProfile,
 };
 use crate::services::payments::{
     self, cards, methods, proxy, receipts,
     recovery::{self, Recovery},
 };
-use crate::services::{auth_api, billing, commerce, content, device, exchange, logging, platform, protocols, settings};
+use crate::services::{
+    auth_api, billing, commerce, commissions, content,
+    delivery::{self, Lasts},
+    device, exchange, giftcards, logging, loyalty, platform, protocols, settings,
+};
 use axum::extract::Query as UrlQuery;
 use axum::http::header;
 use axum::response::{IntoResponse, Response as AxumResponse};
@@ -74,9 +78,13 @@ pub async fn store_show(user: Authenticated<User>) -> laravel::Result<Page> {
 }
 
 pub async fn store_buy_product(user: Authenticated<User>, Params(id): Params<u64>) -> laravel::Result<Redirect> {
-    let (order, _extra) = commerce::create_product_order(user.id, id, "web").await?;
-    if billing::balance(user.id).await? >= order.amount {
-        commerce::open_order(order.id, Some("wallet"), order.amount > 0).await?;
+    let options = commerce::OrderOptions {
+        source: "web",
+        use_wallet: true,
+    };
+    let (order, _extra) = commerce::create_product_order(user.id, id, options).await?;
+    if order.amount == 0 {
+        commerce::open_order(order.id, Some("wallet"), false).await?;
         return Ok(Redirect::to("/store"));
     }
     Ok(Redirect::to("/shop"))
@@ -94,18 +102,13 @@ pub async fn invites_show(user: Authenticated<User>) -> laravel::Result<Page> {
         .get()
         .await?;
     let commissions = CommissionLog::query()
-        .filter(CommissionLog::invite_user_id.eq(uid))
+        .filter(CommissionLog::invite_user_id.eq(uid) & CommissionLog::get_amount.gt(0))
         .order_by(CommissionLog::id.desc())
         .limit(30)
         .get()
         .await?;
-    let loyalty = commerce::loyalty_info(uid).await?;
-    let loyalty_logs = LoyaltyLog::query()
-        .filter(LoyaltyLog::user_id.eq(uid))
-        .order_by(LoyaltyLog::id.desc())
-        .limit(30)
-        .get()
-        .await?;
+    let loyalty = loyalty::info(uid).await?;
+    let loyalty_logs = loyalty::history(uid, 1, None).await?["data"].take();
     let addons = commerce::addon_list(uid).await?;
     let custom_plan = commerce::custom_plan_catalogue().await?;
     Ok(inertia::render(
@@ -138,7 +141,7 @@ pub async fn invites_transfer(
     user: Authenticated<User>,
     Valid(form): Valid<TransferInput>,
 ) -> laravel::Result<Redirect> {
-    commerce::transfer_commission_to_wallet(user.id, form.amount).await?;
+    commissions::transfer_to_wallet(user.id, form.amount).await?;
     Ok(Redirect::to("/invites"))
 }
 
@@ -150,7 +153,7 @@ pub struct RedeemInput {
 }
 
 pub async fn redeem_code(user: Authenticated<User>, Valid(form): Valid<RedeemInput>) -> laravel::Result<Redirect> {
-    commerce::redeem_giftcard(user.id, &form.code).await?;
+    giftcards::redeem(user.id, &form.code).await?;
     Ok(Redirect::to("/invites"))
 }
 
@@ -158,15 +161,15 @@ pub async fn redeem_code(user: Authenticated<User>, Valid(form): Valid<RedeemInp
 #[validate(anyone)]
 pub struct LoyaltyRedeemInput {
     #[validate(required, max_length(16))]
-    kind: String,
-    pack: i64,
+    r#type: String,
+    size: i64,
 }
 
 pub async fn loyalty_redeem_web(
     user: Authenticated<User>,
     Valid(form): Valid<LoyaltyRedeemInput>,
 ) -> laravel::Result<Redirect> {
-    commerce::loyalty_redeem(user.id, &form.kind, form.pack).await?;
+    loyalty::redeem(user.id, &form.r#type, form.size).await?;
     Ok(Redirect::to("/invites"))
 }
 
@@ -1139,6 +1142,7 @@ pub struct AdminProductInput {
     description: Option<String>,
     #[validate(max_length(4000))]
     unlimited_data: Option<String>,
+    per_user_limit: Option<i64>,
 }
 
 pub async fn admin_product_create(
@@ -1170,6 +1174,7 @@ pub async fn admin_product_create(
         delivery_mode: mode,
         fields_json: r#"[{"key":"account","label":"مشخصات","type":"text","secret":false},{"key":"secret","label":"رمز","type":"secret","secret":true}]"#,
         unlimited_sealed,
+        per_user_limit: form.per_user_limit.filter(|limit| *limit > 0),
         show: true,
         sort: 0_i32,
     })
@@ -2447,8 +2452,7 @@ pub async fn admin_user_generate(
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| format!("Ir{}", &uuid::Uuid::new_v4().simple().to_string()[..10]));
     let pw_hash = hash::make(&raw_pw).await?;
-    let now = laravel::now().timestamp().as_second();
-    let days = form.days.unwrap_or(30).max(1);
+    let expires = laravel::now().timestamp().as_second() + form.days.unwrap_or(30).max(1) * 86_400;
     let mut created = 0usize;
     let mut last_email = String::new();
 
@@ -2466,15 +2470,7 @@ pub async fn admin_user_generate(
         if let Some(pid) = form.plan_id.filter(|&p| p > 0)
             && let Some(plan) = Plan::find(pid).await?
         {
-            create!(Subscription {
-                user_id: u.id,
-                plan_id: plan.id,
-                expires: now + days * 86_400,
-                quota_bytes: plan.quota_gib.saturating_mul(1_073_741_824),
-                used_bytes: 0_i64,
-                uploaded: 0_i64,
-            })
-            .await?;
+            delivery::hand_out(u.id, &plan, Lasts::Until(expires), None).await?;
         }
         last_email = email;
         created += 1;
@@ -2557,21 +2553,14 @@ pub async fn admin_user_update(
                 .quota_gb
                 .map(|g| g.max(0).saturating_mul(1_073_741_824))
                 .unwrap_or(sub.quota_bytes);
-            let expires = form
-                .expired_days
-                .map(|d| now + d.max(0) * 86_400)
-                .unwrap_or(sub.expires);
-            update!(sub { quota_bytes, expires }).await?;
+            update!(sub { quota_bytes }).await?;
+            if let Some(days) = form.expired_days {
+                delivery::set_expiry(&mut sub, now + days.max(0) * 86_400).await?;
+            }
         } else if let Some(first_plan) = Plan::query().order_by(Plan::id.asc()).first().await? {
-            create!(Subscription {
-                user_id: uid,
-                plan_id: first_plan.id,
-                expires: now + form.expired_days.unwrap_or(30).max(1) * 86_400,
-                quota_bytes: form.quota_gb.unwrap_or(first_plan.quota_gib).max(0) * 1_073_741_824,
-                used_bytes: 0_i64,
-                uploaded: 0_i64,
-            })
-            .await?;
+            let expires = now + form.expired_days.unwrap_or(30).max(1) * 86_400;
+            let quota_bytes = form.quota_gb.map(|gb| gb.max(0).saturating_mul(1_073_741_824));
+            delivery::hand_out(uid, &first_plan, Lasts::Until(expires), quota_bytes).await?;
         }
     }
     flash(&session, format!("اطلاعات کاربر #{uid} به‌روزرسانی شد."));
@@ -2594,13 +2583,8 @@ pub async fn admin_user_loyalty(
 ) -> laravel::Result<Redirect> {
     require_web_admin(user.id).await?;
     let _target = User::find_or_fail(uid).await?;
-    let reason = form
-        .reason
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("اصلاح توسط مدیر");
-    let after = commerce::admin_adjust_loyalty(uid, form.delta, reason).await?;
+    let note = loyalty::admin_note(user.id, form.reason.as_deref().unwrap_or(""));
+    let after = loyalty::adjust(uid, form.delta, &note).await?;
     flash(&session, format!("امتیاز وفاداری کاربر #{uid}: {after}"));
     Ok(admin_redirect("users").await)
 }

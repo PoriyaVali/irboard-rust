@@ -1,6 +1,10 @@
 use app::{
     models::{PlanExtra, Subscription, User, UserProfile},
-    services::{access, billing, commerce, platform, protocols},
+    services::{
+        access, billing, commerce,
+        delivery::{self, Lasts, Terms},
+        platform, protocols,
+    },
 };
 use laravel::testing::prelude::*;
 
@@ -41,17 +45,17 @@ async fn imported_permanent_subscription_keeps_usage_and_group(_app: Application
     assert_eq!(billing::balance(user.id).await?, -90);
     assert_eq!(sub.used_bytes, 384);
     assert!(access::active(&sub));
-    assert!(!commerce::wait_for_plan(&sub));
-    let next = commerce::apply_plan_to_user(
-        user.id,
-        sub.plan_id,
-        "onetime_price",
-        1024,
-        0,
-        None,
-        laravel::now().timestamp().as_second(),
-    )
-    .await?;
+    assert!(!delivery::wait_for_plan(&sub));
+    let terms = Terms {
+        plan_id: sub.plan_id,
+        quota_bytes: 1024,
+        lasts: Lasts::Forever,
+        group_id: profile.group_id,
+        device_limit: 4,
+        speed_limit: 0,
+        carry_over_days: false,
+    };
+    let next = delivery::apply(user.id, &terms, false, laravel::now().timestamp().as_second()).await?;
     assert_eq!(next.expires, 0);
     assert_eq!(next.quota_bytes, sub.quota_bytes - 384 + 1024);
     assert_eq!(next.used_bytes, 0);

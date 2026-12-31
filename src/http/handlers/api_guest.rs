@@ -1,6 +1,10 @@
 use crate::http::middleware::api_compat::parse_php_form_to_json;
 use crate::models::{AccessKey, InviteCode, MusicTrack, User};
-use crate::services::{auth_api, calendar, commerce, device, exchange, payments, platform, settings};
+use crate::services::{
+    auth_api, calendar, commerce,
+    delivery::{self, Lasts},
+    device, exchange, payments, platform, settings,
+};
 use axum::{
     body::Bytes,
     extract::{Path as UrlPath, Query as UrlQuery},
@@ -284,16 +288,8 @@ async fn create_account(headers: &HeaderMap, body: &Value, verified: bool) -> la
             && let Some(plan) = crate::models::Plan::find(try_plan_id as u64).await?
         {
             let hours = settings::get_i64("try_out_hour", 1).await?.max(1);
-            let now = laravel::now().timestamp().as_second();
-            create!(crate::models::Subscription {
-                user_id: user.id,
-                plan_id: plan.id,
-                expires: now + hours * 3600,
-                quota_bytes: plan.quota_gib * crate::services::protocols::BYTES_PER_GB,
-                used_bytes: 0_i64,
-                uploaded: 0_i64,
-            })
-            .await?;
+            let expires = laravel::now().timestamp().as_second() + hours * 3600;
+            delivery::hand_out(user.id, &plan, Lasts::Until(expires), None).await?;
         }
         Ok(user)
     })

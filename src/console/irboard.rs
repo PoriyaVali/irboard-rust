@@ -1,13 +1,19 @@
-use crate::models::{AccessKey, Node, Plan, User};
-use crate::services::payments::recovery::{self, Recovery};
-use crate::services::{access, commerce, content, exchange, payments, platform, settings};
+use crate::models::{AccessKey, Node, Order, Plan, User, UserProfile};
+use crate::services::payments::{
+    money,
+    recovery::{self, Recovery},
+};
+use crate::services::{
+    access, commerce, commissions, content, delivery, exchange, loyalty, loyalty_history, payments, platform, renewals,
+    settings,
+};
 use laravel::console::{Console, command};
 use laravel::model::update;
 
 /// Activate queued reserved plans for users whose current subscription expired or ran out of quota.
 #[command("reserved:activate")]
 async fn activate_reserved(console: &mut Console) -> laravel::Result<()> {
-    let n = commerce::activate_due_reserved_plans().await?;
+    let n = delivery::activate_due().await?;
     console.success(format!("Activated {n} reserved plan(s)."));
     Ok(())
 }
@@ -23,7 +29,7 @@ async fn expire_orders(console: &mut Console) -> laravel::Result<()> {
 /// Execute due wallet auto-renewals for opted-in users.
 #[command("renewal:check")]
 async fn check_renewals(console: &mut Console) -> laravel::Result<()> {
-    let n = commerce::run_auto_renewals().await?;
+    let n = renewals::run().await?;
     console.success(format!("Auto-renewed {n} subscription(s)."));
     Ok(())
 }
@@ -343,20 +349,124 @@ async fn reset_log_alias(console: &mut Console) -> laravel::Result<()> {
 /// Settle pending affiliate commissions on paid orders (PHP `check:commission` parity).
 #[command("check:commission")]
 async fn check_commission(console: &mut Console) -> laravel::Result<()> {
-    let report = commerce::check_commissions().await?;
+    let report = commissions::check().await?;
     console.line(serde_json::to_string_pretty(&report).unwrap_or_default());
     Ok(())
 }
 
-/// Backfill missing loyalty points for historical paid orders (dry-run unless `--apply`).
+/// Credit loyalty points for what customers bought before the club was switched on. Only reports
+/// unless `--apply` is given, and may be run again: nothing is credited twice.
 #[command("loyalty:backfill")]
 async fn loyalty_backfill(
     #[arg(long)] apply: bool,
+    /// Do not tell the customers on Telegram.
+    #[arg(long)]
+    no_notify: bool,
     #[arg(long)] user: Option<u64>,
+    /// How many Telegram messages to send in a second.
+    #[arg(long, default_value_t = 20)]
+    per_second: usize,
     console: &mut Console,
 ) -> laravel::Result<()> {
-    let report = commerce::loyalty_backfill(apply, user).await?;
-    console.line(serde_json::to_string_pretty(&report).unwrap_or_default());
+    let rules = loyalty::Rules::read().await?;
+    if apply && !rules.enabled {
+        return Err(laravel::Error::msg(
+            "امتیاز وفاداری در تنظیمات خاموش است؛ ابتدا آن را روشن کنید، بعد دوباره اجرا کنید.",
+        ));
+    }
+    let notify = !no_notify && !settings::get_or("telegram_bot_token", "").await?.trim().is_empty();
+    let carrying = loyalty_history::carrying_plans().await?;
+    let mut buyers = User::query().filter(
+        User::id.is_in(
+            Order::query()
+                .filter(Order::status.is_in(["paid", "completed", "discounted", "refunded"]))
+                .select_column(Order::user_id),
+        ),
+    );
+    if let Some(user) = user {
+        buyers = buyers.filter(User::id.eq(user));
+    }
+    let mut sum = loyalty_history::Earlier::default();
+    let (mut accounts, mut skipped, mut notices) = (0, 0, 0);
+    let mut top = Vec::new();
+    for buyer in buyers.order_by(User::id.asc()).get().await? {
+        let earlier = if apply {
+            loyalty_history::credit(buyer.id, &rules, &carrying, notify).await?
+        } else {
+            match UserProfile::first_where(UserProfile::user_id.eq(buyer.id)).await? {
+                Some(profile) => {
+                    let mut earlier = loyalty_history::of(&profile, &rules, &carrying).await?;
+                    earlier.notified = notify && earlier.counts() && profile.telegram_id.is_some() && !profile.banned;
+                    earlier
+                }
+                None => continue,
+            }
+        };
+        if earlier.orders + earlier.bonuses > 0 && earlier.total() <= 0 {
+            skipped += 1;
+            continue;
+        }
+        if !earlier.counts() {
+            continue;
+        }
+        if earlier.notified {
+            notices += 1;
+            if apply && notices % per_second.max(1) == 0 {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        }
+        accounts += 1;
+        sum.orders += earlier.orders;
+        sum.points += earlier.points;
+        sum.bonuses += earlier.bonuses;
+        sum.bonus += earlier.bonus;
+        top.push((buyer.id, buyer.email, earlier));
+    }
+
+    let count = |number: usize| money(number as i64);
+    console.line(if apply {
+        "امتیاز خریدهای قبلی ثبت شد."
+    } else {
+        "گزارش (چیزی ثبت نشد):"
+    });
+    console.line(format!("کاربران: {}", count(accounts)));
+    console.line(format!("خریدها: {} - امتیاز: {}", count(sum.orders), money(sum.points)));
+    console.line(format!(
+        "جایزه‌های خرید پشت‌سرهم: {} - امتیاز: {}",
+        count(sum.bonuses),
+        money(sum.bonus)
+    ));
+    let worth = match rules.point_toman {
+        0 => String::new(),
+        toman => format!(" (ارزش خرج‌کردن: {} تومان)", money(sum.total() * toman)),
+    };
+    console.line(format!("جمع امتیاز: {}{worth}", money(sum.total())));
+    if skipped > 0 {
+        console.line(format!(
+            "کنار گذاشته شد (جمع سابقه منفی یا صفر، به‌خاطر برگشت مبلغ به کیف پول): {}",
+            count(skipped)
+        ));
+    }
+    console.line(format!("پیام تلگرام: {}", count(notices)));
+    if !top.is_empty() {
+        top.sort_by_key(|(id, _, earlier)| (-earlier.total(), *id));
+        console.table(
+            ["id", "email", "خرید", "امتیاز خرید", "جایزه", "جمع"],
+            top.iter().take(10).map(|(id, email, earlier)| {
+                [
+                    id.to_string(),
+                    email.clone(),
+                    count(earlier.orders),
+                    money(earlier.points),
+                    money(earlier.bonus),
+                    money(earlier.total()),
+                ]
+            }),
+        );
+    }
+    if !apply && accounts > 0 {
+        console.line("برای ثبت: irboard-rust loyalty:backfill --apply");
+    }
     Ok(())
 }
 
@@ -385,7 +495,7 @@ async fn payment_audit(
 /// Summarize yesterday's auto-renewal count and revenue and notify admins on Telegram.
 #[command("renewal:daily-report")]
 async fn renewal_daily_report(console: &mut Console) -> laravel::Result<()> {
-    let report = commerce::renewal_daily_report().await?;
+    let report = renewals::daily_report().await?;
     console.line(serde_json::to_string_pretty(&report).unwrap_or_default());
     Ok(())
 }
@@ -419,7 +529,7 @@ async fn reset_user(
 /// Check auto-renewal readiness and flag opted-in users with insufficient balance.
 #[command("renewal:health")]
 async fn renewal_health(console: &mut Console) -> laravel::Result<()> {
-    let report = platform::renewal_health_report().await?;
+    let report = renewals::health().await?;
     console.line(serde_json::to_string_pretty(&report).unwrap_or_default());
     Ok(())
 }

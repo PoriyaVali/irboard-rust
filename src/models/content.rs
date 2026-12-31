@@ -38,6 +38,8 @@ pub struct Product {
     pub fields_json: String,
     #[serde(skip)]
     pub unlimited_sealed: Option<String>,
+    /// How many of it one customer may buy; nothing is no limit.
+    pub per_user_limit: Option<i64>,
     pub show: bool,
     pub sort: i32,
     pub created_at: Timestamp,

@@ -615,7 +615,9 @@ async fn telegram_sales_card_receipt_photo_and_admin_decisions(app: Application)
 
     // 2. Giftcard redemption & wallet deposit preset
     let gc_res = platform::handle_telegram_webhook(&msg_update(73001, "/giftcard GIFT-25K")).await?;
-    assert!(gc_res["reply"].as_str().unwrap().contains("موفقیت"));
+    let reply = gc_res["reply"].as_str().unwrap();
+    assert!(reply.starts_with("✅ گیفت کارت با موفقیت اعمال شد!"), "{reply}");
+    assert!(reply.contains("مبلغ 25,000 تومان"), "{reply}");
     assert_eq!(billing::balance(buyer.id).await?, 25_000);
 
     let dep_res = platform::handle_telegram_webhook(&cb_update(73001, "cb-dep", 2, "tg_charge_50000")).await?;

@@ -1,6 +1,6 @@
 use app::{
     models::{Administrator, CardPayment, OrderExtra, Payment, Plan, Posting, Subscription, User},
-    services::{auth_api, billing, commerce, settings},
+    services::{auth_api, billing, commissions, delivery, payments, settings},
 };
 use axum::http::HeaderMap;
 use laravel::{http::client, model::create, testing::prelude::*};
@@ -24,7 +24,7 @@ async fn custom_plan_gift_reserved_coupons_giftcards_invites_and_loyalty(app: Ap
     settings::set("loyalty_toman_per_point", "100").await?;
     settings::set("loyalty_gb_points", "10").await?;
     settings::set("custom_plan_enable", "1").await?;
-    settings::set("invite_commission_rate", "10").await?;
+    settings::set("invite_commission", "10").await?;
 
     // Link buyer under referrer
     let mut buyer_prof = auth_api::ensure_profile(buyer.id).await?;
@@ -71,7 +71,7 @@ async fn custom_plan_gift_reserved_coupons_giftcards_invites_and_loyalty(app: Ap
     })
     .await?;
 
-    // 1. Order with coupon -> pays 80,000 -> activates sub + awards L1 commission + loyalty points
+    // 1. Order with coupon -> pays 80,000 at the bank -> activates sub + loyalty points
     let o1 = app
         .post("/api/v1/user/order/save")
         .header("Authorization", &buyer_jwt)
@@ -79,23 +79,30 @@ async fn custom_plan_gift_reserved_coupons_giftcards_invites_and_loyalty(app: Ap
             "plan_id": plan.id,
             "period": "month_price",
             "coupon_code": "SAVE20",
+            "use_wallet": false,
         }))
         .await;
     o1.assert_ok();
     let trade1 = o1.json()["data"].as_str().unwrap().to_owned();
-    app.post("/api/v1/user/order/checkout")
-        .header("Authorization", &buyer_jwt)
-        .json(json!({ "trade_no": trade1 }))
-        .await
-        .assert_ok();
+    let paid = OrderExtra::first_where(OrderExtra::trade_no.eq(&trade1))
+        .await?
+        .unwrap();
+    payments::record_payment(paid.order_id, "bank-1").await?;
 
-    // Referrer received 10% of 80,000 = 8,000 commission -> transfer to wallet
-    let inv = app
-        .get("/api/v1/user/invite/fetch")
-        .header("Authorization", &ref_jwt)
-        .await;
-    inv.assert_ok();
-    assert_eq!(inv.json()["data"]["stat"][4], 8_000);
+    // The referrer's 10% of 80,000 waits for three days, then goes to the wallet
+    let earnings = async || {
+        let inv = app
+            .get("/api/v1/user/invite/fetch")
+            .header("Authorization", &ref_jwt)
+            .await;
+        inv.assert_ok();
+        inv.json()["data"]["stat"].take()
+    };
+    commissions::check().await?;
+    assert_eq!(earnings().await, json!([1, 0, 8_000, 10, 0]));
+    app.travel(73.hours());
+    commissions::check().await?;
+    assert_eq!(earnings().await, json!([1, 8_000, 0, 10, 8_000]));
     app.post("/api/v1/user/transfer")
         .header("Authorization", &ref_jwt)
         .json(json!({ "transfer_amount": 8_000 }))
@@ -140,7 +147,7 @@ async fn custom_plan_gift_reserved_coupons_giftcards_invites_and_loyalty(app: Ap
         expires: laravel::now().timestamp().as_second() - 10,
     })
     .await?;
-    assert_eq!(commerce::activate_due_reserved_plans().await?, 1);
+    assert_eq!(delivery::activate_due().await?, 1);
     let sub_after = Subscription::first_where(Subscription::user_id.eq(buyer.id))
         .await?
         .unwrap();
@@ -193,7 +200,7 @@ async fn custom_plan_gift_reserved_coupons_giftcards_invites_and_loyalty(app: Ap
     assert!(loy.json()["data"]["points"].as_i64().unwrap() >= 10);
     app.post("/api/v1/user/loyalty/redeem")
         .header("Authorization", &buyer_jwt)
-        .json(json!({ "kind": "gb", "pack": 1 }))
+        .json(json!({ "type": "gb", "size": 1 }))
         .await
         .assert_ok();
 

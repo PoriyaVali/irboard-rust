@@ -1,5 +1,5 @@
 use app::{
-    models::{Administrator, Order, Plan, Subscription, User},
+    models::{Administrator, Order, Plan, ReservedPlan, Subscription, User},
     services::billing::balance,
 };
 use laravel::{model::create, testing::prelude::*};
@@ -62,7 +62,10 @@ async fn wallet_checkout_retries_and_renewals(app: Application) -> laravel::Resu
         .acting_as(&user)
         .await
         .assert_redirect();
-    assert!(Subscription::find_or_fail(sub.id).await?.expires > sub.expires);
+    // The first month still runs: the second waits for it.
+    let waiting = ReservedPlan::query().first_or_fail().await?;
+    assert_eq!((waiting.user_id, waiting.status), (user.id, 0));
+    assert_eq!(Subscription::find_or_fail(sub.id).await?.expires, sub.expires);
     assert_eq!(balance(user.id).await?, 20);
     app.post(&save).acting_as(&user).await.assert_redirect();
     let cancel = Order::first_where(Order::status.eq("pending")).await?.unwrap();

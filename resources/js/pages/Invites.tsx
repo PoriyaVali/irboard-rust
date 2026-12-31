@@ -6,7 +6,8 @@ interface InviteCode {
     id: number;
     code: string;
     pv: number;
-    status: boolean;
+    /** 0 while the code can be used. */
+    status: number;
 }
 
 interface CommissionLog {
@@ -20,9 +21,16 @@ interface CommissionLog {
 interface LoyaltyLog {
     id: number;
     points: number;
-    balance_after: number;
-    reason: string;
-    reference: string;
+    balance: number;
+    type: string;
+    detail: string;
+}
+
+interface Reward {
+    type: 'gb' | 'day' | 'coupon';
+    size: number;
+    cost: number;
+    value?: number;
 }
 
 interface Addon {
@@ -40,10 +48,12 @@ interface Props {
     loyalty: {
         enabled: boolean;
         points: number;
-        streak: number;
-        gb_points: number;
-        day_points: number;
-        packs?: { gb?: number[]; day?: number[]; coupon?: number[] };
+        toman_per_point: number;
+        rewards: Reward[];
+        daily_limit: number;
+        redeemed_today: number;
+        coupon_days: number;
+        streak: { count: number; remaining: number; next_bonus: number; gap_days: number } | null;
     };
     loyalty_logs: LoyaltyLog[];
     addons: Addon[];
@@ -57,6 +67,39 @@ interface Props {
         model?: { base_usd?: number };
     };
 }
+
+const rewardName = (r: Reward) =>
+    r.type === 'gb'
+        ? `${number(r.size)} گیگابایت حجم`
+        : r.type === 'day'
+          ? `${number(r.size)} روز اشتراک`
+          : `کد تخفیف ${money(r.value ?? 0)}`;
+
+const why = (row: LoyaltyLog) => {
+    const size = () => number(parseInt(row.detail, 10) || 0);
+    switch (row.type) {
+        case 'order':
+            return row.points > 0 ? 'خرید' : 'برگشت مبلغ سفارش به کیف پول';
+        case 'history':
+            return row.points > 0 ? 'خرید قبلی' : 'برگشت مبلغ سفارش قبلی به کیف پول';
+        case 'gb':
+            return `${size()} گیگابایت حجم`;
+        case 'day':
+            return `${size()} روز اشتراک`;
+        case 'coupon':
+            return `کد تخفیف ${row.detail}`;
+        case 'streak':
+            return 'جایزهٔ خرید پشت‌سرهم';
+        case 'pay':
+            return `پرداخت سفارش ${row.detail}`;
+        case 'unpay':
+            return 'برگرداندن امتیاز از سفارش';
+        case 'refund':
+            return 'لغو سفارش';
+        default:
+            return 'اصلاح توسط پشتیبانی';
+    }
+};
 
 export default function Invites({
     commission_balance,
@@ -100,11 +143,11 @@ export default function Invites({
                 </div>
                 <div className="stat">
                     <p>زنجیره خرید متوالی</p>
-                    <strong>{number(loyalty.streak)} خرید</strong>
+                    <strong>{number(loyalty.streak?.count ?? 0)} خرید</strong>
                 </div>
                 <div className="stat">
                     <p>کدهای دعوت فعال</p>
-                    <strong>{number(codes.length)}</strong>
+                    <strong>{number(codes.filter((c) => c.status === 0).length)}</strong>
                 </div>
             </div>
 
@@ -123,7 +166,9 @@ export default function Invites({
                                 <strong dir="ltr">{c.code}</strong>
                                 <p>بازدید: {number(c.pv)}</p>
                             </div>
-                            <span className="badge">{c.status ? 'فعال' : 'غیرفعال'}</span>
+                            <span className={c.status === 0 ? 'badge' : 'badge muted'}>
+                                {c.status === 0 ? 'فعال' : 'استفاده شده'}
+                            </span>
                         </div>
                     ))}
 
@@ -184,37 +229,46 @@ export default function Invites({
                         ) : (
                             <>
                                 <p>
-                                    هر گیگابایت حجم: {number(loyalty.gb_points)} امتیاز · هر روز اشتراک:{' '}
-                                    {number(loyalty.day_points)} امتیاز
+                                    هر {money(loyalty.toman_per_point)} خرید یک امتیاز دارد. امروز{' '}
+                                    {number(loyalty.redeemed_today)} جایزه از {number(loyalty.daily_limit)} جایزهٔ روزانه
+                                    را گرفته‌اید؛ کد تخفیف {number(loyalty.coupon_days)} روز اعتبار دارد.
                                 </p>
-                                <Form action="/invites/loyalty/redeem" method="post" resetOnSuccess>
-                                    {({ processing }) => (
-                                        <>
-                                            <label>
-                                                نوع جایزه
-                                                <select name="kind" defaultValue="gb">
-                                                    <option value="gb">افزایش حجم (گیگابایت)</option>
-                                                    <option value="day">افزایش مدت (روز)</option>
-                                                    <option value="coupon">کد تخفیف خرید</option>
-                                                </select>
-                                            </label>
-                                            <label>
-                                                مقدار بسته (مثلاً 1، 5، 10 برای حجم یا 250 برای کد تخفیف)
-                                                <input name="pack" type="number" min={1} defaultValue={1} required />
-                                            </label>
-                                            <button disabled={processing}>تبدیل امتیاز</button>
-                                        </>
-                                    )}
-                                </Form>
+                                {loyalty.streak && loyalty.streak.next_bonus > 0 && (
+                                    <p>
+                                        {number(loyalty.streak.remaining)} خرید یا تمدید دیگر تا جایزهٔ{' '}
+                                        {number(loyalty.streak.next_bonus)} امتیاز
+                                    </p>
+                                )}
+                                {!loyalty.rewards.length && <p className="empty">فعلاً جایزه‌ای تعریف نشده است.</p>}
+                                {loyalty.rewards.map((r) => (
+                                    <div className="row" key={r.type + r.size}>
+                                        <div>
+                                            <strong>{rewardName(r)}</strong>
+                                            <p>{number(r.cost)} امتیاز</p>
+                                        </div>
+                                        <Link
+                                            as="button"
+                                            method="post"
+                                            href="/invites/loyalty/redeem"
+                                            data={{ type: r.type, size: r.size }}
+                                            disabled={r.cost > loyalty.points}
+                                            onBefore={() =>
+                                                window.confirm(`${number(r.cost)} امتیاز خرج ${rewardName(r)} شود؟`)
+                                            }
+                                        >
+                                            دریافت
+                                        </Link>
+                                    </div>
+                                ))}
                             </>
                         )}
                         {loyalty_logs.length > 0 && (
                             <div className="mt-4">
-                                {loyalty_logs.slice(0, 8).map((l) => (
+                                {loyalty_logs.map((l) => (
                                     <div className="row" key={l.id}>
                                         <div>
-                                            <strong>{l.reason || l.reference || 'امتیاز وفاداری'}</strong>
-                                            <p>موجودی پس از تراکنش: {number(l.balance_after)}</p>
+                                            <strong>{why(l)}</strong>
+                                            <p>موجودی پس از تراکنش: {number(l.balance)}</p>
                                         </div>
                                         <span className={l.points >= 0 ? 'badge' : 'badge muted'}>
                                             {l.points >= 0 ? `+${number(l.points)}` : number(l.points)}

@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { Form, Link, usePage } from '@inertiajs/react';
-import { Panel, number } from '../Panel';
+import { Panel, formatBytes, money, number } from '../Panel';
 
 interface Plan {
     id: number;
@@ -14,11 +14,13 @@ interface Order {
     id: number;
     name: string;
     amount: number;
-    status: 'pending' | 'cancelled' | 'paid';
+    status: string;
 }
 interface Props {
     plans: Plan[];
     orders: { data: Order[]; current_page: number; last_page: number };
+    /** What the wallet has paid of each order when it was placed. */
+    from_wallet: Record<string, number>;
     ledger: { id: number; amount: number; reference: string }[];
     admin: boolean;
     nodes: {
@@ -37,8 +39,31 @@ interface Props {
     balance: number;
     subscription: { expires: number; quota_bytes: number; used_bytes: number; plan_id: number } | null;
 }
-const money = (n: number) => n.toLocaleString('fa-IR') + ' ریال';
-const status = { pending: 'در انتظار پرداخت', paid: 'پرداخت شده', cancelled: 'لغو شده' };
+const status: Record<string, string> = {
+    pending: 'در انتظار پرداخت',
+    processing: 'در حال فعال‌سازی',
+    paid: 'پرداخت شده',
+    completed: 'پرداخت شده',
+    cancelled: 'لغو شده',
+    discounted: 'مبلغ آن در سفارش بعدی حساب شد',
+    refunded: 'مبلغ به کیف پول برگشت داده شد',
+};
+/** Why the wallet changed, by the beginning of the entry's reference. */
+const movements: [string, string][] = [
+    ['order:', 'پرداخت سفارش'],
+    ['order_wallet:', 'پرداخت سفارش'],
+    ['order_cancel_refund:', 'برگشت مبلغ سفارش لغوشده'],
+    ['order_surplus:', 'باقی‌ماندهٔ پلن قبلی'],
+    ['late_payment:', 'پرداختی که پس از لغو سفارش رسید'],
+    ['deposit:', 'شارژ کیف پول'],
+    ['commission', 'پورسانت دعوت'],
+    ['giftcard:', 'کارت هدیه'],
+    ['renewal:', 'تمدید خودکار'],
+    ['reseller:', 'فروش نمایندگی'],
+];
+const movement = (entry: { amount: number; reference: string }) =>
+    movements.find(([start]) => entry.reference.startsWith(start))?.[1] ??
+    (entry.amount < 0 ? 'کاهش اعتبار' : 'افزایش اعتبار');
 
 function Access({ link, available }: { link: string | null; available: boolean }) {
     const [status, setStatus] = useState('');
@@ -116,7 +141,7 @@ function Management() {
                                 <input name="quota_gib" type="number" min={1} max={1000000} required />
                             </label>
                             <label>
-                                قیمت به ریال
+                                قیمت به تومان
                                 <input name="price" type="number" min={0} max={1000000000000} required />
                             </label>
                             <button disabled={processing}>انتشار پلن</button>
@@ -138,7 +163,7 @@ function Management() {
                                 <input name="email" type="email" dir="ltr" required />
                             </label>
                             <label>
-                                مبلغ به ریال
+                                مبلغ به تومان
                                 <input name="amount" type="number" min={1} max={1000000000000} required />
                             </label>
                             <label>
@@ -158,6 +183,7 @@ function Management() {
 export default function Shop({
     plans,
     orders,
+    from_wallet,
     ledger,
     balance,
     subscription: sub,
@@ -217,14 +243,15 @@ export default function Shop({
                                     {plans.find((p) => p.id === sub.plan_id)?.name ?? 'پلن ' + number(sub.plan_id)}
                                 </strong>
                                 <p>
-                                    تاریخ پایان{' '}
-                                    {new Date(sub.expires * 1000).toLocaleDateString('fa-IR', {
-                                        timeZone: 'Asia/Tehran',
-                                    })}
+                                    {sub.expires === 0
+                                        ? 'بدون محدودیت زمانی'
+                                        : 'تاریخ پایان ' +
+                                          new Date(sub.expires * 1000).toLocaleDateString('fa-IR', {
+                                              timeZone: 'Asia/Tehran',
+                                          })}
                                 </p>
                                 <p>
-                                    مصرف {number(sub.used_bytes / 2 ** 30)} از {number(sub.quota_bytes / 2 ** 30)}{' '}
-                                    گیگابایت
+                                    مصرف {formatBytes(sub.used_bytes)} از {formatBytes(sub.quota_bytes)}
                                 </p>
                                 <Access key={link} link={link} available={available} />
                             </>
@@ -300,8 +327,9 @@ export default function Shop({
                                         {o.name} · {money(o.amount)}
                                     </strong>
                                     <p>
-                                        سفارش {number(o.id)} · {status[o.status]}
+                                        سفارش {number(o.id)} · {status[o.status] ?? o.status}
                                     </p>
+                                    {from_wallet[o.id] > 0 && <p>از کیف پول: {money(from_wallet[o.id])}</p>}
                                 </div>
                                 {o.status === 'pending' && (
                                     <div className="flex gap-2 flex-wrap">
@@ -310,10 +338,11 @@ export default function Shop({
                                             method="post"
                                             href={'/orders/' + o.id + '/pay'}
                                             onBefore={() =>
+                                                o.amount === 0 ||
                                                 window.confirm('مبلغ ' + money(o.amount) + ' از اعتبار حساب کسر شود؟')
                                             }
                                         >
-                                            پرداخت از اعتبار
+                                            {o.amount === 0 ? 'فعال‌سازی سفارش' : 'پرداخت از اعتبار'}
                                         </Link>
                                         <Link
                                             as="button"
@@ -342,7 +371,7 @@ export default function Shop({
                         {!ledger.length && <p>تراکنشی ثبت نشده است.</p>}
                         {ledger.map((entry) => (
                             <div className="row" key={entry.id}>
-                                <p>{entry.reference.startsWith('order:') ? 'پرداخت سفارش' : 'افزایش اعتبار'}</p>
+                                <p>{movement(entry)}</p>
                                 <b>{money(entry.amount)}</b>
                             </div>
                         ))}

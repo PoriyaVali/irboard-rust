@@ -1,6 +1,6 @@
 use app::{
     models::{Administrator, InviteCode, OrderExtra, Plan, Posting, Subscription, User},
-    services::{auth_api, commerce, settings},
+    services::{auth_api, commerce, giftcards, settings},
 };
 use axum::http::HeaderMap;
 use laravel::{
@@ -135,14 +135,14 @@ async fn fixed_gift_survives_price_and_quota_edits(app: Application) -> laravel:
         .json();
     assert_eq!(list["data"][0]["gift_status"], "available");
     assert_eq!(list["data"][0]["gift_code_type"], "coupon");
-    commerce::redeem_giftcard(recipient.id, &code).await?;
+    giftcards::redeem(recipient.id, &code).await?;
     let detail = app
         .get(format!("/api/v1/user/order/detail?trade_no={}", extra.trade_no))
         .header("Authorization", &token)
         .await
         .json();
     assert_eq!(detail["data"]["gift_status"], "redeemed");
-    assert!(commerce::redeem_giftcard(recipient.id, &code).await.is_err());
+    assert!(giftcards::redeem(recipient.id, &code).await.is_err());
     let sub = Subscription::first_where(Subscription::user_id.eq(recipient.id))
         .await?
         .unwrap();

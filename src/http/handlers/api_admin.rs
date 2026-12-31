@@ -1,16 +1,18 @@
 use crate::models::{
     Administrator, AgentItem, AgentSource, AppBanner, AppCatalogItem, BotChannel, BotText, CardPayment, Coupon,
-    DailyStat, DeviceBan, Giftcard, KnowledgeArticle, LoyaltyLog, MusicSection, MusicSectionTrack, MusicTrack, Node,
-    NodeExtra, Notice, Order, OrderExtra, Payment, Plan, PlanExtra, Posting, Product, ProductDelivery, ProductItem,
-    ReservedPlan, ServerGroup, ServerRoute, Subscription, Ticket, TicketMessage, TunnelMap, User, UserGroup,
-    UserGroupUsage, UserNetwork, UserProfile,
+    DailyStat, DeviceBan, Giftcard, KnowledgeArticle, MusicSection, MusicSectionTrack, MusicTrack, Node, NodeExtra,
+    Notice, Order, OrderExtra, Payment, Plan, PlanExtra, Posting, Product, ProductDelivery, ProductItem, ReservedPlan,
+    ServerGroup, ServerRoute, Subscription, Ticket, TicketMessage, TunnelMap, User, UserGroup, UserGroupUsage,
+    UserNetwork, UserProfile,
 };
 use crate::services::payments::{
     self, cards, methods, receipts,
     recovery::{self, Recovery},
 };
 use crate::services::{
-    access, auth_api, billing, commerce, content, device, exchange, logging, media_meta, platform, protocols, settings,
+    access, auth_api, billing, commerce, content,
+    delivery::{self, Lasts},
+    device, exchange, logging, loyalty, media_meta, plan_credit, platform, protocols, settings,
 };
 use axum::{
     extract::{Path as UrlPath, Query as UrlQuery},
@@ -1436,6 +1438,7 @@ pub async fn user_fetch(
             "balance": bal,
             "commission_balance": p.map(|x| x.commission_balance).unwrap_or(0),
             "commission_rate": p.and_then(|x| x.commission_rate),
+            "commission_type": p.and_then(|x| x.commission_type).unwrap_or(0),
             "invite_user_id": p.and_then(|x| x.invite_user_id),
             "telegram_id": p.and_then(|x| x.telegram_id),
             "is_admin": is_admin,
@@ -1525,6 +1528,10 @@ pub async fn user_by_id(
             val
         })
         .collect();
+    let inviter = match p.invite_user_id {
+        Some(id) => User::find(id as u64).await?,
+        None => None,
+    };
     let networks = UserNetwork::query()
         .filter(UserNetwork::user_id.eq(u.id))
         .order_by(UserNetwork::seen_at.desc())
@@ -1542,7 +1549,9 @@ pub async fn user_by_id(
             "balance": bal,
             "commission_balance": p.commission_balance,
             "commission_rate": p.commission_rate,
+            "commission_type": p.commission_type.unwrap_or(0),
             "invite_user_id": p.invite_user_id,
+            "invite_user": inviter.map(|inviter| json!({ "id": inviter.id, "email": inviter.email })),
             "telegram_id": p.telegram_id,
             "discount": p.discount,
             "device_limit": p.device_limit,
@@ -1631,10 +1640,24 @@ pub async fn user_update(headers: HeaderMap, axum::Json(body): axum::Json<Value>
         Some(v) => j_i64(v).map(|n| n.clamp(0, 100) as i32),
         None => prof.commission_rate,
     };
-    let invite_user_id = match body.get("invite_user_id") {
-        Some(v) if val_is_explicit_clear(v) => None,
-        Some(v) => j_i64(v).filter(|&n| n > 0 && n != id as i64),
-        None => prof.invite_user_id,
+    let commission_type = match body.get("commission_type") {
+        Some(v) => j_i64(v).map(|kind| kind.clamp(0, 2) as i32),
+        None => prof.commission_type,
+    };
+    let invite_user_id = match (body.get("invite_user_id"), body.get("invite_user_email")) {
+        (Some(v), _) if val_is_explicit_clear(v) => None,
+        (Some(v), _) => j_i64(v).filter(|&n| n > 0 && n != id as i64),
+        (None, Some(v)) if val_is_explicit_clear(v) => None,
+        // An address nobody has leaves the inviter as it was.
+        (None, Some(v)) => match v.as_str().map(|email| email.trim().to_ascii_lowercase()) {
+            Some(email) => User::first_where(User::email.eq(&email))
+                .await?
+                .map(|inviter| inviter.id as i64)
+                .filter(|&inviter| inviter != id as i64)
+                .or(prof.invite_user_id),
+            None => prof.invite_user_id,
+        },
+        (None, None) => prof.invite_user_id,
     };
     let telegram_id = match body.get("telegram_id") {
         Some(v) if val_is_explicit_clear(v) => None,
@@ -1654,6 +1677,7 @@ pub async fn user_update(headers: HeaderMap, axum::Json(body): axum::Json<Value>
         speed_limit,
         commission_balance,
         commission_rate,
+        commission_type,
         invite_user_id,
         telegram_id,
         remarks: &remarks,
@@ -1697,87 +1721,70 @@ pub async fn user_update(headers: HeaderMap, axum::Json(body): axum::Json<Value>
             auth_api::revoke_all_sessions(id).await?;
         }
     }
-    if let Some(raw_pid) = body.get("plan_id")
-        && val_is_explicit_clear(raw_pid)
-    {
-        Subscription::query()
-            .filter(Subscription::user_id.eq(id))
-            .delete()
-            .await?;
-    } else if let Some(pid) = body.get("plan_id").and_then(j_u64).filter(|&p| p > 0)
-        && let Some(plan) = Plan::find(pid).await?
-    {
-        let now = laravel::now().timestamp().as_second();
-        let quota_bytes = body
-            .get("transfer_enable")
-            .and_then(j_i64)
-            .filter(|&q| q >= 0)
-            .unwrap_or(plan.quota_gib * protocols::BYTES_PER_GB);
-        let expires = match body.get("expired_at") {
-            Some(v) if val_is_explicit_clear(v) => 0,
-            Some(v) => j_i64(v).unwrap_or(now + i64::from(plan.months) * 30 * 86_400),
-            None => now + i64::from(plan.months) * 30 * 86_400,
-        };
-        if let Some(mut sub) = Subscription::first_where(Subscription::user_id.eq(id)).await? {
-            let uploaded = body.get("u").and_then(j_i64).unwrap_or(sub.uploaded).max(0);
-            let used_bytes = if let Some(d) = body.get("d").and_then(j_i64) {
-                uploaded + d.max(0)
-            } else {
-                sub.used_bytes
-            };
-            update!(sub {
-                plan_id: pid,
-                quota_bytes,
-                expires,
-                uploaded,
-                used_bytes,
-            })
-            .await?;
-        } else {
-            let days = if expires > now {
-                ((expires - now) / 86_400).max(1) as i32
-            } else {
-                plan.months * 30
-            };
-            commerce::apply_plan_to_user(id, pid, "month_price", quota_bytes, days, Some(plan.months), now).await?;
-            if expires == 0
-                && let Some(mut sub) = Subscription::first_where(Subscription::user_id.eq(id)).await?
-            {
-                update!(sub { expires: 0_i64 }).await?;
-            }
-        }
-    } else if let Some(mut sub) = Subscription::first_where(Subscription::user_id.eq(id)).await? {
-        let quota_bytes = body
-            .get("transfer_enable")
-            .and_then(j_i64)
-            .filter(|&q| q >= 0)
-            .unwrap_or(sub.quota_bytes);
-        let expires = match body.get("expired_at") {
-            Some(v) if val_is_explicit_clear(v) => 0,
-            Some(v) => j_i64(v).unwrap_or(sub.expires),
-            None => sub.expires,
-        };
-        let uploaded = body.get("u").and_then(j_i64).unwrap_or(sub.uploaded).max(0);
-        let used_bytes = if let Some(d) = body.get("d").and_then(j_i64) {
-            uploaded + d.max(0)
-        } else {
-            sub.used_bytes
-        };
-        if quota_bytes != sub.quota_bytes
-            || expires != sub.expires
-            || uploaded != sub.uploaded
-            || used_bytes != sub.used_bytes
-        {
-            update!(sub {
-                quota_bytes,
-                expires,
-                uploaded,
-                used_bytes,
-            })
-            .await?;
-        }
-    }
+    edit_subscription(id, &body).await?;
     Ok(Json(json!({ "data": true })))
+}
+
+/// The part of an admin's user form that is about the subscription. Only what the form names is
+/// changed: an edit without an end date leaves the one there is.
+async fn edit_subscription(id: u64, body: &Value) -> laravel::Result<()> {
+    let sub = Subscription::first_where(Subscription::user_id.eq(id)).await?;
+    let plan = match body.get("plan_id") {
+        Some(v) if val_is_explicit_clear(v) || j_u64(v) == Some(0) => {
+            Subscription::query()
+                .filter(Subscription::user_id.eq(id))
+                .delete()
+                .await?;
+            let mut profile = auth_api::ensure_profile(id).await?;
+            update!(profile { group_id: None::<i64> }).await?;
+            return Ok(());
+        }
+        Some(v) => match j_u64(v) {
+            Some(id) => Some(
+                Plan::find(id)
+                    .await?
+                    .ok_or_else(|| laravel::abort_with(404, "پلن اشتراک یافت نشد."))?,
+            ),
+            None => return Err(laravel::abort_with(422, "پلن اشتراک دارای فرمت نادرست است.")),
+        },
+        None => None,
+    };
+    let quota_bytes = body.get("transfer_enable").and_then(j_i64).filter(|&quota| quota >= 0);
+    let expires = match body.get("expired_at") {
+        Some(v) if val_is_explicit_clear(v) => Some(0),
+        Some(v) => j_i64(v).map(|at| at.max(0)),
+        None => None,
+    };
+    let mut sub = match (sub, plan) {
+        (Some(mut sub), plan) => {
+            if let Some(plan) = plan {
+                delivery::switch_plan(&mut sub, plan.id).await?;
+            }
+            if let Some(expires) = expires.filter(|expires| *expires != sub.expires) {
+                delivery::set_expiry(&mut sub, expires).await?;
+            }
+            sub
+        }
+        (None, Some(plan)) => {
+            let lasts = expires.map_or(Lasts::Months(plan.months), Lasts::Until);
+            delivery::hand_out(id, &plan, lasts, quota_bytes).await?
+        }
+        (None, None) => return Ok(()),
+    };
+    let uploaded = body.get("u").and_then(j_i64).unwrap_or(sub.uploaded).max(0);
+    let downloaded = body
+        .get("d")
+        .and_then(j_i64)
+        .unwrap_or(sub.used_bytes - sub.uploaded)
+        .max(0);
+    let quota_bytes = quota_bytes.unwrap_or(sub.quota_bytes);
+    update!(sub {
+        quota_bytes,
+        uploaded,
+        used_bytes: uploaded + downloaded,
+    })
+    .await?;
+    Ok(())
 }
 
 pub async fn user_generate(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
@@ -1789,8 +1796,14 @@ pub async fn user_generate(headers: HeaderMap, axum::Json(body): axum::Json<Valu
         .unwrap_or("example.org");
     let prefix = body.get("email_prefix").and_then(Value::as_str).unwrap_or("user");
     let password = body.get("password").and_then(Value::as_str).unwrap_or("Irboard-2026");
-    let plan_id = body.get("plan_id").and_then(j_u64);
-    let now = laravel::now().timestamp().as_second();
+    let plan = match body.get("plan_id").and_then(j_u64).filter(|&id| id > 0) {
+        Some(id) => Some(
+            Plan::find(id)
+                .await?
+                .ok_or_else(|| laravel::abort_with(404, "پلن اشتراک یافت نشد."))?,
+        ),
+        None => None,
+    };
     let mut created = Vec::new();
     for i in 0..count {
         let email = if count == 1
@@ -1816,19 +1829,8 @@ pub async fn user_generate(headers: HeaderMap, axum::Json(body): axum::Json<Valu
         .await?;
         auth_api::ensure_profile(u.id).await?;
         auth_api::ensure_access_key(u.id).await?;
-        if let Some(pid) = plan_id
-            && let Some(p) = Plan::find(pid).await?
-        {
-            commerce::apply_plan_to_user(
-                u.id,
-                p.id,
-                "month_price",
-                p.quota_gib * protocols::BYTES_PER_GB,
-                p.months * 30,
-                Some(p.months),
-                now,
-            )
-            .await?;
+        if let Some(plan) = &plan {
+            delivery::hand_out(u.id, plan, Lasts::Months(plan.months), None).await?;
         }
         created.push(json!({ "id": u.id, "email": u.email }));
     }
@@ -2048,34 +2050,23 @@ pub async fn user_loyalty_fetch(
 ) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
     let uid = q.get("user_id").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    User::find_or_fail(uid).await?;
     let prof = auth_api::ensure_profile(uid).await?;
-    let logs = LoyaltyLog::query()
-        .filter(LoyaltyLog::user_id.eq(uid))
-        .order_by(LoyaltyLog::id.desc())
-        .limit(50)
-        .get()
-        .await?;
-    let total = logs.len();
-    Ok(Json(json!({
-        "data": { "points": prof.loyalty_points, "streak": prof.loyalty_streak, "logs": logs, "total": total },
-        "points": prof.loyalty_points,
-        "total": total,
-    })))
+    let page = q.get("page").and_then(|page| page.parse().ok()).unwrap_or(1);
+    let mut history = loyalty::history(uid, page, Some(20)).await?;
+    history["points"] = json!(prof.loyalty_points);
+    Ok(Json(history))
 }
 
 pub async fn user_loyalty_adjust(
     headers: HeaderMap,
     axum::Json(body): axum::Json<Value>,
 ) -> laravel::Result<Json<Value>> {
-    let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
-    let uid = body.get("user_id").and_then(Value::as_u64).unwrap_or(0);
-    let delta = body.get("points").and_then(Value::as_i64).unwrap_or(0);
-    let reason = body
-        .get("reason")
-        .or_else(|| body.get("note"))
-        .and_then(Value::as_str)
-        .unwrap_or("اصلاح مدیریت");
-    let next = commerce::admin_adjust_loyalty(uid, delta, reason).await?;
+    let admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
+    let uid = body.get("user_id").and_then(j_u64).unwrap_or(0);
+    let points = body.get("points").and_then(j_i64).unwrap_or(0);
+    let note = body.get("note").and_then(Value::as_str).unwrap_or("");
+    let next = loyalty::adjust(uid, points, &loyalty::admin_note(admin.user.id, note)).await?;
     Ok(Json(json!({ "data": { "points": next } })))
 }
 
@@ -2812,11 +2803,16 @@ pub async fn order_fetch(
                 "discount_amount": ex.map(|e| e.discount_amount).unwrap_or(0),
                 "balance_amount": ex.map(|e| e.balance_amount).unwrap_or(0),
                 "surplus_amount": ex.map(|e| e.surplus_amount).unwrap_or(0),
+                "surplus_order_ids": ex.map(plan_credit::order_ids).filter(|ids| !ids.is_empty()),
                 "refund_amount": ex.map(|e| e.refund_amount).unwrap_or(0),
+                "loyalty_points": ex.map(|e| e.loyalty_points).unwrap_or(0),
+                "loyalty_amount": ex.map(|e| e.loyalty_amount).unwrap_or(0),
+                "is_gift": ex.is_some_and(|e| e.is_gift),
                 "callback_no": ex.and_then(|e| e.callback_no.clone()),
                 "paid_at": ex.and_then(|e| e.paid_at),
                 "commission_status": ex.map(|e| e.commission_status).unwrap_or(0),
                 "commission_balance": ex.map(|e| e.commission_balance).unwrap_or(0),
+                "actual_commission_balance": ex.and_then(|e| e.actual_commission_balance),
                 "invite_user_id": ex.and_then(|e| e.invite_user_id),
                 "status": commerce::order_status_code(&o.status),
                 "status_text": o.status,
@@ -2859,6 +2855,21 @@ pub async fn order_detail(headers: HeaderMap, axum::Json(body): axum::Json<Value
     let ex = OrderExtra::first_where(OrderExtra::order_id.eq(o.id)).await?;
     let user = User::find(o.user_id).await?;
     let user_email = user.as_ref().map(|u| u.email.clone());
+    let credited: Vec<Value> = Order::query()
+        .filter(Order::id.is_in(ex.as_ref().map(plan_credit::order_ids).unwrap_or_default()))
+        .get()
+        .await?
+        .iter()
+        .map(|order| {
+            json!({
+                "id": order.id,
+                "name": order.name,
+                "total_amount": order.amount,
+                "status": commerce::order_status_code(&order.status),
+                "created_at": order.created_at.as_second(),
+            })
+        })
+        .collect();
     let comms = crate::models::CommissionLog::query()
         .filter(crate::models::CommissionLog::trade_no.eq(ex.as_ref().map(|e| e.trade_no.as_str()).unwrap_or("")))
         .get()
@@ -2876,11 +2887,17 @@ pub async fn order_detail(headers: HeaderMap, axum::Json(body): axum::Json<Value
             "discount_amount": ex.as_ref().map(|e| e.discount_amount).unwrap_or(0),
             "balance_amount": ex.as_ref().map(|e| e.balance_amount).unwrap_or(0),
             "surplus_amount": ex.as_ref().map(|e| e.surplus_amount).unwrap_or(0),
+            "surplus_order_ids": ex.as_ref().map(plan_credit::order_ids).filter(|ids| !ids.is_empty()),
+            "surplus_orders": credited,
             "refund_amount": ex.as_ref().map(|e| e.refund_amount).unwrap_or(0),
+            "loyalty_points": ex.as_ref().map(|e| e.loyalty_points).unwrap_or(0),
+            "loyalty_amount": ex.as_ref().map(|e| e.loyalty_amount).unwrap_or(0),
+            "is_gift": ex.as_ref().is_some_and(|e| e.is_gift),
             "callback_no": ex.as_ref().and_then(|e| e.callback_no.clone()),
             "paid_at": ex.as_ref().and_then(|e| e.paid_at),
             "commission_status": ex.as_ref().map(|e| e.commission_status).unwrap_or(0),
             "commission_balance": ex.as_ref().map(|e| e.commission_balance).unwrap_or(0),
+            "actual_commission_balance": ex.as_ref().and_then(|e| e.actual_commission_balance),
             "invite_user_id": ex.as_ref().and_then(|e| e.invite_user_id),
             "status": commerce::order_status_code(&o.status),
             "status_text": o.status,
@@ -3512,6 +3529,7 @@ pub async fn product_fetch(
                 "delivery_mode": p.delivery_mode,
                 "fields": serde_json::from_str::<Value>(&p.fields_json).unwrap_or_else(|_| json!([])),
                 "stock": *stocks.get(&p.id).unwrap_or(&0),
+                "per_user_limit": p.per_user_limit,
                 "show": p.show,
                 "sort": p.sort,
             })
@@ -3552,6 +3570,8 @@ pub async fn product_save(headers: HeaderMap, axum::Json(body): axum::Json<Value
     };
     let show = body.get("show").and_then(j_bool).unwrap_or(true);
     let sort = body.get("sort").and_then(Value::as_i64).unwrap_or(0) as i32;
+    // How many one account may buy; none, or 0, is no limit.
+    let per_user_limit = body.get("per_user_limit").and_then(j_i64).filter(|limit| *limit > 0);
     let prod = if let Some(id) = body.get("id").and_then(Value::as_u64) {
         let mut p = Product::find_or_fail(id).await?;
         let next_sealed = unlimited_sealed.or(p.unlimited_sealed.clone());
@@ -3563,6 +3583,7 @@ pub async fn product_save(headers: HeaderMap, axum::Json(body): axum::Json<Value
             delivery_mode: mode,
             fields_json: &fields_json,
             unlimited_sealed: next_sealed,
+            per_user_limit,
             show,
             sort,
         })
@@ -3578,6 +3599,7 @@ pub async fn product_save(headers: HeaderMap, axum::Json(body): axum::Json<Value
             delivery_mode: mode,
             fields_json: &fields_json,
             unlimited_sealed,
+            per_user_limit,
             show,
             sort,
         })

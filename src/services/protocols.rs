@@ -4,12 +4,10 @@ use crate::models::{
 };
 use crate::services::{access, node_crypto, settings};
 use base64::prelude::{BASE64_STANDARD, BASE64_URL_SAFE_NO_PAD, Engine as _};
-use icu_calendar::{Date, cal::Persian};
 use laravel::{
     db,
     model::{create, update},
     prelude::*,
-    time::Timestamp,
 };
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::{Map, Value, json};
@@ -1656,18 +1654,7 @@ pub async fn user_alive_ips(user_id: u64) -> laravel::Result<(i32, Vec<String>)>
 }
 
 fn jalali_date(ts: i64) -> String {
-    if let Ok(z) = Timestamp::from_second(ts).and_then(|t| t.in_tz("Asia/Tehran"))
-        && let Ok(iso) = Date::try_new_iso(z.year().into(), z.month() as u8, z.day() as u8)
-    {
-        let p = iso.to_calendar(Persian);
-        return format!(
-            "{:04}-{:02}-{:02}",
-            p.year().extended_year(),
-            p.month().ordinal,
-            p.day_of_month().0
-        );
-    }
-    "نامعلوم".into()
+    super::calendar::jalali(ts).replace('/', "-")
 }
 
 fn effective_protocol(full: &FullNode) -> String {

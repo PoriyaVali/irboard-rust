@@ -1,10 +1,13 @@
 use crate::models::{
-    ApiSession, CardPayment, CommissionLog, Coupon, InviteCode, KnowledgeArticle, LoyaltyLog, MusicLike, MusicTrack,
-    Notice, Order, OrderExtra, Payment, Plan, PlanExtra, ProductDelivery, ReservedPlan, StatUserDevice, Subscription,
-    Ticket, TicketMessage, TrafficLog, User,
+    ApiSession, CardPayment, CommissionLog, InviteCode, KnowledgeArticle, MusicLike, MusicTrack, Notice, Order,
+    OrderExtra, Payment, Plan, PlanExtra, ProductDelivery, ReservedPlan, StatUserDevice, Subscription, Ticket,
+    TicketMessage, TrafficLog, User,
 };
 use crate::services::payments::{self, Checkout, cards, receipts};
-use crate::services::{access, auth_api, billing, commerce, content, platform, protocols, settings};
+use crate::services::{
+    access, auth_api, billing, commerce, commissions, content, giftcards, loyalty, order_view, platform, protocols,
+    settings,
+};
 use axum::{
     extract::Query as UrlQuery,
     http::{HeaderMap, header},
@@ -353,7 +356,7 @@ pub async fn transfer_commission(
 ) -> laravel::Result<Json<Value>> {
     let auth = auth_api::authenticate(&headers, body.get("auth_data").and_then(Value::as_str)).await?;
     let amount = body.get("transfer_amount").and_then(Value::as_i64).unwrap_or(0);
-    commerce::transfer_commission_to_wallet(auth.user.id, amount).await?;
+    commissions::transfer_to_wallet(auth.user.id, amount).await?;
     Ok(Json(json!({ "data": true })))
 }
 
@@ -364,12 +367,7 @@ pub async fn redeem_giftcard(headers: HeaderMap, axum::Json(body): axum::Json<Va
         .or_else(|| body.get("code"))
         .and_then(Value::as_str)
         .ok_or_else(|| laravel::abort_with(422, "کد هدیه الزامی است."))?;
-    let res = commerce::redeem_giftcard(auth.user.id, code).await?;
-    Ok(Json(json!({
-        "data": res,
-        "type": res.get("type").cloned().unwrap_or(Value::Null),
-        "value": res.get("value").cloned().unwrap_or(Value::Null),
-    })))
+    Ok(Json(giftcards::redeem(auth.user.id, code).await?.answer()))
 }
 
 pub async fn reserved_plans(
@@ -543,10 +541,13 @@ pub async fn plan_custom_quote(
 
 pub async fn order_save(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
     let auth = auth_api::authenticate(&headers, body.get("auth_data").and_then(Value::as_str)).await?;
-    let plan_id = body.get("plan_id").and_then(Value::as_u64).unwrap_or(0);
+    let plan_id = body.get("plan_id").and_then(protocols::val_to_u64).unwrap_or(0);
     let period = body.get("period").and_then(Value::as_str).unwrap_or("month_price");
     let coupon = body.get("coupon_code").and_then(Value::as_str);
-    let deposit_amount = body.get("deposit_amount").and_then(Value::as_i64);
+    // A fraction of a toman is refused, not rounded.
+    let deposit_amount = body
+        .get("deposit_amount")
+        .and_then(|amount| amount.as_i64().or_else(|| amount.as_str()?.trim().parse().ok()));
     let is_gift = body.get("is_gift").and_then(j_bool).unwrap_or(false);
     let source = body.get("source").and_then(Value::as_str).unwrap_or("api");
     let use_wallet = body.get("use_wallet").and_then(j_bool).unwrap_or(true);
@@ -580,7 +581,7 @@ pub async fn order_save_custom(
         .get("quote_token")
         .and_then(Value::as_str)
         .ok_or_else(|| laravel::abort_with(422, "توکن قیمت‌گذاری الزامی است."))?;
-    let use_wallet = body.get("use_wallet").and_then(j_bool).unwrap_or(false);
+    let use_wallet = body.get("use_wallet").and_then(j_bool).unwrap_or(true);
     let is_gift = body.get("is_gift").and_then(j_bool).unwrap_or(false);
     let source = body.get("source").and_then(Value::as_str).unwrap_or("api");
     let (_order, extra) = commerce::create_custom_order(auth.user.id, token, use_wallet, is_gift, source).await?;
@@ -608,7 +609,7 @@ pub async fn order_checkout(headers: HeaderMap, axum::Json(body): axum::Json<Val
     if order.user_id != auth.user.id {
         return Err(laravel::abort_with(403, "دسترسی غیرمجاز"));
     }
-    if order.status == "paid" {
+    if commerce::order_status_code(&order.status) == 3 {
         return Ok(Json(json!({ "type": -1, "data": true })));
     }
     if order.status != "pending" {
@@ -633,103 +634,16 @@ pub async fn order_checkout(headers: HeaderMap, axum::Json(body): axum::Json<Val
     Ok(Json(json!({ "type": kind, "data": data })))
 }
 
-fn gift_receipt<'a>(
-    status: &str,
-    extra: Option<&'a OrderExtra>,
-    coupon: Option<&'a Coupon>,
-) -> (Option<&'a str>, Option<&'static str>, Option<&'static str>) {
-    let Some(extra) = extra.filter(|e| e.is_gift) else {
-        return (None, None, None);
-    };
-    if status == "paid"
-        && extra.gift_coupon_id.is_some()
-        && let Some(code) = extra.gift_code.as_deref().or_else(|| coupon.map(|c| c.code.as_str()))
-    {
-        let state = match coupon {
-            None => "unavailable",
-            Some(c) if c.limit_use.is_some_and(|n| c.used_count >= n) => "redeemed",
-            Some(_) => "available",
-        };
-        return (Some(code), Some("coupon"), Some(state));
-    }
-    (
-        None,
-        None,
-        Some(match status {
-            "cancelled" => "cancelled",
-            "refunded" => "refunded",
-            _ => "pending",
-        }),
-    )
-}
-
 pub async fn order_fetch(
     headers: HeaderMap,
     UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
 ) -> laravel::Result<Json<Value>> {
     let auth = auth_api::authenticate(&headers, q_auth(&q)).await?;
-    let status_filter = q
+    let status = q
         .get("status")
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let orders = Order::query()
-        .filter(Order::user_id.eq(auth.user.id))
-        .order_by(Order::id.desc())
-        .get()
-        .await?;
-    let extras: BTreeMap<u64, OrderExtra> = OrderExtra::query()
-        .filter(OrderExtra::order_id.is_in(orders.iter().map(|o| o.id).collect::<Vec<_>>()))
-        .get()
-        .await?
-        .into_iter()
-        .map(|e| (e.order_id, e))
-        .collect();
-    let ids = extras
-        .values()
-        .filter_map(|e| e.gift_coupon_id.map(|id| id as u64))
-        .collect::<Vec<_>>();
-    let coupons: BTreeMap<_, _> = Coupon::query()
-        .filter(Coupon::id.is_in(ids))
-        .get()
-        .await?
-        .into_iter()
-        .map(|c| (c.id as i64, c))
-        .collect();
-    let list: Vec<Value> = orders
-        .into_iter()
-        .filter_map(|o| {
-            let ex = extras.get(&o.id);
-            let coupon = ex.and_then(|e| e.gift_coupon_id).and_then(|id| coupons.get(&id));
-            let (code, kind, state) = gift_receipt(&o.status, ex, coupon);
-            let status_code = commerce::order_status_code(&o.status);
-            if let Some(sf) = status_filter {
-                let matched = match sf.parse::<i32>() {
-                    Ok(code) => code == status_code,
-                    Err(_) => o.status.eq_ignore_ascii_case(sf),
-                };
-                if !matched {
-                    return None;
-                }
-            }
-            Some(json!({
-                "trade_no": ex.map(|e| e.trade_no.clone()).unwrap_or_else(|| format!("ORD{}", o.id)),
-                "plan_id": o.plan_id,
-                "name": o.name,
-                "period": ex.map(|e| e.period.clone()).unwrap_or_else(|| "month_price".into()),
-                "type": ex.map(|e| e.order_type).unwrap_or(1),
-                "total_amount": o.amount,
-                "status": status_code,
-                "status_text": o.status,
-                "is_gift": ex.map(|e| e.is_gift).unwrap_or(false),
-                "gift_code": code,
-                "gift_code_type": kind,
-                "gift_status": state,
-                "created_at": o.created_at.as_second(),
-            }))
-        })
-        .collect();
-    Ok(Json(json!({ "data": list })))
+        .map(|status| status.trim())
+        .filter(|status| !status.is_empty());
+    Ok(Json(json!({ "data": order_view::list(auth.user.id, status).await? })))
 }
 
 pub async fn order_detail(
@@ -740,57 +654,9 @@ pub async fn order_detail(
     let trade_no = q
         .get("trade_no")
         .ok_or_else(|| laravel::abort_with(422, "شماره سفارش الزامی است."))?;
-    let extra = OrderExtra::first_where(OrderExtra::trade_no.eq(trade_no))
-        .await?
-        .ok_or_else(|| laravel::abort_with(404, "سفارش یافت نشد."))?;
-    let order = Order::find_or_fail(extra.order_id).await?;
-    if order.user_id != auth.user.id {
-        return Err(laravel::abort_with(403, "دسترسی غیرمجاز"));
-    }
-    let coupon = match extra.gift_coupon_id {
-        Some(id) => Coupon::find(id as u64).await?,
-        None => None,
-    };
-    let (code, kind, state) = gift_receipt(&order.status, Some(&extra), coupon.as_ref());
-    let delivery = if extra.period == "product" {
-        content::delivery_view_for_order(order.id, Some(auth.user.id)).await?
-    } else {
-        None
-    };
-    let plan_json = if let Some(p) = Plan::find(order.plan_id).await? {
-        let pe = PlanExtra::first_where(PlanExtra::plan_id.eq(p.id)).await?;
-        Some(commerce::plan_to_api_json(&p, pe.as_ref()).await)
-    } else {
-        None
-    };
-    Ok(Json(json!({
-        "data": {
-            "id": order.id,
-            "trade_no": extra.trade_no,
-            "plan_id": order.plan_id,
-            "plan": plan_json,
-            "name": order.name,
-            "period": extra.period,
-            "type": extra.order_type,
-            "total_amount": order.amount,
-            "discount_amount": extra.discount_amount,
-            "balance_amount": extra.balance_amount,
-            "surplus_amount": extra.surplus_amount,
-            "refund_amount": extra.refund_amount,
-            "callback_no": extra.callback_no,
-            "loyalty_points": extra.loyalty_points,
-            "loyalty_amount": extra.loyalty_amount,
-            "handling_amount": extra.handling_amount,
-            "payment_id": extra.payment_id,
-            "status": commerce::order_status_code(&order.status),
-            "is_gift": extra.is_gift,
-            "gift_code": code,
-            "gift_code_type": kind,
-            "gift_status": state,
-            "delivery": delivery,
-            "created_at": order.created_at.as_second(),
-        }
-    })))
+    Ok(Json(
+        json!({ "data": order_view::detail(auth.user.id, trade_no).await? }),
+    ))
 }
 
 pub async fn order_check(
@@ -934,9 +800,9 @@ pub async fn coupon_check(headers: HeaderMap, axum::Json(body): axum::Json<Value
         .get("code")
         .and_then(Value::as_str)
         .ok_or_else(|| laravel::abort_with(422, "کد تخفیف الزامی است."))?;
-    let plan_id = body.get("plan_id").and_then(Value::as_u64);
+    let plan_id = body.get("plan_id").and_then(protocols::val_to_u64);
     let period = body.get("period").and_then(Value::as_str);
-    let (coupon, _) = commerce::validate_coupon(code, auth.user.id, plan_id, period, 1_000_000).await?;
+    let coupon = commerce::validate_coupon(code, auth.user.id, plan_id, period).await?;
     Ok(Json(json!({
         "data": {
             "id": coupon.id,
@@ -963,32 +829,12 @@ pub async fn invite_fetch(
 ) -> laravel::Result<Json<Value>> {
     let auth = auth_api::authenticate(&headers, q_auth(&q)).await?;
     let codes = InviteCode::query()
-        .filter(InviteCode::user_id.eq(auth.user.id))
+        .filter(InviteCode::user_id.eq(auth.user.id) & InviteCode::status.eq(0_i32))
         .order_by(InviteCode::id.desc())
         .get()
         .await?;
-    let invited_count = crate::models::UserProfile::query()
-        .filter(crate::models::UserProfile::invite_user_id.eq(Some(auth.user.id as i64)))
-        .get()
-        .await?
-        .len();
-    let total_earned: i64 = CommissionLog::query()
-        .filter(CommissionLog::invite_user_id.eq(auth.user.id))
-        .get()
-        .await?
-        .into_iter()
-        .map(|l| l.get_amount)
-        .sum();
-    let rate = auth
-        .profile
-        .commission_rate
-        .map(i64::from)
-        .unwrap_or(settings::get_i64("invite_commission", 10).await?);
     Ok(Json(json!({
-        "data": {
-            "codes": codes,
-            "stat": [invited_count, total_earned, 0, rate, auth.profile.commission_balance],
-        }
+        "data": { "codes": codes, "stat": commissions::summary(auth.user.id).await? }
     })))
 }
 
@@ -997,46 +843,29 @@ pub async fn invite_details(
     UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
 ) -> laravel::Result<Json<Value>> {
     let auth = auth_api::authenticate(&headers, q_auth(&q)).await?;
-    let all = CommissionLog::query()
-        .filter(CommissionLog::invite_user_id.eq(auth.user.id))
+    let page = |names: &[&str]| names.iter().find_map(|name| q.get(*name)?.parse::<u64>().ok());
+    let current = page(&["current", "page"]).unwrap_or(1);
+    let size = page(&["page_size", "pageSize"]).unwrap_or(10).clamp(10, 200);
+    let earned = CommissionLog::query()
+        .filter(CommissionLog::invite_user_id.eq(auth.user.id) & CommissionLog::get_amount.gt(0_i64))
         .order_by(CommissionLog::id.desc())
-        .get()
+        .paginate(size)
+        .page(current.max(1))
         .await?;
-    let total = all.len();
-    let current = q
-        .get("current")
-        .or_else(|| q.get("page"))
-        .and_then(|s| s.parse::<usize>().ok());
-    let page_size = q
-        .get("page_size")
-        .or_else(|| q.get("pageSize"))
-        .and_then(|s| s.parse::<usize>().ok());
-    let slice = if let (Some(c), Some(ps)) = (current, page_size) {
-        let size = ps.clamp(1, 200);
-        let start = (c.max(1) - 1).saturating_mul(size).min(total);
-        let end = start.saturating_add(size).min(total);
-        &all[start..end]
-    } else {
-        let end = total.min(50);
-        &all[..end]
-    };
-    let data: Vec<Value> = slice
+    let data: Vec<Value> = earned
+        .items()
         .iter()
-        .map(|l| {
+        .map(|log| {
             json!({
-                "id": l.id,
-                "invite_user_id": l.invite_user_id,
-                "user_id": l.user_id,
-                "trade_no": l.trade_no,
-                "order_amount": l.order_amount,
-                "get_amount": l.get_amount,
-                "level": l.level,
-                "created_at": l.created_at.as_second(),
-                "updated_at": l.updated_at.as_second(),
+                "id": log.id,
+                "trade_no": log.trade_no,
+                "order_amount": log.order_amount,
+                "get_amount": log.get_amount,
+                "created_at": log.created_at.as_second(),
             })
         })
         .collect();
-    Ok(Json(json!({ "data": data, "total": total })))
+    Ok(Json(json!({ "data": data, "total": earned.total() })))
 }
 
 pub async fn loyalty_info(
@@ -1044,7 +873,7 @@ pub async fn loyalty_info(
     UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
 ) -> laravel::Result<Json<Value>> {
     let auth = auth_api::authenticate(&headers, q_auth(&q)).await?;
-    Ok(Json(json!({ "data": commerce::loyalty_info(auth.user.id).await? })))
+    Ok(Json(json!({ "data": loyalty::info(auth.user.id).await? })))
 }
 
 pub async fn loyalty_history(
@@ -1052,21 +881,16 @@ pub async fn loyalty_history(
     UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
 ) -> laravel::Result<Json<Value>> {
     let auth = auth_api::authenticate(&headers, q_auth(&q)).await?;
-    let rows = LoyaltyLog::query()
-        .filter(LoyaltyLog::user_id.eq(auth.user.id))
-        .order_by(LoyaltyLog::id.desc())
-        .limit(50)
-        .get()
-        .await?;
-    Ok(Json(json!({ "data": rows })))
+    let page = q.get("page").and_then(|page| page.parse().ok()).unwrap_or(1);
+    Ok(Json(loyalty::history(auth.user.id, page, None).await?))
 }
 
 pub async fn loyalty_redeem(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
     let auth = auth_api::authenticate(&headers, body.get("auth_data").and_then(Value::as_str)).await?;
-    let kind = body.get("kind").and_then(Value::as_str).unwrap_or("");
-    let pack = body.get("pack").and_then(Value::as_i64).unwrap_or(0);
+    let kind = body.get("type").and_then(Value::as_str).unwrap_or("");
+    let size = body.get("size").and_then(protocols::val_to_i64).unwrap_or(0);
     Ok(Json(
-        json!({ "data": commerce::loyalty_redeem(auth.user.id, kind, pack).await? }),
+        json!({ "data": loyalty::redeem(auth.user.id, kind, size).await? }),
     ))
 }
 
@@ -1076,9 +900,8 @@ pub async fn loyalty_pay(headers: HeaderMap, axum::Json(body): axum::Json<Value>
         .get("trade_no")
         .and_then(Value::as_str)
         .ok_or_else(|| laravel::abort_with(422, "شماره سفارش الزامی است."))?;
-    let points = body.get("points").and_then(Value::as_i64).unwrap_or(0);
     Ok(Json(
-        json!({ "data": commerce::loyalty_pay_order(auth.user.id, trade_no, points).await? }),
+        json!({ "data": loyalty::pay_order(auth.user.id, trade_no).await? }),
     ))
 }
 
@@ -1089,7 +912,7 @@ pub async fn loyalty_unpay(headers: HeaderMap, axum::Json(body): axum::Json<Valu
         .and_then(Value::as_str)
         .ok_or_else(|| laravel::abort_with(422, "شماره سفارش الزامی است."))?;
     Ok(Json(
-        json!({ "data": commerce::loyalty_unpay_order(auth.user.id, trade_no).await? }),
+        json!({ "data": loyalty::unpay_order(auth.user.id, trade_no).await? }),
     ))
 }
 
@@ -1135,9 +958,12 @@ pub async fn product_fetch(
 
 pub async fn product_order(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
     let auth = auth_api::authenticate(&headers, body.get("auth_data").and_then(Value::as_str)).await?;
-    let pid = body.get("product_id").and_then(Value::as_u64).unwrap_or(0);
-    let source = body.get("source").and_then(Value::as_str).unwrap_or("api");
-    let (_order, extra) = commerce::create_product_order(auth.user.id, pid, source).await?;
+    let pid = body.get("product_id").and_then(protocols::val_to_u64).unwrap_or(0);
+    let options = commerce::OrderOptions {
+        source: body.get("source").and_then(Value::as_str).unwrap_or("api"),
+        use_wallet: body.get("use_wallet").and_then(j_bool).unwrap_or(true),
+    };
+    let (_order, extra) = commerce::create_product_order(auth.user.id, pid, options).await?;
     Ok(Json(json!({ "data": extra.trade_no })))
 }
 
@@ -1449,7 +1275,7 @@ pub async fn ticket_withdraw(headers: HeaderMap, axum::Json(body): axum::Json<Va
     if settings::get_bool("withdraw_close_enable", false).await? {
         return Err(laravel::abort_with(422, "برداشت کمیسیون موقتاً بسته است."));
     }
-    let min_limit = settings::get_i64("commission_withdraw_limit", 100_000).await?;
+    let min_limit = settings::get_i64("commission_withdraw_limit", 100).await?;
     if auth.profile.commission_balance < min_limit {
         return Err(laravel::abort_with(
             422,

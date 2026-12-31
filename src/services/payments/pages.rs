@@ -5,7 +5,7 @@
 
 use super::{Paid, money, notices, number, text, zibal};
 use crate::models::{Order, OrderExtra, PaymentTrack};
-use crate::services::{commerce, settings};
+use crate::services::{delivery, settings};
 use laravel::view::{View, data, view};
 use percent_encoding::utf8_percent_encode;
 use serde_json::Value;
@@ -130,7 +130,7 @@ async fn bought(order: &Order, extra: &OrderExtra) -> laravel::Result<&'static s
     Ok(match extra.period.as_str() {
         "product" => "خرید شما ثبت شد؛ اطلاعات آن در «سفارش‌ها» قابل مشاهده است.",
         "deposit" => "کیف پول شما شارژ شد!",
-        _ if commerce::is_reserved(order.id).await? => {
+        _ if delivery::is_reserved(order.id).await? => {
             "بسته شما رزرو شد و بعد از تمام شدن اشتراک فعلی، خودکار فعال می‌شود."
         }
         _ => "اشتراک شما فعال شد!",

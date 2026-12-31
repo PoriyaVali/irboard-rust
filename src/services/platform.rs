@@ -6,6 +6,8 @@ use crate::models::{
 };
 use crate::services::{
     access, auth_api, billing, commerce,
+    delivery::{self, Lasts},
+    giftcards,
     payments::{self, bot},
     protocols, settings,
 };
@@ -633,10 +635,9 @@ pub async fn activate_telegram_trial(from_id: i64, user_id: u64) -> laravel::Res
         .await?
         .is_some();
     let has_paid_order = Order::query()
-        .filter(Order::user_id.eq(user_id) & Order::status.eq("paid"))
-        .first()
-        .await?
-        .is_some();
+        .filter(Order::user_id.eq(user_id) & Order::status.is_not_in(["pending", "cancelled"]))
+        .exists()
+        .await?;
     if prof.banned || is_admin || prof.is_staff || state.test_count >= limit || has_sub || has_paid_order {
         return Ok((
             false,
@@ -657,15 +658,7 @@ pub async fn activate_telegram_trial(from_id: i64, user_id: u64) -> laravel::Res
         }
     }
     let expires = laravel::now().timestamp().as_second() + hours * 3600;
-    create!(Subscription {
-        user_id,
-        plan_id: plan.id,
-        quota_bytes: plan.quota_gib * protocols::BYTES_PER_GB,
-        used_bytes: 0_i64,
-        uploaded: 0_i64,
-        expires,
-    })
-    .await?;
+    delivery::hand_out(user_id, &plan, Lasts::Until(expires), None).await?;
     let key = auth_api::ensure_access_key(user_id).await?;
     let next_count = state.test_count + 1;
     update!(state {
@@ -946,12 +939,21 @@ async fn telegram_place_order(
     .await
 }
 
+/// Use a gift code or a gift card, and say what came of it.
+async fn redeem_code(user_id: u64, code: &str) -> String {
+    match Box::pin(giftcards::redeem(user_id, code)).await {
+        Ok(given) if given.was_bought() => format!("✅ {}", given.text),
+        Ok(given) => format!("✅ گیفت کارت با موفقیت اعمال شد!\n\n{}", given.text),
+        Err(error) => format!("❌ {}", payments::why(&error)),
+    }
+}
+
 async fn telegram_invite_menu(from_id: i64) -> laravel::Result<(String, Option<Value>)> {
     let Some(prof) = UserProfile::first_where(UserProfile::telegram_id.eq(Some(from_id))).await? else {
         return Ok(("ابتدا حساب خود را با دستور /bind <کد> متصل کنید.".into(), None));
     };
     let codes = InviteCode::query()
-        .filter(InviteCode::user_id.eq(prof.user_id))
+        .filter(InviteCode::user_id.eq(prof.user_id) & InviteCode::status.eq(0_i32))
         .order_by(InviteCode::id.desc())
         .limit(5)
         .get()
@@ -1028,7 +1030,7 @@ async fn telegram_create_order(from_id: i64, plan_id: u64, period: &str) -> lara
         return bot::checkout(prof.user_id, &extra.trade_no, "🛒 سفارش شما ثبت شد.").await;
     }
     commerce::open_order(order.id, Some("telegram_wallet"), false).await?;
-    let outcome = if commerce::is_reserved(order.id).await? {
+    let outcome = if delivery::is_reserved(order.id).await? {
         "📦 بسته شما رزرو شد و بعد از تمام شدن اشتراک فعلی، خودکار فعال می‌شود.".to_owned()
     } else {
         let key = auth_api::ensure_access_key(prof.user_id).await?;
@@ -1270,10 +1272,7 @@ async fn handle_telegram_webhook_inner(payload: &Value) -> laravel::Result<Value
                     update!(st { step: "enter_giftcard" }).await?;
                     ("کد گیفت کارت را ارسال کنید:".into(), None)
                 } else {
-                    match commerce::redeem_giftcard(prof.user_id, &rest).await {
-                        Ok(val) => (format!("✅ گیفت کارت با موفقیت اعمال شد: {val}"), None),
-                        Err(e) => (format!("❌ خطا در فعال‌سازی گیفت کارت: {e}"), None),
-                    }
+                    (redeem_code(prof.user_id, &rest).await, None)
                 }
             } else {
                 ("ابتدا حساب خود را با دستور /bind <کد> متصل کنید.".into(), None)
@@ -1435,10 +1434,7 @@ async fn handle_telegram_step(
             data_json: "{}"
         })
         .await?;
-        let reply = match Box::pin(commerce::redeem_giftcard(prof.user_id, text)).await {
-            Ok(val) => format!("✅ گیفت کارت با موفقیت اعمال شد: {val}"),
-            Err(e) => format!("❌ خطا در فعال‌سازی گیفت کارت: {e}"),
-        };
+        let reply = redeem_code(prof.user_id, text).await;
         let _ = send_telegram_message(chat_id, &reply, None).await;
         return Ok(Some(json!({ "ok": true, "reply": reply })));
     } else if current_step == "enter_charge_amount" && !text.is_empty() {
@@ -2313,7 +2309,7 @@ async fn tg_cmd_edit(rest: &str) -> laravel::Result<String> {
                 if let Some(mut sub) = Subscription::first_where(Subscription::user_id.eq(u.id)).await? {
                     let base = sub.expires.max(now);
                     let next = (base + delta).max(now);
-                    update!(sub { expires: next }).await?;
+                    delivery::set_expiry(&mut sub, next).await?;
                     updated += 1;
                 }
             }
@@ -2358,20 +2354,11 @@ async fn tg_cmd_edit(rest: &str) -> laravel::Result<String> {
             let Some(plan) = Plan::find(plan_id).await? else {
                 return Ok("پلن یافت نشد.".into());
             };
-            let now = laravel::now().timestamp().as_second();
             for u in users {
                 if let Some(mut sub) = Subscription::first_where(Subscription::user_id.eq(u.id)).await? {
-                    update!(sub { plan_id: plan.id }).await?;
+                    delivery::switch_plan(&mut sub, plan.id).await?;
                 } else {
-                    create!(Subscription {
-                        user_id: u.id,
-                        plan_id: plan.id,
-                        expires: now + (plan.months as i64 * 30 * 86_400),
-                        quota_bytes: plan.quota_gib.saturating_mul(protocols::BYTES_PER_GB),
-                        used_bytes: 0_i64,
-                        uploaded: 0_i64,
-                    })
-                    .await?;
+                    delivery::hand_out(u.id, &plan, Lasts::Months(plan.months), None).await?;
                 }
                 updated += 1;
             }
@@ -2531,19 +2518,39 @@ pub async fn reseller_assign_plan(
     plan_id: u64,
     period: &str,
 ) -> laravel::Result<Value> {
-    let now = laravel::now().timestamp().as_second();
     db::transaction(async |_| {
         let staff_prof = auth_api::ensure_profile(staff_id).await?;
         let target_prof = auth_api::ensure_profile(target_user_id).await?;
         if target_prof.invite_user_id != Some(staff_id as i64) && !Administrator::check(staff_id).await? {
             return Err(laravel::abort_with(403, "این کاربر زیرمجموعه شما نیست."));
         }
-        let plan = Plan::find_or_fail(plan_id).await?;
-        let plan_extra = PlanExtra::first_where(PlanExtra::plan_id.eq(plan.id)).await?;
+        if target_prof.is_staff || Administrator::check(target_user_id).await? {
+            return Err(laravel::abort_with(403, "این کاربر زیرمجموعه شما نیست."));
+        }
+        let plan = Plan::find(plan_id).await?;
+        let plan_extra = PlanExtra::first_where(PlanExtra::plan_id.eq(plan_id)).await?;
+        let plan = plan
+            .filter(|plan| {
+                plan.enabled
+                    && plan_extra
+                        .as_ref()
+                        .is_none_or(|extra| extra.show && extra.custom_key.is_none())
+            })
+            .ok_or_else(|| laravel::abort_with(404, "پلن یافت نشد."))?;
+        // Only a period of a subscription names a price here: not a reset, not a top-up.
+        let lasts = match period {
+            "onetime_price" => Lasts::Forever,
+            _ => Lasts::Days(
+                commerce::period_days(period)
+                    .ok_or_else(|| laravel::abort_with(422, "این دوره برای این پلن فعال نیست."))?,
+            ),
+        };
         let orig_price = commerce::plan_period_price(&plan, plan_extra.as_ref(), period)
-            .ok_or_else(|| laravel::abort_with(422, "دوره انتخابی برای این پلن موجود نیست."))?;
+            .filter(|price| *price > 0)
+            .ok_or_else(|| laravel::abort_with(422, "این دوره برای این پلن فعال نیست."))?;
         let disc = staff_prof.discount.clamp(0, 100);
-        let paid_price = ((orig_price as f64) * (100 - disc) as f64 / 100.0).round() as i64;
+        // A fraction of a toman is the reseller's.
+        let paid_price = orig_price * i64::from(100 - disc) / 100;
         let bal = billing::balance(staff_id).await?;
         if bal < paid_price {
             return Err(laravel::abort_with(422, "اعتبار کیف پول نماینده کافی نیست."));
@@ -2557,17 +2564,7 @@ pub async fn reseller_assign_plan(
             })
             .await?;
         }
-        let months = commerce::period_months(period).unwrap_or(plan.months);
-        commerce::apply_plan_to_user(
-            target_user_id,
-            plan.id,
-            period,
-            plan.quota_gib * protocols::BYTES_PER_GB,
-            months * 30,
-            Some(months),
-            now,
-        )
-        .await?;
+        delivery::hand_out(target_user_id, &plan, lasts, None).await?;
         create!(ResellerLog {
             staff_id,
             user_id: target_user_id,
@@ -4037,38 +4034,6 @@ pub async fn reset_user_account(email: &str, reset_traffic: bool, reset_secret: 
         "email": user.email,
         "traffic_reset": traffic_reset,
         "secret_reset": secret_reset,
-    }))
-}
-
-/// Summarize auto-renewal health across opted-in users.
-pub async fn renewal_health_report() -> laravel::Result<Value> {
-    let now = laravel::now().timestamp().as_second();
-    let profiles = UserProfile::query()
-        .filter(UserProfile::auto_renewal.eq(true) & UserProfile::banned.eq(false))
-        .get()
-        .await?;
-    let mut due_soon = 0usize;
-    let mut low_balance = 0usize;
-    for prof in &profiles {
-        let Some(sub) = Subscription::first_where(Subscription::user_id.eq(prof.user_id)).await? else {
-            continue;
-        };
-        let low_quota = sub.quota_bytes - sub.used_bytes < 200 * 1_048_576;
-        let near_expiry = sub.expires <= now + 86_400 && sub.expires >= now - 7 * 86_400;
-        if low_quota || near_expiry {
-            due_soon += 1;
-            if let Some(plan) = Plan::find(sub.plan_id).await?
-                && billing::balance(prof.user_id).await? < plan.price
-            {
-                low_balance += 1;
-            }
-        }
-    }
-    Ok(json!({
-        "opted_in": profiles.len(),
-        "due_soon": due_soon,
-        "insufficient_balance": low_balance,
-        "healthy": low_balance == 0,
     }))
 }
 

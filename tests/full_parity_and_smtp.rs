@@ -3,7 +3,7 @@ use app::{
         Administrator, CardPayment, CommissionLog, DailyStat, LoyaltyLog, MailLog, MusicSection, MusicSectionTrack,
         MusicTrack, Notice, Order, OrderExtra, Plan, Subscription, User, UserProfile,
     },
-    services::{auth_api, billing, commerce, payments, platform, protocols, settings, smtp},
+    services::{auth_api, billing, commissions, payments, platform, protocols, renewals, settings, smtp},
 };
 use axum::http::HeaderMap;
 use base64::prelude::{BASE64_STANDARD, Engine as _};
@@ -351,7 +351,7 @@ async fn native_smtp_delivers_utf8_mail_and_logs_mail_log(_app: Application) -> 
 }
 
 #[laravel::test]
-async fn telegram_admin_commands_and_maintenance_helpers(_app: Application) -> laravel::Result<()> {
+async fn telegram_admin_commands_and_maintenance_helpers(app: Application) -> laravel::Result<()> {
     let (admin, _) = make_user("TgAdmin", "tg-admin@example.com", true).await?;
     let (user, _) = make_user("TgUser", "tg-user@example.com", false).await?;
     let user_key = auth_api::ensure_access_key(user.id).await?;
@@ -531,7 +531,8 @@ async fn telegram_admin_commands_and_maintenance_helpers(_app: Application) -> l
     })
     .await?;
 
-    let comm = commerce::check_commissions().await?;
+    app.travel(73.hours());
+    let comm = commissions::check().await?;
     assert_eq!(comm["settled"].as_u64(), Some(1));
     assert_eq!(
         CommissionLog::query()
@@ -542,34 +543,33 @@ async fn telegram_admin_commands_and_maintenance_helpers(_app: Application) -> l
         1
     );
     // Idempotent second run
-    let comm2 = commerce::check_commissions().await?;
+    let comm2 = commissions::check().await?;
     assert_eq!(comm2["settled"].as_u64(), Some(0));
 
-    let dry = commerce::loyalty_backfill(false, Some(user.id)).await?;
-    assert_eq!(dry["eligible_orders"].as_u64(), Some(1));
-    assert_eq!(dry["awarded_orders"].as_u64(), Some(0));
-    let applied = commerce::loyalty_backfill(true, Some(user.id)).await?;
-    assert_eq!(applied["awarded_orders"].as_u64(), Some(1));
-    assert_eq!(
+    settings::set("loyalty_enable", "1").await?;
+    let points = async || {
         LoyaltyLog::query()
             .filter(LoyaltyLog::user_id.eq(user.id))
-            .get()
-            .await?
-            .len(),
-        1
-    );
-    // Idempotent
-    let applied2 = commerce::loyalty_backfill(true, Some(user.id)).await?;
-    assert_eq!(applied2["awarded_orders"].as_u64(), Some(0));
+            .order_by(LoyaltyLog::id.asc())
+            .pluck(LoyaltyLog::points)
+            .await
+    };
+    app.command("loyalty:backfill").await.assert_successful();
+    assert!(points().await?.is_empty());
+    // Nothing is credited twice.
+    for _ in 0..2 {
+        app.command("loyalty:backfill --apply").await.assert_successful();
+        assert_eq!(points().await?, [100]);
+    }
 
-    let audit = payments::audit::audit(48).await?;
+    let audit = payments::audit::audit(96).await?;
     assert_eq!(audit["paid_checked"].as_u64(), Some(1));
     assert_eq!(audit["stale_card_payments"].as_u64(), Some(1));
     assert!(audit["anomaly_count"].as_u64().unwrap() >= 2);
 
     // Seed yesterday counter check via cache
     let _ = cache::put("renewal_daily:2020-01-01:count", &0_i64, 1.hours()).await;
-    let rep = commerce::renewal_daily_report().await?;
+    let rep = renewals::daily_report().await?;
     assert!(rep["day"].as_str().is_some());
     assert!(rep["count"].as_i64().is_some());
 

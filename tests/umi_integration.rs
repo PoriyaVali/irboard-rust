@@ -1,6 +1,6 @@
 use app::{
     models::{Administrator, KnowledgeArticle, Node, Plan, Subscription, TunnelMap, User, UserProfile},
-    services::{auth_api, mail_templates, platform, protocols, settings, smtp},
+    services::{auth_api, mail_templates, platform, protocols, renewals, settings, smtp},
 };
 use axum::http::HeaderMap;
 use base64::prelude::{BASE64_STANDARD, Engine as _};
@@ -486,8 +486,8 @@ async fn new_cli_platform_helpers_work(_app: Application) -> laravel::Result<()>
     let new_key = auth_api::ensure_access_key(active.id).await?;
     assert_ne!(old_key.uuid, new_key.uuid);
 
-    // 3. renewal_health_report
-    let health = platform::renewal_health_report().await?;
+    // 3. renewals::health
+    let health = renewals::health().await?;
     assert!(health["opted_in"].as_u64().unwrap_or(0) >= 1);
 
     // 4. sample_user_devices

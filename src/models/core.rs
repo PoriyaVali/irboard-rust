@@ -61,6 +61,9 @@ pub struct UserProfile {
     pub is_staff: bool,
     pub discount: i32,
     pub invite_user_id: Option<i64>,
+    /// Which orders of invited customers earn a commission: 0 or nothing as the panel is set,
+    /// 1 every order, 2 the first one only.
+    pub commission_type: Option<i32>,
     pub commission_rate: Option<i32>,
     pub commission_balance: i64,
     pub telegram_id: Option<i64>,

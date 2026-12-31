@@ -4,6 +4,7 @@
 //! statistics, the traffic reset and the last day of a plan all begin at midnight there. The
 //! scheduler of this panel counts in UTC, where that is 16:00 of the day before.
 
+use icu_calendar::{Date as IsoDate, cal::Persian};
 use laravel::time::{Timestamp, civil::Date};
 
 pub const ZONE: &str = "Asia/Shanghai";
@@ -23,6 +24,24 @@ pub fn today() -> i64 {
 
 pub fn date(at: i64) -> Option<Date> {
     Some(Timestamp::from_second(at).ok()?.in_tz(ZONE).ok()?.date())
+}
+
+/// `1405/10/10`, the day it is in Iran.
+pub fn jalali(at: i64) -> String {
+    Timestamp::from_second(at)
+        .ok()
+        .and_then(|at| at.in_tz("Asia/Tehran").ok())
+        .and_then(|day| IsoDate::try_new_iso(day.year().into(), day.month() as u8, day.day() as u8).ok())
+        .map(|day| {
+            let day = day.to_calendar(Persian);
+            format!(
+                "{:04}/{:02}/{:02}",
+                day.year().extended_year(),
+                day.month().ordinal,
+                day.day_of_month().0
+            )
+        })
+        .unwrap_or_default()
 }
 
 /// `2026-12-31T17:20:00+08:00`

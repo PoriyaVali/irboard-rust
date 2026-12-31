@@ -1,9 +1,17 @@
 use crate::models::{
-    CardPayment, CommissionLog, Coupon, CouponUsage, Giftcard, GiftcardUsage, InviteCode, LoyaltyLog, Order,
-    OrderExtra, Plan, PlanExtra, Posting, Product, ProductDelivery, ProductItem, ReservedPlan, ServerGroup,
-    Subscription, User, UserGroup, UserGroupUsage, UserProfile,
+    CardPayment, Coupon, CouponUsage, Giftcard, GiftcardUsage, InviteCode, Order, OrderExtra, Plan, PlanExtra, Posting,
+    Product, ProductDelivery, ProductItem, ReservedPlan, ServerGroup, Subscription, User, UserGroup, UserGroupUsage,
+    UserProfile,
 };
-use crate::services::{access, auth_api, billing, calendar, exchange, protocols::BYTES_PER_GB, settings};
+use crate::services::{
+    access, auth_api, billing, calendar, commissions,
+    delivery::{self, PACKAGE_PERIOD, wait_for_plan},
+    exchange,
+    gifts::{self, FixedGift},
+    loyalty,
+    plan_credit::{self, Credit},
+    platform, settings,
+};
 use icu_calendar::{Date, cal::Persian};
 use laravel::{
     crypt, db,
@@ -12,11 +20,16 @@ use laravel::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, ops::RangeInclusive, pin::Pin};
 use uuid::Uuid;
 
-pub const MAX_RESERVED_PLANS: usize = 10;
-const STREAK_GAP_SECONDS: i64 = 2 * 86400;
+const MAX_RESERVED_PLANS: u64 = 10;
+/// What can be added to a wallet at a time.
+const DEPOSITS: RangeInclusive<i64> = 1..=9_999_998;
+
+fn refuse(why: &'static str) -> laravel::Error {
+    laravel::abort_with(422, why)
+}
 
 /// An order's status as the PHP API numbers it. 4 is an order that was settled without being
 /// opened: used up as credit for another plan, or paid after it had been cancelled and put into the
@@ -49,6 +62,21 @@ pub fn period_months(period: &str) -> Option<i32> {
     }
 }
 
+/// The days a period adds where they are counted one by one: automatic renewals, and what resellers
+/// sell.
+pub fn period_days(period: &str) -> Option<i64> {
+    Some(match period {
+        "month_price" => 30,
+        "quarter_price" => 90,
+        "half_year_price" => 180,
+        "year_price" => 365,
+        "two_year_price" => 730,
+        "three_year_price" => 1095,
+        _ => return None,
+    })
+}
+
+/// Months of the Persian calendar, from the moment they begin.
 pub fn add_persian_months(mut start: i64, months: i32) -> laravel::Result<i64> {
     for _ in 0..months {
         let date = Timestamp::from_second(start)
@@ -85,6 +113,13 @@ pub fn plan_period_price(plan: &Plan, extra: Option<&PlanExtra>, period: &str) -
     None
 }
 
+/// Whether a plan is on sale to everybody, and whether its customers may renew it.
+fn on_sale(plan: &Plan, extra: Option<&PlanExtra>) -> (bool, bool) {
+    extra.map_or((plan.enabled, plan.enabled), |extra| {
+        (plan.enabled && extra.show, extra.renew)
+    })
+}
+
 pub fn visible_to(plan: &Plan, extra: Option<&PlanExtra>, sub: Option<&Subscription>) -> bool {
     match extra {
         None => plan.enabled,
@@ -95,19 +130,22 @@ pub fn visible_to(plan: &Plan, extra: Option<&PlanExtra>, sub: Option<&Subscript
     }
 }
 
-pub fn wait_for_plan(sub: &Subscription) -> bool {
-    sub.expires != 0 && access::active(sub) && sub.quota_bytes.saturating_sub(sub.used_bytes) > 100 * 1024 * 1024
-}
-
-async fn check_reservations(user_id: u64) -> laravel::Result<()> {
-    if ReservedPlan::query()
+/// Ten plans may wait for the current one to run out. Asked before an order that would be the
+/// eleventh is placed.
+pub(super) async fn check_reservations(
+    user_id: u64,
+    period: &str,
+    current: Option<&Subscription>,
+) -> laravel::Result<()> {
+    if matches!(period, "reset_price" | "deposit") || !current.is_some_and(wait_for_plan) {
+        return Ok(());
+    }
+    let waiting = ReservedPlan::query()
         .filter(ReservedPlan::user_id.eq(user_id) & ReservedPlan::status.eq(0_i32))
-        .get()
-        .await?
-        .len()
-        >= MAX_RESERVED_PLANS
-    {
-        return Err(laravel::abort_with(422, "حداکثر ۱۰ بسته رزرو مجاز است."));
+        .count()
+        .await?;
+    if waiting >= MAX_RESERVED_PLANS {
+        return Err(refuse("حداکثر ۱۰ بسته رزرو مجاز است."));
     }
     Ok(())
 }
@@ -278,11 +316,11 @@ pub async fn custom_plan_quote(
     let mut discount = 0_i64;
     if !is_gift {
         if let Some(code) = coupon_code.map(str::trim).filter(|s| !s.is_empty()) {
-            let (c, d) = validate_coupon(code, user_id, None, Some("custom_price"), tariff).await?;
-            if c.is_gift {
+            let coupon = validate_coupon(code, user_id, None, Some(PACKAGE_PERIOD)).await?;
+            if coupon.is_gift {
                 return Err(laravel::abort_with(422, "کد هدیه روی بسته دست‌دوز قابل استفاده نیست."));
             }
-            discount = discount.saturating_add(d);
+            discount = coupon_value(&coupon, tariff).round() as i64;
         }
         if profile.discount > 0 {
             let vip = ((tariff as f64) * (profile.discount.min(100) as f64) / 100.0).round() as i64;
@@ -335,90 +373,6 @@ pub async fn custom_plan_quote(
         "purpose": if is_gift { "gift" } else { "self" },
         "will_reserve": will_reserve,
     }))
-}
-
-// Fixed gifts carry the purchased terms even when the public tariff changes.
-#[derive(Serialize, Deserialize, PartialEq)]
-struct FixedGift {
-    kind: String,
-    version: u8,
-    source_plan_id: u64,
-    period: String,
-    name: String,
-    quota_gib: i64,
-    group_id: Option<i64>,
-    device_limit: Option<i32>,
-    speed_limit: Option<i32>,
-    reset_traffic_method: Option<i32>,
-    carry_over_days: bool,
-}
-
-impl FixedGift {
-    fn capture(plan: &Plan, ex: Option<&PlanExtra>, period: &str) -> Self {
-        Self {
-            kind: "fixed_gift".into(),
-            version: 1,
-            source_plan_id: plan.id,
-            period: period.into(),
-            name: plan.name.clone(),
-            quota_gib: plan.quota_gib,
-            group_id: ex.and_then(|e| e.group_id),
-            device_limit: ex.and_then(|e| e.device_limit),
-            speed_limit: ex.and_then(|e| e.speed_limit),
-            reset_traffic_method: ex.and_then(|e| e.reset_traffic_method),
-            carry_over_days: ex.is_some_and(|e| e.carry_over_days),
-        }
-    }
-
-    async fn resolve(&self, period: &str) -> laravel::Result<u64> {
-        if self.version != 1 || self.kind != "fixed_gift" || self.period != period {
-            return Err(laravel::abort(422));
-        }
-        if let Some(current) = Plan::find(self.source_plan_id).await? {
-            let extra = PlanExtra::first_where(PlanExtra::plan_id.eq(current.id)).await?;
-            if Self::capture(&current, extra.as_ref(), period) == *self {
-                return Ok(current.id);
-            }
-        }
-        let key = format!("gift-{}", access::hash(&json!(self).to_string()));
-        if let Some(ex) = PlanExtra::first_where(PlanExtra::custom_key.eq(&key)).await? {
-            return Ok(ex.plan_id);
-        }
-        let plan = create!(Plan {
-            name: &self.name,
-            quota_gib: self.quota_gib,
-            months: period_months(period).unwrap_or(1),
-            price: 0_i64,
-            enabled: false,
-        })
-        .await?;
-        create!(PlanExtra {
-            plan_id: plan.id,
-            group_id: self.group_id,
-            content: "",
-            sort: 0_i32,
-            capacity_limit: None::<i32>,
-            speed_limit: self.speed_limit,
-            device_limit: self.device_limit,
-            reset_traffic_method: self.reset_traffic_method,
-            renew: false,
-            show: false,
-            carry_over_days: self.carry_over_days,
-            month_price: None::<i64>,
-            quarter_price: None::<i64>,
-            half_year_price: None::<i64>,
-            year_price: None::<i64>,
-            two_year_price: None::<i64>,
-            three_year_price: None::<i64>,
-            onetime_price: None::<i64>,
-            reset_price: None::<i64>,
-            usd_prices_json: "{}",
-            last_exchange_rate: 0_i64,
-            custom_key: Some(key),
-        })
-        .await?;
-        Ok(plan.id)
-    }
 }
 
 async fn ensure_custom_template_plan(
@@ -513,73 +467,63 @@ async fn ensure_system_zero_plan() -> laravel::Result<Plan> {
 
 // ── Coupons ────────────────────────────────────────────────────────────────
 
+/// Look a discount code up and check that this customer may use it now, for this plan and period.
 pub async fn validate_coupon(
     code: &str,
     user_id: u64,
     plan_id: Option<u64>,
     period: Option<&str>,
-    amount: i64,
-) -> laravel::Result<(Coupon, i64)> {
-    let clean = code.trim();
-    let coupon = Coupon::first_where(Coupon::code.eq(clean))
+) -> laravel::Result<Coupon> {
+    let coupon = Coupon::first_where(Coupon::code.eq(code.trim()))
         .await?
-        .ok_or_else(|| laravel::abort_with(422, "کد تخفیف معتبر نیست."))?;
+        .ok_or_else(|| refuse("کد تخفیف معتبر نیست."))?;
     let now = laravel::now().timestamp().as_second();
     if coupon.is_gift
         && (coupon.gift_plan_id.map(|id| id as u64) != plan_id
             || coupon.gift_period.as_deref() != period
             || plan_id.is_none())
     {
-        return Err(laravel::abort_with(
-            422,
-            "این هدیه فقط برای پلن و دورهٔ خریداری‌شده معتبر است.",
-        ));
+        return Err(refuse("این هدیه فقط برای پلن و دورهٔ خریداری‌شده معتبر است."));
     }
-    if !coupon.show && !coupon.is_gift {
-        return Err(laravel::abort_with(422, "این کد تخفیف غیرفعال است."));
+    if !coupon.show {
+        return Err(refuse("این کد تخفیف غیرفعال است."));
     }
     if coupon.started_at > now || coupon.ended_at < now {
-        return Err(laravel::abort_with(422, "کد تخفیف منقضی شده یا هنوز شروع نشده است."));
+        return Err(refuse("کد تخفیف منقضی شده یا هنوز شروع نشده است."));
     }
-    if let Some(owner) = coupon.owner_user_id
-        && owner as u64 != user_id
-    {
-        return Err(laravel::abort_with(422, "این کد تخفیف اختصاصی حساب دیگری است."));
+    if coupon.owner_user_id.is_some_and(|owner| owner as u64 != user_id) {
+        return Err(refuse("این کد تخفیف اختصاصی حساب دیگری است."));
     }
-    if let Some(limit) = coupon.limit_use
-        && coupon.used_count >= limit
-    {
-        return Err(laravel::abort_with(422, "ظرفیت استفاده از کد تخفیف تکمیل شده است."));
+    if coupon.limit_use.is_some_and(|limit| coupon.used_count >= limit) {
+        return Err(refuse("ظرفیت استفاده از کد تخفیف تکمیل شده است."));
     }
     if !coupon_uses_left(&coupon, user_id).await? {
-        return Err(laravel::abort_with(422, "سقف استفاده شما از این کد تخفیف پر شده است."));
+        return Err(refuse("سقف استفاده شما از این کد تخفیف پر شده است."));
     }
     let allowed_plans: Vec<u64> = serde_json::from_str::<Vec<Value>>(&coupon.limit_plan_ids)
         .unwrap_or_default()
         .into_iter()
         .filter_map(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
         .collect();
-    if !allowed_plans.is_empty()
-        && let Some(pid) = plan_id
-        && !allowed_plans.contains(&pid)
-    {
-        return Err(laravel::abort_with(422, "کد تخفیف شامل این پلن نمی‌شود."));
+    if !allowed_plans.is_empty() && plan_id.is_some_and(|id| !allowed_plans.contains(&id)) {
+        return Err(refuse("کد تخفیف شامل این پلن نمی‌شود."));
     }
     let allowed_periods: Vec<String> = serde_json::from_str(&coupon.limit_period).unwrap_or_default();
-    if !allowed_periods.is_empty()
-        && let Some(per) = period
-        && !allowed_periods.iter().any(|p| p == per)
-    {
-        return Err(laravel::abort_with(422, "کد تخفیف شامل این دوره نیست."));
+    if !allowed_periods.is_empty() && period.is_some_and(|period| !allowed_periods.iter().any(|p| p == period)) {
+        return Err(refuse("کد تخفیف شامل این دوره نیست."));
     }
-    let discount = match coupon.coupon_type {
-        1 => coupon.value.min(amount),
-        2 => ((amount as f64) * (coupon.value.clamp(0, 100) as f64) / 100.0).round() as i64,
-        _ => 0,
+    Ok(coupon)
+}
+
+/// What a coupon takes off this price. It is rounded together with the customer's own discount.
+fn coupon_value(coupon: &Coupon, price: i64) -> f64 {
+    let value = coupon.value.max(0) as f64;
+    match coupon.coupon_type {
+        1 => value,
+        2 => price as f64 * value / 100.0,
+        _ => 0.0,
     }
-    .min(amount)
-    .max(0);
-    Ok((coupon, discount))
+    .min(price as f64)
 }
 
 /// Whether this customer may use a coupon once more. An order holds its use until it is cancelled.
@@ -589,10 +533,22 @@ pub async fn coupon_uses_left(coupon: &Coupon, user_id: u64) -> laravel::Result<
     };
     let used = CouponUsage::query()
         .filter(CouponUsage::coupon_id.eq(coupon.id) & CouponUsage::user_id.eq(user_id))
-        .get()
-        .await?
-        .len();
+        .count()
+        .await?;
     Ok((used as i64) < i64::from(limit))
+}
+
+/// Count a coupon as used by an order.
+pub(super) async fn use_coupon(coupon: &mut Coupon, user_id: u64, order_id: u64) -> laravel::Result<()> {
+    create!(CouponUsage {
+        coupon_id: coupon.id,
+        user_id,
+        order_id: Some(order_id as i64),
+    })
+    .await?;
+    let used_count = coupon.used_count + 1;
+    update!(coupon { used_count }).await?;
+    Ok(())
 }
 
 /// Why a discount code cannot be put on an order that was placed without one.
@@ -627,7 +583,6 @@ pub struct AppliedCoupon {
 /// order is placed with a code, and what it covers beyond the part still due goes back to the wallet
 /// the order was partly paid from.
 pub async fn apply_coupon(user_id: u64, trade_no: &str, code: &str) -> laravel::Result<AppliedCoupon> {
-    let refuse = |why: &'static str| laravel::abort_with(422, why);
     Box::pin(db::transaction(async |_| {
         let gone = || refuse("سفارش یافت نشد یا دیگر در انتظار پرداخت نیست.");
         let mut extra = OrderExtra::first_where(OrderExtra::trade_no.eq(trade_no))
@@ -640,28 +595,55 @@ pub async fn apply_coupon(user_id: u64, trade_no: &str, code: &str) -> laravel::
         if let Some(why) = refuses_coupon(&extra) {
             return Err(refuse(why));
         }
-        let claimed = CardPayment::query()
-            .filter(CardPayment::order_id.eq(order.id as i64) & CardPayment::status.eq("claimed"))
-            .first()
-            .await?;
-        if claimed.is_some() {
+        if has_claimed_card(order.id).await? {
             return Err(refuse("واریز این سفارش ثبت شده و در انتظار تأیید ادمین است."));
         }
         let plan = Plan::find_or_fail(order.plan_id).await?;
         let plan_extra = PlanExtra::first_where(PlanExtra::plan_id.eq(plan.id)).await?;
         let price = plan_period_price(&plan, plan_extra.as_ref(), &extra.period)
             .ok_or_else(|| refuse("این دوره از پلن دیگر قابل خرید نیست."))?;
-        let (mut coupon, discount) = validate_coupon(code, user_id, Some(plan.id), Some(&extra.period), price).await?;
-        let discount = discount.min(order.amount + extra.balance_amount);
-        let refund = (discount - order.amount).max(0);
+        let mut coupon = validate_coupon(code, user_id, Some(plan.id), Some(&extra.period)).await?;
 
-        let amount = (order.amount - discount).max(0);
-        update!(order { amount }).await?;
-        let (discounts, wallet) = (extra.discount_amount + discount, extra.balance_amount - refund);
+        let (discount, refund);
+        if coupon.is_gift {
+            // The whole order was paid for by somebody else: the wallet gets its part back, and
+            // what was to be credited for the current plan is not turned into money.
+            discount = price;
+            refund = extra.balance_amount;
+            let now = laravel::now().timestamp().as_second();
+            let current = Subscription::first_where(Subscription::user_id.eq(user_id)).await?;
+            let exchange_rate = gifts::exchange_rate(&coupon).await?.unwrap_or(extra.exchange_rate);
+            update!(order { amount: 0_i64 }).await?;
+            update!(extra {
+                discount_amount: price,
+                balance_amount: 0_i64,
+                surplus_amount: 0_i64,
+                surplus_order_ids: None::<String>,
+                refund_amount: 0_i64,
+                order_type: gifts::redemption_type(current.as_ref(), plan.id, now),
+                custom_snapshot: coupon.gift_custom_snapshot.clone(),
+                exchange_rate,
+            })
+            .await?;
+        } else {
+            let worth = coupon_value(&coupon, price).round() as i64;
+            discount = worth.min(order.amount + extra.balance_amount);
+            refund = (discount - order.amount).max(0);
+            let amount = (order.amount - discount).max(0);
+            let (discount_amount, balance_amount) = (extra.discount_amount + discount, extra.balance_amount - refund);
+            update!(order { amount }).await?;
+            update!(extra {
+                discount_amount,
+                balance_amount,
+            })
+            .await?;
+        }
+        // The commission follows what is paid, as when the code had been there from the beginning.
+        let share = commissions::on(user_id, order.amount).await?;
         update!(extra {
             coupon_id: Some(coupon.id as i64),
-            discount_amount: discounts,
-            balance_amount: wallet,
+            invite_user_id: share.inviter,
+            commission_balance: share.amount,
         })
         .await?;
         if refund > 0 {
@@ -672,14 +654,7 @@ pub async fn apply_coupon(user_id: u64, trade_no: &str, code: &str) -> laravel::
             })
             .await?;
         }
-        create!(CouponUsage {
-            coupon_id: coupon.id,
-            user_id,
-            order_id: Some(order.id as i64),
-        })
-        .await?;
-        let used = coupon.used_count + 1;
-        update!(coupon { used_count: used }).await?;
+        use_coupon(&mut coupon, user_id, order.id).await?;
         Ok(AppliedCoupon {
             order,
             discount,
@@ -707,8 +682,113 @@ async fn release_coupon(order_id: u64, coupon_id: u64) -> laravel::Result<()> {
     Ok(())
 }
 
-// ── Order Creation & Fulfillment ───────────────────────────────────────────
+// ── Placing orders ─────────────────────────────────────────────────────────
 
+/// An order about to be written.
+#[derive(Default)]
+struct NewOrder<'a> {
+    user_id: u64,
+    plan_id: u64,
+    name: &'a str,
+    period: &'a str,
+    order_type: i32,
+    /// What is to be paid, from the wallet or from outside.
+    due: i64,
+    discount: i64,
+    coupon: Option<Coupon>,
+    /// What is left of the current plan and was taken off the price.
+    credit: Option<Credit>,
+    /// The part of it the price did not need: it goes into the wallet when the order is paid.
+    refund: i64,
+    is_gift: bool,
+    /// The terms that were bought, where they are not simply those of the plan.
+    snapshot: Option<String>,
+    product: Option<(u64, String)>,
+    exchange_rate: i64,
+    source: &'a str,
+    use_wallet: bool,
+    trade_no: Option<String>,
+}
+
+/// Write an order, take the wallet's part of it, and note what it will earn whoever invited the
+/// customer.
+async fn place(new: NewOrder<'_>) -> laravel::Result<(Order, OrderExtra)> {
+    // What staff have in their wallet is the money they sell with.
+    let wallet = if new.use_wallet && new.due > 0 && !auth_api::ensure_profile(new.user_id).await?.is_staff {
+        billing::balance(new.user_id).await?.clamp(0, new.due)
+    } else {
+        0
+    };
+    let amount = new.due - wallet;
+    let share = commissions::on(new.user_id, amount).await?;
+    let order = create!(Order {
+        user_id: new.user_id,
+        plan_id: new.plan_id,
+        name: new.name,
+        amount,
+        status: "pending",
+    })
+    .await?;
+    if wallet > 0 {
+        create!(Posting {
+            user_id: new.user_id,
+            amount: -wallet,
+            reference: &format!("order_wallet:{}", order.id),
+        })
+        .await?;
+    }
+    let coupon_id = new.coupon.as_ref().map(|coupon| coupon.id as i64);
+    if let Some(mut coupon) = new.coupon {
+        use_coupon(&mut coupon, new.user_id, order.id).await?;
+    }
+    let (product_id, product_snapshot) = new.product.unzip();
+    let extra = create!(OrderExtra {
+        order_id: order.id,
+        trade_no: &new.trade_no.unwrap_or_else(generate_trade_no),
+        period: new.period,
+        order_type: new.order_type,
+        coupon_id,
+        discount_amount: new.discount,
+        balance_amount: wallet,
+        surplus_amount: new.credit.as_ref().map_or(0, |credit| credit.amount),
+        surplus_order_ids: new.credit.map(|credit| json!(credit.order_ids).to_string()),
+        refund_amount: new.refund,
+        loyalty_points: 0_i64,
+        loyalty_amount: 0_i64,
+        is_gift: new.is_gift,
+        custom_snapshot: new.snapshot,
+        product_id: product_id.map(|id| id as i64),
+        product_snapshot,
+        exchange_rate: new.exchange_rate,
+        source: new.source,
+        commission_status: 0_i32,
+        commission_balance: share.amount,
+        invite_user_id: share.inviter,
+    })
+    .await?;
+    Ok((order, extra))
+}
+
+async fn has_open_order(user_id: u64) -> laravel::Result<bool> {
+    Order::query()
+        .filter(Order::user_id.eq(user_id) & Order::status.is_in(["pending", "processing"]))
+        .exists()
+        .await
+}
+
+async fn refuse_second_order(user_id: u64) -> laravel::Result<()> {
+    if has_open_order(user_id).await? {
+        return Err(refuse("ابتدا سفارش باز قبلی را پرداخت یا لغو کنید."));
+    }
+    Ok(())
+}
+
+pub struct OrderOptions<'a> {
+    pub source: &'a str,
+    pub use_wallet: bool,
+}
+
+/// An order that leaves the wallet alone.
 pub async fn create_api_order(
     user_id: u64,
     plan_id: u64,
@@ -718,26 +798,16 @@ pub async fn create_api_order(
     is_gift: bool,
     source: &str,
 ) -> laravel::Result<(Order, OrderExtra)> {
-    create_order_with_options(
-        user_id,
-        plan_id,
-        period,
-        coupon_code,
-        deposit_amount,
-        is_gift,
-        OrderOptions {
-            source,
-            use_wallet: false,
-        },
-    )
-    .await
+    let options = OrderOptions {
+        source,
+        use_wallet: false,
+    };
+    create_order_with_options(user_id, plan_id, period, coupon_code, deposit_amount, is_gift, options).await
 }
 
-pub struct OrderOptions<'a> {
-    pub source: &'a str,
-    pub use_wallet: bool,
-}
-
+/// Place an order for a plan, for the customer or as a gift, or for a top-up of the wallet
+/// (`plan_id` 0). What it costs and what it is, is worked out as in PHP Irboard's
+/// `OrderController::createOrder`.
 pub async fn create_order_with_options(
     user_id: u64,
     plan_id: u64,
@@ -748,198 +818,145 @@ pub async fn create_order_with_options(
     options: OrderOptions<'_>,
 ) -> laravel::Result<(Order, OrderExtra)> {
     let OrderOptions { source, use_wallet } = options;
-    let rate = exchange::current().await?;
+    let deposit = plan_id == 0 || period == "deposit";
+    let reset = period == "reset_price";
+    let code = coupon_code.map(str::trim).filter(|code| !code.is_empty());
+    if is_gift && (deposit || reset) {
+        return Err(refuse("فقط اشتراک قابل هدیه است."));
+    }
+    if is_gift && code.is_some() {
+        return Err(refuse("کد تخفیف برای خرید هدیه مجاز نیست."));
+    }
+    // The rate may have to be fetched: not while the database is locked.
+    let exchange_rate = exchange::current().await?;
     Box::pin(db::transaction(async |_| {
-        if Order::query()
-            .filter(Order::user_id.eq(user_id) & Order::status.eq("pending"))
-            .first()
-            .await?
-            .is_some()
-        {
-            return Err(laravel::abort_with(422, "ابتدا سفارش باز قبلی را پرداخت یا لغو کنید."));
-        }
-        let profile = auth_api::ensure_profile(user_id).await?;
-        let trade_no = generate_trade_no();
-
-        // Wallet deposit order (plan_id == 0)
-        if is_gift && (plan_id == 0 || matches!(period, "deposit" | "reset_price")) {
-            return Err(laravel::abort_with(422, "فقط اشتراک قابل هدیه است."));
-        }
-        if plan_id == 0 || period == "deposit" {
-            let amt = deposit_amount.unwrap_or(0);
-            if !(1_000..=1_000_000_000_000).contains(&amt) {
-                return Err(laravel::abort_with(422, "مبلغ شارژ کیف پول معتبر نیست."));
+        refuse_second_order(user_id).await?;
+        if deposit {
+            let amount = deposit_amount.unwrap_or(0);
+            if !DEPOSITS.contains(&amount) {
+                return Err(refuse("مبلغ شارژ کیف پول معتبر نیست."));
             }
-            let sys_plan = ensure_system_zero_plan().await?;
-            let order = create!(Order {
+            return place(NewOrder {
                 user_id,
-                plan_id: sys_plan.id,
+                plan_id: ensure_system_zero_plan().await?.id,
                 name: "شارژ کیف پول",
-                amount: amt,
-                status: "pending",
-            })
-            .await?;
-            let extra = create!(OrderExtra {
-                order_id: order.id,
-                trade_no: &trade_no,
                 period: "deposit",
-                order_type: 9_i32,
-                coupon_id: None::<i64>,
-                discount_amount: 0_i64,
-                balance_amount: 0_i64,
-                surplus_amount: 0_i64,
-                refund_amount: 0_i64,
-                loyalty_points: 0_i64,
-                loyalty_amount: 0_i64,
-                payment_id: None::<i64>,
-                callback_no: None::<String>,
-                is_gift: false,
-                gift_coupon_id: None::<i64>,
-                gift_code: None::<String>,
-                custom_snapshot: None::<String>,
-                product_id: None::<i64>,
-                product_snapshot: None::<String>,
-                exchange_rate: rate,
+                order_type: 9,
+                due: amount,
+                exchange_rate,
                 source,
-                paid_at: None::<i64>,
-                commission_status: 0_i32,
-                commission_balance: 0_i64,
-                invite_user_id: profile.invite_user_id,
+                ..NewOrder::default()
             })
-            .await?;
-            return Ok((order, extra));
+            .await;
         }
 
-        let plan = Plan::find_or_fail(plan_id).await?;
+        let plan = Plan::find(plan_id)
+            .await?
+            .ok_or_else(|| laravel::abort_with(404, "این اشتراک یافت نشد."))?;
         let plan_extra = PlanExtra::first_where(PlanExtra::plan_id.eq(plan.id)).await?;
-        let existing_sub = Subscription::first_where(Subscription::user_id.eq(user_id)).await?;
-        let same = existing_sub.as_ref().filter(|s| s.plan_id == plan.id);
-        let ex = plan_extra.as_ref();
-        if period == "reset_price" {
-            if !same.is_some_and(access::active) {
-                return Err(laravel::abort_with(422, "بازنشانی فقط برای اشتراک فعال فعلی مجاز است."));
-            }
-        } else {
-            if !visible_to(
-                &plan,
-                ex,
-                if is_gift {
-                    None
-                } else {
-                    same.filter(|s| access::active(s))
-                },
-            ) || (!is_gift && same.is_some() && ex.is_some_and(|e| !e.renew))
-            {
-                return Err(laravel::abort_with(422, "امکان خرید یا تمدید این پلن وجود ندارد."));
-            }
-            if (is_gift || same.is_none())
-                && let Some(limit) = ex.and_then(|e| e.capacity_limit)
-                && plan_counts().await?.get(&plan_id).copied().unwrap_or(0) >= i64::from(limit)
-            {
-                return Err(laravel::abort_with(422, "ظرفیت این پلن تکمیل است."));
-            }
-            if !is_gift && existing_sub.as_ref().is_some_and(wait_for_plan) {
-                check_reservations(user_id).await?;
-            }
+        let extra = plan_extra.as_ref();
+        if extra.is_some_and(|extra| extra.custom_key.is_some()) {
+            return Err(refuse("این بسته فقط از بخش تعرفه دست‌دوز قابل خرید است."));
         }
-        let raw_price = plan_period_price(&plan, plan_extra.as_ref(), period)
-            .filter(|v| *v >= 0)
-            .ok_or_else(|| laravel::abort_with(422, "دوره انتخابی برای این پلن موجود نیست."))?;
-        if is_gift && coupon_code.is_some_and(|c| !c.trim().is_empty()) {
-            return Err(laravel::abort_with(422, "کد تخفیف برای خرید هدیه مجاز نیست."));
+        let now = laravel::now().timestamp().as_second();
+        let profile = auth_api::ensure_profile(user_id).await?;
+        let current = Subscription::first_where(Subscription::user_id.eq(user_id)).await?;
+        let owns_it = current.as_ref().is_some_and(|sub| sub.plan_id == plan.id);
+        // Running, however much of its traffic has been used.
+        let available = !profile.banned
+            && current
+                .as_ref()
+                .is_some_and(|sub| sub.quota_bytes > 0 && delivery::unexpired(sub, now));
+
+        if (is_gift || !owns_it)
+            && !reset
+            && let Some(limit) = extra.and_then(|extra| extra.capacity_limit)
+            && plan_counts().await?.get(&plan.id).copied().unwrap_or(0) >= i64::from(limit)
+        {
+            return Err(refuse("ظرفیت این پلن تکمیل است."));
+        }
+        let price = plan_period_price(&plan, extra, period)
+            .filter(|price| *price >= 0)
+            .ok_or_else(|| refuse("دوره انتخابی برای این پلن موجود نیست."))?;
+        let (show, renew) = on_sale(&plan, extra);
+        if reset {
+            if !available || !owns_it {
+                return Err(refuse("بازنشانی فقط برای اشتراک فعال فعلی مجاز است."));
+            }
+        } else if !show && (is_gift || !renew || !owns_it) {
+            return Err(refuse("این اشتراک فروخته شده است، لطفاً اشتراک دیگری انتخاب کنید."));
+        } else if !is_gift && !renew && owns_it {
+            return Err(refuse("این اشتراک قابل تمدید نیست، لطفاً اشتراک دیگری انتخاب کنید."));
+        } else if !is_gift && !show && !available {
+            return Err(refuse("این اشتراک منقضی شده است، لطفاً اشتراک دیگری انتخاب کنید."));
         }
 
-        let mut coupon_id = None;
-        let mut discount = 0_i64;
-        if !is_gift {
-            if let Some(code) = coupon_code.map(str::trim).filter(|s| !s.is_empty()) {
-                let (mut coupon, d) = validate_coupon(code, user_id, Some(plan.id), Some(period), raw_price).await?;
-                coupon_id = Some(coupon.id as i64);
-                discount += d;
-                let used = coupon.used_count + 1;
-                update!(coupon { used_count: used }).await?;
-            }
-            if profile.discount > 0 {
-                let vip = ((raw_price as f64) * (profile.discount.min(100) as f64) / 100.0).round() as i64;
-                discount += vip;
-            }
-        }
-        discount = discount.min(raw_price);
-        let net = raw_price - discount;
-        let wallet = if use_wallet && !profile.is_staff && net > 0 {
-            billing::balance(user_id).await?.clamp(0, net)
-        } else {
-            0
-        };
-        let final_amount = net - wallet;
-        let order_type = if is_gift {
-            8
-        } else if period == "reset_price" {
-            4
-        } else if let Some(sub) = &existing_sub {
-            if access::active(sub) {
-                if sub.plan_id == plan.id { 2 } else { 3 }
-            } else {
-                1
-            }
-        } else {
-            1
-        };
-
-        let order = create!(Order {
+        let mut new = NewOrder {
             user_id,
             plan_id: plan.id,
             name: &plan.name,
-            amount: final_amount,
-            status: "pending",
-        })
-        .await?;
-        if wallet > 0 {
-            create!(Posting {
-                user_id,
-                amount: -wallet,
-                reference: &format!("order_wallet:{}", order.id)
-            })
-            .await?;
-        }
-        if let Some(cid) = coupon_id {
-            create!(CouponUsage {
-                coupon_id: cid as u64,
-                user_id,
-                order_id: Some(order.id as i64),
-            })
-            .await?;
-        }
-        let gift_snapshot = is_gift.then(|| json!(FixedGift::capture(&plan, ex, period)).to_string());
-        let extra = create!(OrderExtra {
-            order_id: order.id,
-            trade_no: &trade_no,
             period,
-            order_type,
-            coupon_id,
-            discount_amount: discount,
-            balance_amount: wallet,
-            surplus_amount: 0_i64,
-            refund_amount: 0_i64,
-            loyalty_points: 0_i64,
-            loyalty_amount: 0_i64,
-            payment_id: None::<i64>,
-            callback_no: None::<String>,
-            is_gift,
-            gift_coupon_id: None::<i64>,
-            gift_code: None::<String>,
-            custom_snapshot: gift_snapshot,
-            product_id: None::<i64>,
-            product_snapshot: None::<String>,
-            exchange_rate: rate,
+            due: price,
+            exchange_rate,
             source,
-            paid_at: None::<i64>,
-            commission_status: 0_i32,
-            commission_balance: 0_i64,
-            invite_user_id: profile.invite_user_id,
-        })
-        .await?;
-        Ok((order, extra))
+            use_wallet,
+            ..NewOrder::default()
+        };
+        if is_gift {
+            new.is_gift = true;
+            new.order_type = 8;
+            new.snapshot = Some(json!(FixedGift::capture(&plan, extra, period)).to_string());
+            return place(new).await;
+        }
+        // Refused here, before any money moves: what has been paid for is always delivered.
+        check_reservations(user_id, period, current.as_ref()).await?;
+
+        let coupon = match code {
+            Some(code) => Some(validate_coupon(code, user_id, Some(plan.id), Some(period)).await?),
+            None => None,
+        };
+        if let Some(coupon) = coupon.as_ref().filter(|coupon| coupon.is_gift) {
+            // Somebody has paid for all of it, on the terms of that day.
+            new.due = 0;
+            new.discount = price;
+            new.order_type = gifts::redemption_type(current.as_ref(), plan.id, now);
+            new.snapshot = coupon.gift_custom_snapshot.clone();
+            new.exchange_rate = gifts::exchange_rate(coupon).await?.unwrap_or(exchange_rate);
+            new.coupon = Some(coupon.clone());
+            return place(new).await;
+        }
+        // The coupon's discount and the customer's own are both taken from the full price.
+        let own = price as f64 * f64::from(profile.discount.clamp(0, 100)) / 100.0;
+        let discount = coupon.as_ref().map_or(0.0, |coupon| coupon_value(coupon, price)) + own;
+        new.discount = (discount.round() as i64).clamp(0, price);
+        new.due = price - new.discount;
+        new.coupon = coupon;
+
+        new.order_type = match &current {
+            _ if reset => 4,
+            Some(sub) if !owns_it && delivery::unexpired(sub, now) => 3,
+            Some(sub) if owns_it && sub.expires > now => 2,
+            _ => 1,
+        };
+        if new.order_type == 3
+            && let Some(sub) = &current
+        {
+            if !settings::get_bool("plan_change_enable", true).await? {
+                return Err(refuse(
+                    "در حال حاضر تغییر اشتراک مجاز نیست؛ لطفاً با پشتیبانی تماس بگیرید یا تیکت ثبت کنید",
+                ));
+            }
+            // A plan that will wait for the current one leaves it to its customer until the end.
+            if settings::get_bool("surplus_enable", true).await?
+                && !wait_for_plan(sub)
+                && let Some(credit) = plan_credit::of(sub, now).await?
+            {
+                new.refund = (credit.amount - new.due).max(0);
+                new.due = (new.due - credit.amount).max(0);
+                new.credit = Some(credit);
+            }
+        }
+        place(new).await
     }))
     .await
 }
@@ -953,58 +970,36 @@ pub async fn assign_order(
     amount: i64,
 ) -> laravel::Result<(Order, OrderExtra)> {
     if period_months(period).is_none() && !matches!(period, "onetime_price" | "reset_price") {
-        return Err(laravel::abort_with(422, "دوره‌ی اشتراک دارای فرمت نامعتبر است."));
+        return Err(refuse("دوره‌ی اشتراک دارای فرمت نامعتبر است."));
     }
     let exchange_rate = exchange::current().await?;
     db::transaction(async |_| {
         let plan = Plan::find(plan_id)
             .await?
             .ok_or_else(|| laravel::abort_with(404, "این اشتراک یافت نشد."))?;
-        let waiting = Order::query()
-            .filter(Order::user_id.eq(user_id) & Order::status.is_in(["pending", "processing"]))
-            .exists()
-            .await?;
-        if waiting {
-            return Err(laravel::abort_with(
-                422,
-                "این کاربر سفارش پرداخت‌نشده دارد؛ امکان تخصیص نیست.",
-            ));
+        if has_open_order(user_id).await? {
+            return Err(refuse("این کاربر سفارش پرداخت‌نشده دارد؛ امکان تخصیص نیست."));
         }
+        let now = laravel::now().timestamp().as_second();
         let current = Subscription::first_where(Subscription::user_id.eq(user_id)).await?;
         let order_type = match &current {
             _ if period == "reset_price" => 4,
             Some(sub) if sub.plan_id != plan.id => 3,
-            Some(sub) if access::active(sub) => 2,
+            Some(sub) if sub.expires > now => 2,
             _ => 1,
         };
-        let order = create!(Order {
+        place(NewOrder {
             user_id,
             plan_id: plan.id,
             name: &plan.name,
-            amount: amount.max(0),
-            status: "pending",
-        })
-        .await?;
-        let extra = create!(OrderExtra {
-            order_id: order.id,
-            trade_no: &generate_trade_no(),
             period,
             order_type,
-            discount_amount: 0_i64,
-            balance_amount: 0_i64,
-            surplus_amount: 0_i64,
-            refund_amount: 0_i64,
-            loyalty_points: 0_i64,
-            loyalty_amount: 0_i64,
-            is_gift: false,
+            due: amount.max(0),
             exchange_rate,
             source: "admin",
-            commission_status: 0_i32,
-            commission_balance: 0_i64,
-            invite_user_id: auth_api::ensure_profile(user_id).await?.invite_user_id,
+            ..NewOrder::default()
         })
-        .await?;
-        Ok((order, extra))
+        .await
     })
     .await
 }
@@ -1016,178 +1011,132 @@ pub async fn create_custom_order(
     is_gift: bool,
     source: &str,
 ) -> laravel::Result<(Order, OrderExtra)> {
-    let raw =
-        crypt::decrypt_string(quote_token).map_err(|_| laravel::abort_with(422, "توکن قیمت‌گذاری نامعتبر است."))?;
-    let quote: CustomQuotePayload =
-        serde_json::from_str(&raw).map_err(|_| laravel::abort_with(422, "توکن قیمت‌گذاری نامعتبر است."))?;
+    let raw = crypt::decrypt_string(quote_token).map_err(|_| refuse("توکن قیمت‌گذاری نامعتبر است."))?;
+    let quote: CustomQuotePayload = serde_json::from_str(&raw).map_err(|_| refuse("توکن قیمت‌گذاری نامعتبر است."))?;
     let now = laravel::now().timestamp().as_second();
     if quote.kind != "custom-quote-v1" || quote.user_id != user_id || quote.expires_at < now || quote.is_gift != is_gift
     {
-        return Err(laravel::abort_with(422, "توکن قیمت‌گذاری منقضی یا نامعتبر است."));
+        return Err(refuse("توکن قیمت‌گذاری منقضی یا نامعتبر است."));
     }
     db::transaction(async |_| {
-        if Order::query()
-            .filter(Order::user_id.eq(user_id) & Order::status.eq("pending"))
-            .first()
-            .await?
-            .is_some()
-        {
-            return Err(laravel::abort_with(422, "ابتدا سفارش باز قبلی را پرداخت یا لغو کنید."));
-        }
-        if !is_gift
-            && Subscription::first_where(Subscription::user_id.eq(user_id))
-                .await?
-                .as_ref()
-                .is_some_and(wait_for_plan)
-        {
-            check_reservations(user_id).await?;
+        refuse_second_order(user_id).await?;
+        let current = Subscription::first_where(Subscription::user_id.eq(user_id)).await?;
+        if !is_gift {
+            check_reservations(user_id, PACKAGE_PERIOD, current.as_ref()).await?;
         }
         let template = ensure_custom_template_plan(quote.group_id, quote.device_limit, quote.speed_limit).await?;
-        let profile = auth_api::ensure_profile(user_id).await?;
-        let wallet = if use_wallet && !profile.is_staff {
-            billing::balance(user_id).await?.max(0).min(quote.total_amount)
-        } else {
-            0
-        };
-        let payable = quote.total_amount - wallet;
-        let name = format!("بسته دست‌دوز {}GB / {} روز", quote.volume_gb, quote.duration_days);
-        let order = create!(Order {
+        place(NewOrder {
             user_id,
             plan_id: template.id,
-            name: &name,
-            amount: payable,
-            status: "pending",
-        })
-        .await?;
-        let snap = serde_json::to_string(&quote).unwrap_or_default();
-        let extra = create!(OrderExtra {
-            order_id: order.id,
-            trade_no: &quote.trade_no,
-            period: "custom_price",
-            order_type: if is_gift { 8 } else { 1 },
-            coupon_id: None::<i64>,
-            discount_amount: quote.discount_amount,
-            balance_amount: wallet,
-            surplus_amount: 0_i64,
-            refund_amount: 0_i64,
-            loyalty_points: 0_i64,
-            loyalty_amount: 0_i64,
-            payment_id: None::<i64>,
-            callback_no: None::<String>,
+            name: &format!("بسته دست‌دوز {}GB / {} روز", quote.volume_gb, quote.duration_days),
+            period: PACKAGE_PERIOD,
+            order_type: match current {
+                _ if is_gift => 8,
+                Some(_) => 3,
+                None => 1,
+            },
+            due: quote.total_amount,
+            discount: quote.discount_amount,
             is_gift,
-            gift_coupon_id: None::<i64>,
-            gift_code: None::<String>,
-            custom_snapshot: Some(snap),
-            product_id: None::<i64>,
-            product_snapshot: None::<String>,
+            snapshot: Some(serde_json::to_string(&quote).map_err(|_| laravel::abort(500))?),
             exchange_rate: quote.exchange_rate,
             source,
-            paid_at: None::<i64>,
-            commission_status: 0_i32,
-            commission_balance: 0_i64,
-            invite_user_id: profile.invite_user_id,
+            use_wallet,
+            trade_no: Some(quote.trade_no.clone()),
+            ..NewOrder::default()
         })
-        .await?;
-        if wallet > 0 {
-            let reference = format!("order_wallet:{}", order.id);
-            create!(Posting {
-                user_id,
-                amount: -wallet,
-                reference: &reference,
-            })
-            .await?;
-        }
-        Ok((order, extra))
+        .await
     })
     .await
 }
 
-pub async fn create_product_order(user_id: u64, product_id: u64, source: &str) -> laravel::Result<(Order, OrderExtra)> {
-    let rate = exchange::current().await?;
-    db::transaction(async |_| {
-        if Order::query()
-            .filter(Order::user_id.eq(user_id) & Order::status.eq("pending"))
-            .first()
+/// Place an order for one unit of a product. The unit is kept for the customer until the order is
+/// paid or cancelled.
+pub async fn create_product_order(
+    user_id: u64,
+    product_id: u64,
+    options: OrderOptions<'_>,
+) -> laravel::Result<(Order, OrderExtra)> {
+    let exchange_rate = exchange::current().await?;
+    Box::pin(db::transaction(async |_| {
+        let product = Product::find(product_id)
             .await?
-            .is_some()
-        {
-            return Err(laravel::abort_with(422, "ابتدا سفارش باز قبلی را پرداخت یا لغو کنید."));
+            .filter(|product| product.show)
+            .ok_or_else(|| laravel::abort_with(404, "این محصول در دسترس نیست"))?;
+        if product.price < 0 {
+            return Err(refuse("قیمت این محصول معتبر نیست"));
         }
-        let product = Product::find_or_fail(product_id).await?;
-        if !product.show {
-            return Err(laravel::abort_with(422, "این محصول در دسترس نیست."));
+        refuse_second_order(user_id).await?;
+        if let Some(limit) = product.per_user_limit {
+            let bought = OrderExtra::query()
+                .join("orders", Order::id.eq(OrderExtra::order_id))
+                .filter(Order::user_id.eq(user_id) & OrderExtra::product_id.eq(Some(product.id as i64)))
+                .filter(Order::status.is_in(["pending", "processing", "paid", "completed"]))
+                .count()
+                .await?;
+            if bought as i64 >= limit {
+                return Err(refuse("به سقف خرید این محصول رسیده‌اید"));
+            }
         }
-        let mut reserved_item = None;
-        if product.delivery_mode == "stock" {
-            let item = ProductItem::query()
-                .filter(ProductItem::product_id.eq(product.id) & ProductItem::status.eq(0_i32))
-                .order_by(ProductItem::id.asc())
-                .first()
-                .await?
-                .ok_or_else(|| laravel::abort_with(422, "موجودی این محصول تمام شده است."))?;
-            reserved_item = Some(item);
-        }
-        let sys_plan = ensure_system_zero_plan().await?;
-        let profile = auth_api::ensure_profile(user_id).await?;
-        let trade_no = generate_trade_no();
-        let order = create!(Order {
-            user_id,
-            plan_id: sys_plan.id,
-            name: &product.name,
-            amount: product.price,
-            status: "pending",
-        })
-        .await?;
-        let now = laravel::now().timestamp().as_second();
-        if let Some(mut item) = reserved_item {
-            update!(item {
-                status: 1_i32,
-                order_id: Some(order.id as i64),
-                reserved_at: Some(now),
-            })
-            .await?;
-        }
-        let snap = json!({
+        let unit = match product.delivery_mode.as_str() {
+            "stock" => Some(
+                free_unit(product.id)
+                    .await?
+                    .ok_or_else(|| refuse("موجودی این محصول تمام شده است"))?,
+            ),
+            _ => None,
+        };
+        let snapshot = json!({
             "id": product.id,
             "name": product.name,
             "category": product.category,
             "delivery_mode": product.delivery_mode,
             "price": product.price,
-        })
-        .to_string();
-        let extra = create!(OrderExtra {
-            order_id: order.id,
-            trade_no: &trade_no,
+        });
+        let (order, extra) = place(NewOrder {
+            user_id,
+            plan_id: ensure_system_zero_plan().await?.id,
+            name: &product.name,
             period: "product",
-            order_type: 10_i32,
-            coupon_id: None::<i64>,
-            discount_amount: 0_i64,
-            balance_amount: 0_i64,
-            surplus_amount: 0_i64,
-            refund_amount: 0_i64,
-            loyalty_points: 0_i64,
-            loyalty_amount: 0_i64,
-            payment_id: None::<i64>,
-            callback_no: None::<String>,
-            is_gift: false,
-            gift_coupon_id: None::<i64>,
-            gift_code: None::<String>,
-            custom_snapshot: None::<String>,
-            product_id: Some(product.id as i64),
-            product_snapshot: Some(snap),
-            exchange_rate: rate,
-            source,
-            paid_at: None::<i64>,
-            commission_status: 0_i32,
-            commission_balance: 0_i64,
-            invite_user_id: profile.invite_user_id,
+            order_type: 10,
+            due: product.price,
+            product: Some((product.id, snapshot.to_string())),
+            exchange_rate,
+            source: options.source,
+            use_wallet: options.use_wallet,
+            ..NewOrder::default()
         })
         .await?;
+        if let Some(mut unit) = unit {
+            update!(unit {
+                status: 1_i32,
+                order_id: Some(order.id as i64),
+                reserved_at: Some(laravel::now().timestamp().as_second()),
+            })
+            .await?;
+        }
         Ok((order, extra))
-    })
+    }))
     .await
 }
 
+async fn free_unit(product_id: u64) -> laravel::Result<Option<ProductItem>> {
+    ProductItem::query()
+        .filter(ProductItem::product_id.eq(product_id) & ProductItem::status.eq(0_i32))
+        .order_by(ProductItem::id.asc())
+        .first()
+        .await
+}
+
+async fn has_claimed_card(order_id: u64) -> laravel::Result<bool> {
+    CardPayment::query()
+        .filter(CardPayment::order_id.eq(order_id as i64) & CardPayment::status.eq("claimed"))
+        .exists()
+        .await
+}
+
+/// Cancel an order nobody has paid, and give back what it held: the wallet's part, points, the use
+/// of a coupon, a unit of stock.
 pub async fn cancel_order_by_id(user_id: u64, order_id: u64, allow_any: bool) -> laravel::Result<()> {
     Box::pin(db::transaction(async |_| {
         let mut order = if allow_any {
@@ -1199,15 +1148,10 @@ pub async fn cancel_order_by_id(user_id: u64, order_id: u64, allow_any: bool) ->
                 .await?
         };
         if order.status != "pending" {
-            return Err(laravel::abort_with(422, "فقط سفارش در انتظار قابل لغو است."));
+            return Err(refuse("فقط سفارش در انتظار قابل لغو است."));
         }
-        let claimed = CardPayment::query()
-            .filter(CardPayment::order_id.eq(order.id as i64) & CardPayment::status.eq("claimed"))
-            .first()
-            .await?;
-        if claimed.is_some() {
-            return Err(laravel::abort_with(
-                422,
+        if has_claimed_card(order.id).await? {
+            return Err(refuse(
                 "این سفارش یک پرداختِ کارت‌به‌کارتِ در انتظارِ تأیید دارد و قابلِ لغو نیست. لطفاً تا بررسیِ ادمین صبر کنید.",
             ));
         }
@@ -1215,43 +1159,24 @@ pub async fn cancel_order_by_id(user_id: u64, order_id: u64, allow_any: bool) ->
             if let Some(coupon_id) = extra.coupon_id {
                 release_coupon(order.id, coupon_id as u64).await?;
             }
-            // Release reserved stock item
-            if extra.period == "product"
-                && let Some(mut item) = ProductItem::query()
-                    .filter(ProductItem::order_id.eq(Some(order.id as i64)) & ProductItem::status.eq(1_i32))
-                    .first()
-                    .await?
-            {
-                update!(item {
+            update!(
+                ProductItem::query()
+                    .filter(ProductItem::order_id.eq(Some(order.id as i64)) & ProductItem::status.eq(1_i32)) {
                     status: 0_i32,
                     order_id: None::<i64>,
                     reserved_at: None::<i64>,
+                }
+            )
+            .await?;
+            if extra.balance_amount > 0 {
+                create!(Posting {
+                    user_id: order.user_id,
+                    amount: extra.balance_amount,
+                    reference: &format!("order_cancel_refund:{}", order.id),
                 })
                 .await?;
             }
-            // Refund reserved wallet amount if any
-            if extra.balance_amount > 0 {
-                let ref_id = format!("order_cancel_refund:{}", order.id);
-                if Posting::first_where(Posting::reference.eq(&ref_id)).await?.is_none() {
-                    create!(Posting {
-                        user_id: order.user_id,
-                        amount: extra.balance_amount,
-                        reference: &ref_id,
-                    })
-                    .await?;
-                }
-            }
-            // Refund locked loyalty points
-            if extra.loyalty_points > 0 {
-                adjust_loyalty_points(
-                    order.user_id,
-                    extra.loyalty_points,
-                    "order_cancel",
-                    &extra.trade_no,
-                    Some(order.id as i64),
-                )
-                .await?;
-            }
+            loyalty::give_back(&order, &extra).await?;
         }
         update!(order { status: "cancelled" }).await?;
         Ok(())
@@ -1259,616 +1184,182 @@ pub async fn cancel_order_by_id(user_id: u64, order_id: u64, allow_any: bool) ->
     .await
 }
 
-pub async fn deposit_bonus(amount: i64) -> laravel::Result<i64> {
+// ── Opening orders ─────────────────────────────────────────────────────────
+
+/// What a top-up of this amount gets on top: the highest bonus among the levels it reaches. The
+/// setting lists them as `amount:bonus`, in hundreds of tomans as PHP Irboard's does.
+pub async fn deposit_bonus(paid: i64) -> laravel::Result<i64> {
     let raw = settings::get_or("deposit_bounus", "[]").await?;
-    let tiers: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
-    let mut best = 0_i64;
-    for entry in tiers {
-        if let Some((min_s, bonus_s)) = entry.split_once(':')
-            && let (Ok(min_v), Ok(bonus_v)) = (min_s.trim().parse::<i64>(), bonus_s.trim().parse::<i64>())
-            && amount >= min_v
-        {
-            best = best.max(bonus_v);
-        }
-    }
-    Ok(best)
+    let levels: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+    let money = |hundreds: &str| -> Option<i64> { Some((hundreds.trim().parse::<f64>().ok()? * 100.0).round() as i64) };
+    Ok(levels
+        .iter()
+        .filter_map(|level| level.split_once(':'))
+        .filter_map(|(amount, bonus)| Some((money(amount)?, money(bonus)?)))
+        .filter(|(amount, _)| paid >= *amount)
+        .map(|(_, bonus)| bonus)
+        .fold(0, i64::max))
 }
 
-/// Whether an opened order's plan waits for the current subscription to run out.
-pub async fn is_reserved(order_id: u64) -> laravel::Result<bool> {
-    Ok(ReservedPlan::query()
-        .filter(ReservedPlan::order_id.eq(Some(order_id as i64)) & ReservedPlan::status.eq(0_i32))
-        .first()
-        .await?
-        .is_some())
+/// Settle an order and deliver what was bought. With `from_wallet`, what is still due is taken from
+/// the customer's wallet first; otherwise it has been paid.
+///
+/// The future is boxed: with everything an order can set off it is a large one, and it runs inside
+/// others.
+pub fn open_order<'a>(
+    order_id: u64,
+    callback_no: Option<&'a str>,
+    from_wallet: bool,
+) -> Pin<Box<dyn Future<Output = laravel::Result<()>> + Send + 'a>> {
+    Box::pin(open(order_id, callback_no, from_wallet))
 }
 
-pub async fn open_order(order_id: u64, callback_no: Option<&str>, use_wallet_now: bool) -> laravel::Result<()> {
+async fn open(order_id: u64, callback_no: Option<&str>, from_wallet: bool) -> laravel::Result<()> {
     let now = laravel::now().timestamp().as_second();
     Box::pin(db::transaction(async |_| {
         let mut order = Order::find_or_fail(order_id).await?;
-        if order.status == "paid" {
+        if order_status_code(&order.status) == 3 {
             return Ok(());
         }
-        if order.status != "pending" {
-            return Err(laravel::abort_with(422, "این سفارش لغو شده است."));
+        if !matches!(order.status.as_str(), "pending" | "processing") {
+            return Err(refuse("این سفارش لغو شده است."));
         }
+        // Orders of the first version of this panel have nothing but their plan.
         let mut extra = OrderExtra::first_where(OrderExtra::order_id.eq(order.id)).await?;
-
-        if use_wallet_now && extra.as_ref().is_some_and(|ex| ex.period == "deposit") {
-            return Err(laravel::abort_with(422, "شارژ کیف پول از موجودی کیف پول ممکن نیست."));
+        if from_wallet && order.amount > 0 {
+            pay_from_wallet(&mut order, extra.as_mut()).await?;
         }
-        if use_wallet_now && order.amount > 0 {
-            let bal = billing::balance(order.user_id).await?;
-            if bal < order.amount {
-                return Err(laravel::abort_with(422, "اعتبار حساب کافی نیست."));
-            }
-            let reference = format!("order:{}", order.id);
-            create!(Posting {
-                user_id: order.user_id,
-                amount: -order.amount,
-                reference: &reference,
-            })
-            .await?;
-            if let Some(ref mut ex) = extra {
-                let nb = ex.balance_amount + order.amount;
-                update!(ex { balance_amount: nb }).await?;
-            }
-        }
-
-        let period = extra
-            .as_ref()
-            .map(|e| e.period.clone())
-            .unwrap_or_else(|| "month_price".into());
-        let is_gift = extra.as_ref().is_some_and(|e| e.is_gift);
-        let order_type = extra.as_ref().map(|e| e.order_type).unwrap_or(1);
-        let prior_sub = Subscription::first_where(Subscription::user_id.eq(order.user_id)).await?;
-
-        // 1. Wallet Deposit
-        if order_type == 9 || period == "deposit" {
-            let bonus = deposit_bonus(order.amount).await?;
-            let credit = order.amount.saturating_add(bonus);
-            let reference = format!("deposit:{}", order.id);
-            create!(Posting {
-                user_id: order.user_id,
-                amount: credit,
-                reference: &reference,
-            })
-            .await?;
-        }
-        // 2. Digital Product Order
-        else if period == "product"
-            && let Some(pid) = extra.as_ref().and_then(|e| e.product_id)
-        {
-            let product = Product::find_or_fail(pid as u64).await?;
-            match product.delivery_mode.as_str() {
-                "unlimited" => {
-                    create!(ProductDelivery {
-                        order_id: order.id as i64,
-                        user_id: order.user_id,
-                        product_id: product.id,
-                        item_id: None::<i64>,
-                        sealed_data: product.unlimited_sealed.as_deref(),
-                        status: 1_i32,
-                        delivered_at: Some(now),
-                    })
-                    .await?;
-                }
-                "stock" => {
-                    let mut chosen = ProductItem::query()
-                        .filter(ProductItem::order_id.eq(Some(order.id as i64)) & ProductItem::status.eq(1_i32))
-                        .first()
-                        .await?;
-                    if chosen.is_none() {
-                        chosen = ProductItem::query()
-                            .filter(ProductItem::product_id.eq(product.id) & ProductItem::status.eq(0_i32))
-                            .order_by(ProductItem::id.asc())
-                            .first()
-                            .await?;
-                    }
-                    if let Some(mut item) = chosen {
-                        let sealed = item.sealed_data.clone();
-                        let item_id = item.id;
-                        update!(item {
-                            status: 2_i32,
-                            order_id: Some(order.id as i64),
-                            sold_at: Some(now),
-                        })
-                        .await?;
-                        create!(ProductDelivery {
-                            order_id: order.id as i64,
-                            user_id: order.user_id,
-                            product_id: product.id,
-                            item_id: Some(item_id as i64),
-                            sealed_data: Some(sealed),
-                            status: 1_i32,
-                            delivered_at: Some(now),
-                        })
-                        .await?;
-                    } else {
-                        create!(ProductDelivery {
-                            order_id: order.id as i64,
-                            user_id: order.user_id,
-                            product_id: product.id,
-                            item_id: None::<i64>,
-                            sealed_data: None::<String>,
-                            status: 0_i32,
-                            delivered_at: None::<i64>,
-                        })
-                        .await?;
-                    }
-                }
-                _ => {
-                    create!(ProductDelivery {
-                        order_id: order.id as i64,
-                        user_id: order.user_id,
-                        product_id: product.id,
-                        item_id: None::<i64>,
-                        sealed_data: None::<String>,
-                        status: 0_i32,
-                        delivered_at: None::<i64>,
-                    })
-                    .await?;
-                }
-            }
-        }
-        // 3. Purchased Gift Order -> mint single-use gift code
-        else if is_gift {
-            let code = format!("GIFT-{}", Uuid::new_v4().simple().to_string().to_uppercase());
-            let custom_snap = extra.as_ref().and_then(|e| e.custom_snapshot.clone());
-            let coupon = create!(Coupon {
-                code: &code,
-                name: &format!("هدیه: {}", order.name),
-                coupon_type: 2_i32,
-                value: 100_i64,
-                show: false,
-                limit_use: Some(1_i32),
-                limit_use_with_user: Some(1_i32),
-                limit_plan_ids: "[]",
-                limit_period: "[]",
-                owner_user_id: None::<i64>,
-                is_gift: true,
-                gift_plan_id: Some(order.plan_id as i64),
-                gift_period: Some(period.clone()),
-                gift_custom_snapshot: custom_snap,
-                used_count: 0_i32,
-                started_at: now - 60,
-                ended_at: now + 365 * 86400,
-            })
-            .await?;
-            if let Some(ref mut ex) = extra {
-                update!(ex {
-                    gift_coupon_id: Some(coupon.id as i64),
-                    gift_code: Some(code),
-                })
-                .await?;
-            }
-        }
-        // 4. Custom Plan or Standard Plan Subscription (with Reserved Plans queue)
-        else {
-            let custom_quote = extra
-                .as_ref()
-                .and_then(|e| e.custom_snapshot.as_deref())
-                .and_then(|s| serde_json::from_str::<CustomQuotePayload>(s).ok());
-            let plan = Plan::find_or_fail(order.plan_id).await?;
-            let (quota_bytes, duration_days, months_opt) = if let Some(ref q) = custom_quote {
-                (q.volume_gb * BYTES_PER_GB, q.duration_days, None)
-            } else {
-                let m = period_months(&period).unwrap_or(plan.months);
-                (plan.quota_gib * BYTES_PER_GB, m * 30, Some(m))
-            };
-
-            let should_reserve = period != "reset_price" && prior_sub.as_ref().is_some_and(wait_for_plan);
-
-            // How many may wait is checked when an order is placed; money that has come in is
-            // never turned away.
-            if should_reserve {
-                create!(ReservedPlan {
+        let prior = Subscription::first_where(Subscription::user_id.eq(order.user_id)).await?;
+        match extra.as_mut() {
+            Some(extra) if extra.order_type == 9 || extra.period == "deposit" => {
+                let bonus = deposit_bonus(order.amount).await?;
+                create!(Posting {
                     user_id: order.user_id,
-                    order_id: Some(order.id as i64),
-                    plan_id: plan.id as i64,
-                    period: &period,
-                    quota_bytes,
-                    duration_days,
-                    custom_snapshot: extra.as_ref().and_then(|e| e.custom_snapshot.clone()),
-                    status: 0_i32,
-                    activated_at: None::<i64>,
+                    amount: order.amount.saturating_add(bonus),
+                    reference: &format!("deposit:{}", order.id),
                 })
                 .await?;
-            } else {
-                apply_plan_to_user(
-                    order.user_id,
-                    plan.id,
-                    &period,
-                    quota_bytes,
-                    duration_days,
-                    months_opt,
-                    now,
-                )
-                .await?;
             }
+            Some(extra) if extra.product_id.is_some() => deliver_product(&order, extra, now).await?,
+            Some(extra) if extra.is_gift => gifts::mint(&order, extra, now).await?,
+            extra => delivery::deliver(&order, extra, now).await?,
         }
-
-        if let Some(ref mut ex) = extra {
-            update!(ex {
+        if let Some(extra) = &mut extra {
+            update!(extra {
                 paid_at: Some(now),
                 callback_no: callback_no.map(ToOwned::to_owned),
             })
             .await?;
         }
         update!(order { status: "paid" }).await?;
-
-        // Commission & Loyalty rewards (non-deposit orders)
-        if order_type != 9 && period != "deposit" {
-            let trade_no = extra
-                .as_ref()
-                .map(|e| e.trade_no.clone())
-                .unwrap_or_else(|| format!("ORD{}", order.id));
-            let net_paid = extra
-                .as_ref()
-                .map(|e| {
-                    let total = if use_wallet_now {
-                        e.balance_amount
-                    } else {
-                        order.amount + e.balance_amount
-                    };
-                    (total - e.refund_amount).max(0)
-                })
-                .unwrap_or(order.amount);
-            if net_paid > 0 {
-                award_commissions(order.user_id, &trade_no, net_paid).await?;
-                award_loyalty_for_order(order.user_id, order.id, &trade_no, net_paid, prior_sub.as_ref()).await?;
-            }
+        if let Some(extra) = &extra {
+            loyalty::after_open(&order, extra, prior.as_ref()).await;
         }
         Ok(())
     }))
     .await
 }
 
-pub async fn apply_plan_to_user(
-    user_id: u64,
-    plan_id: u64,
-    period: &str,
-    quota_bytes: i64,
-    duration_days: i32,
-    months_opt: Option<i32>,
-    now: i64,
-) -> laravel::Result<Subscription> {
-    let sub = if let Some(mut existing) = Subscription::first_where(Subscription::user_id.eq(user_id)).await? {
-        if period == "reset_price" {
-            update!(existing {
-                used_bytes: 0_i64,
-                uploaded: 0_i64,
-            })
-            .await?;
-            existing
-        } else {
-            let is_same_active = period != "onetime_price" && wait_for_plan(&existing) && existing.plan_id == plan_id;
-            let quota_bytes = if period == "onetime_price" && existing.expires == 0 {
-                quota_bytes.saturating_add(existing.quota_bytes.saturating_sub(existing.used_bytes).max(0))
-            } else {
-                quota_bytes
-            };
-            let base = if is_same_active { existing.expires } else { now };
-            let end = if period == "onetime_price" {
-                0_i64
-            } else if let Some(months) = months_opt {
-                add_persian_months(base, months)?
-            } else {
-                base + i64::from(duration_days) * 86400
-            };
-            let used = if is_same_active { existing.used_bytes } else { 0 };
-            let uploaded = if is_same_active { existing.uploaded } else { 0 };
-            update!(existing {
-                plan_id,
-                expires: end,
-                quota_bytes,
-                used_bytes: used,
-                uploaded: uploaded,
-            })
-            .await?;
-            existing
-        }
-    } else {
-        let end = if period == "onetime_price" {
-            0_i64
-        } else if let Some(months) = months_opt {
-            add_persian_months(now, months)?
-        } else {
-            now + i64::from(duration_days) * 86400
-        };
-        create!(Subscription {
-            user_id,
-            plan_id,
-            expires: end,
-            quota_bytes,
-            used_bytes: 0_i64,
-            uploaded: 0_i64,
-        })
-        .await?
-    };
-
-    access::issue(user_id, false).await?;
-    // Sync paid add-on grant expiry to match subscription expiry
-    let grants = UserGroup::query()
-        .filter(UserGroup::user_id.eq(user_id) & UserGroup::is_paid.eq(true))
-        .get()
-        .await?;
-    for mut g in grants {
-        update!(g {
-            expired_at: (sub.expires > 0).then_some(sub.expires),
-        })
-        .await?;
+/// Take what is due from the wallet. Money that was in the wallet has earned its commission already.
+async fn pay_from_wallet(order: &mut Order, extra: Option<&mut OrderExtra>) -> laravel::Result<()> {
+    if extra.as_ref().is_some_and(|extra| extra.period == "deposit") {
+        return Err(refuse("شارژ کیف پول از موجودی کیف پول ممکن نیست."));
     }
-    // Copy plan group_id / device_limit / speed_limit to profile
-    if let Some(pe) = PlanExtra::first_where(PlanExtra::plan_id.eq(plan_id)).await? {
-        let mut prof = auth_api::ensure_profile(user_id).await?;
-        let gid = pe.group_id.or(prof.group_id);
-        let dlim = pe.device_limit.unwrap_or(prof.device_limit);
-        let slim = pe.speed_limit.unwrap_or(prof.speed_limit);
-        update!(prof {
-            group_id: gid,
-            device_limit: dlim,
-            speed_limit: slim,
-        })
-        .await?;
+    if auth_api::ensure_profile(order.user_id).await?.is_staff {
+        return Err(refuse("حساب‌های کارمند برای خرید خود از کیف پول پرداخت نمی‌کنند."));
     }
-    Ok(sub)
-}
-
-pub async fn activate_due_reserved_plans() -> laravel::Result<usize> {
-    let now = laravel::now().timestamp().as_second();
-    let waiting = ReservedPlan::query()
-        .filter(ReservedPlan::status.eq(0_i32))
-        .order_by(ReservedPlan::id.asc())
-        .get()
-        .await?;
-    let mut activated = 0;
-    for item in waiting {
-        activated += db::transaction(async |_| {
-            let mut res = ReservedPlan::find_or_fail(item.id).await?;
-            if res.status != 0 {
-                return Ok(0_usize);
-            }
-            let sub = Subscription::first_where(Subscription::user_id.eq(res.user_id)).await?;
-            let need_activate = sub.as_ref().is_none_or(|s| !wait_for_plan(s));
-            if !need_activate {
-                return Ok(0_usize);
-            }
-            let mut pid = res.plan_id as u64;
-            if let Some(raw) = &res.custom_snapshot
-                && let Ok(gift) = serde_json::from_str::<FixedGift>(raw)
-            {
-                pid = gift.resolve(&res.period).await?;
-            }
-            let months = period_months(&res.period);
-            apply_plan_to_user(
-                res.user_id,
-                pid,
-                &res.period,
-                res.quota_bytes,
-                res.duration_days,
-                months,
-                now,
-            )
-            .await?;
-            update!(res {
-                status: 1_i32,
-                activated_at: Some(now),
-            })
-            .await?;
-            Ok(1_usize)
-        })
-        .await?;
+    let due = order.amount;
+    if billing::balance(order.user_id).await? < due {
+        return Err(refuse("اعتبار حساب کافی نیست."));
     }
-    Ok(activated)
-}
-
-// ── Giftcards & Purchased Gift Redemption ──────────────────────────────────
-
-pub async fn redeem_giftcard(user_id: u64, code: &str) -> laravel::Result<Value> {
-    let clean = code.trim();
-    let now = laravel::now().timestamp().as_second();
-    db::transaction(async |_| {
-        // 1. Check purchased gift coupon first
-        if let Some(mut coupon) = Coupon::query()
-            .filter(Coupon::code.eq(clean) & Coupon::is_gift.eq(true))
-            .first()
-            .await?
-        {
-            if coupon.started_at > now || coupon.ended_at < now {
-                return Err(laravel::abort_with(422, "کد هدیه منقضی شده است."));
-            }
-            if coupon.limit_use.is_some_and(|l| coupon.used_count >= l) {
-                return Err(laravel::abort_with(422, "این کد هدیه قبلاً استفاده شده است."));
-            }
-            let mut pid = coupon
-                .gift_plan_id
-                .filter(|id| *id > 0)
-                .ok_or_else(|| laravel::abort(422))? as u64;
-            let period = coupon.gift_period.clone().unwrap_or_else(|| "month_price".into());
-            let (quota_bytes, duration_days, months) = match coupon.gift_custom_snapshot.as_deref() {
-                Some(raw) => {
-                    if let Ok(q) = serde_json::from_str::<CustomQuotePayload>(raw) {
-                        (q.volume_gb * BYTES_PER_GB, q.duration_days, None)
-                    } else {
-                        let gift: FixedGift = serde_json::from_str(raw).map_err(|_| laravel::abort(422))?;
-                        if gift.source_plan_id != pid {
-                            return Err(laravel::abort(422));
-                        }
-                        pid = gift.resolve(&period).await?;
-                        let m = period_months(&period);
-                        (gift.quota_gib * BYTES_PER_GB, m.unwrap_or(1) * 30, m)
-                    }
-                }
-                None => {
-                    let plan = Plan::find_or_fail(pid).await?;
-                    let m = period_months(&period).unwrap_or(plan.months);
-                    (plan.quota_gib * BYTES_PER_GB, m * 30, Some(m))
-                }
-            };
-            let existing = Subscription::first_where(Subscription::user_id.eq(user_id)).await?;
-            let queued = existing.as_ref().is_some_and(wait_for_plan);
-            if queued {
-                check_reservations(user_id).await?;
-                create!(ReservedPlan {
-                    user_id,
-                    order_id: None::<i64>,
-                    plan_id: pid as i64,
-                    period: &period,
-                    quota_bytes,
-                    duration_days,
-                    custom_snapshot: coupon.gift_custom_snapshot.clone(),
-                    status: 0_i32,
-                    activated_at: None::<i64>,
-                })
-                .await?;
-            } else {
-                apply_plan_to_user(user_id, pid, &period, quota_bytes, duration_days, months, now).await?;
-            }
-            let used = coupon.used_count + 1;
-            update!(coupon { used_count: used }).await?;
-            create!(CouponUsage {
-                coupon_id: coupon.id,
-                user_id,
-                order_id: None::<i64>,
-            })
-            .await?;
-            return Ok(json!({
-                "type": "gift_plan",
-                "reserved": queued,
-                "message": if queued { "بسته هدیه در صف رزرو ثبت شد." } else { "اشتراک هدیه با موفقیت فعال شد." }
-            }));
-        }
-
-        // 2. Standard admin giftcards (types 1..5)
-        let mut card = Giftcard::first_where(Giftcard::code.eq(clean))
-            .await?
-            .ok_or_else(|| laravel::abort_with(422, "کد هدیه معتبر نیست."))?;
-        if card.started_at > now || card.ended_at < now {
-            return Err(laravel::abort_with(422, "کد هدیه منقضی شده است."));
-        }
-        if card.used_count >= card.limit_use {
-            return Err(laravel::abort_with(422, "ظرفیت استفاده از این کد هدیه پر شده است."));
-        }
-        if GiftcardUsage::query()
-            .filter(GiftcardUsage::giftcard_id.eq(card.id) & GiftcardUsage::user_id.eq(user_id))
-            .first()
-            .await?
-            .is_some()
-        {
-            return Err(laravel::abort_with(422, "شما قبلاً از این کد هدیه استفاده کرده‌اید."));
-        }
-        let message = match card.card_type {
-            1 => {
-                let reference = format!("giftcard:{}:{}", card.id, user_id);
-                create!(Posting {
-                    user_id,
-                    amount: card.value,
-                    reference: &reference,
-                })
-                .await?;
-                "اعتبار هدیه به کیف پول شما اضافه شد."
-            }
-            2 => {
-                let mut sub = Subscription::first_where(Subscription::user_id.eq(user_id))
-                    .await?
-                    .ok_or_else(|| laravel::abort_with(422, "ابتدا باید اشتراک داشته باشید."))?;
-                let next = sub.expires.max(now) + card.value * 86400;
-                update!(sub { expires: next }).await?;
-                "روزهای هدیه به اشتراک شما اضافه شد."
-            }
-            3 => {
-                let mut sub = Subscription::first_where(Subscription::user_id.eq(user_id))
-                    .await?
-                    .ok_or_else(|| laravel::abort_with(422, "ابتدا باید اشتراک داشته باشید."))?;
-                let next = sub.quota_bytes.saturating_add(card.value * BYTES_PER_GB);
-                update!(sub { quota_bytes: next }).await?;
-                "حجم هدیه به اشتراک شما اضافه شد."
-            }
-            4 => {
-                let mut sub = Subscription::first_where(Subscription::user_id.eq(user_id))
-                    .await?
-                    .ok_or_else(|| laravel::abort_with(422, "ابتدا باید اشتراک داشته باشید."))?;
-                update!(sub {
-                    used_bytes: 0_i64,
-                    uploaded: 0_i64,
-                })
-                .await?;
-                "حجم مصرف‌شده اشتراک شما بازنشانی شد."
-            }
-            5 => {
-                let pid = card
-                    .plan_id
-                    .ok_or_else(|| laravel::abort_with(422, "پلن کارت هدیه نامشخص است."))?
-                    as u64;
-                let plan = Plan::find_or_fail(pid).await?;
-                let days = if card.value > 0 { card.value as i32 } else { 3650 };
-                apply_plan_to_user(user_id, plan.id, "gift", plan.quota_gib * BYTES_PER_GB, days, None, now).await?;
-                "پلن هدیه برای شما فعال شد."
-            }
-            _ => return Err(laravel::abort_with(422, "نوع کارت هدیه نامعتبر است.")),
-        };
-        let used = card.used_count + 1;
-        update!(card { used_count: used }).await?;
-        create!(GiftcardUsage {
-            giftcard_id: card.id,
-            user_id,
-        })
-        .await?;
-        Ok(json!({ "type": card.card_type, "value": card.value, "message": message }))
+    create!(Posting {
+        user_id: order.user_id,
+        amount: -due,
+        reference: &format!("order:{}", order.id),
     })
-    .await
-}
-
-// ── Invites & Commissions ──────────────────────────────────────────────────
-
-async fn award_commissions(buyer_id: u64, trade_no: &str, net_amount: i64) -> laravel::Result<()> {
-    let buyer_prof = auth_api::ensure_profile(buyer_id).await?;
-    let Some(mut inviter_id) = buyer_prof.invite_user_id else {
+    .await?;
+    let Some(extra) = extra else {
+        // There is no other place to see what an old order cost.
         return Ok(());
     };
-    let multi_level = settings::get_bool("commission_distribution_enable", false).await?;
-    let rates: Vec<i64> = if multi_level {
-        vec![
-            settings::get_i64("commission_distribution_l1", 10).await?,
-            settings::get_i64("commission_distribution_l2", 5).await?,
-            settings::get_i64("commission_distribution_l3", 2).await?,
-        ]
+    update!(order { amount: 0_i64 }).await?;
+    let balance_amount = extra.balance_amount + due;
+    update!(extra {
+        balance_amount,
+        invite_user_id: None::<i64>,
+        commission_balance: 0_i64,
+    })
+    .await?;
+    Ok(())
+}
+
+/// Hand a product over, once. What cannot be delivered now waits for an admin.
+async fn deliver_product(order: &Order, extra: &OrderExtra, now: i64) -> laravel::Result<()> {
+    let delivered = ProductDelivery::query()
+        .filter(ProductDelivery::order_id.eq(order.id as i64))
+        .exists()
+        .await?;
+    if delivered {
+        return Ok(());
+    }
+    let product_id = extra.product_id.unwrap_or(0) as u64;
+    let product = Product::find(product_id).await?;
+    // The way it was sold: an admin may have changed the product since.
+    let sold_as = extra
+        .product_snapshot
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|snapshot| snapshot["delivery_mode"].as_str().map(ToOwned::to_owned))
+        .or_else(|| product.as_ref().map(|product| product.delivery_mode.clone()))
+        .unwrap_or_default();
+    // The unit this order has kept is the customer's in any case. After a late payment of a
+    // cancelled order it is any that is still there.
+    let mut unit = ProductItem::query()
+        .filter(ProductItem::order_id.eq(Some(order.id as i64)) & ProductItem::status.eq(1_i32))
+        .first()
+        .await?;
+    if unit.is_none() && sold_as == "stock" {
+        unit = free_unit(product_id).await?;
+    }
+    let (item_id, sealed_data) = if let Some(mut unit) = unit {
+        update!(unit {
+            status: 2_i32,
+            order_id: Some(order.id as i64),
+            sold_at: Some(now),
+        })
+        .await?;
+        (Some(unit.id as i64), Some(unit.sealed_data))
+    } else if sold_as == "unlimited" {
+        (
+            None,
+            product.as_ref().and_then(|product| product.unlimited_sealed.clone()),
+        )
     } else {
-        vec![settings::get_i64("invite_commission", 10).await?]
+        (None, None)
     };
-    for (idx, default_rate) in rates.into_iter().enumerate() {
-        if inviter_id <= 0 || inviter_id as u64 == buyer_id {
-            break;
-        }
-        let mut inviter_prof = auth_api::ensure_profile(inviter_id as u64).await?;
-        let eff_rate = if idx == 0 {
-            inviter_prof.commission_rate.map(i64::from).unwrap_or(default_rate)
-        } else {
-            default_rate
-        };
-        let reward = ((net_amount as f64) * (eff_rate.clamp(0, 100) as f64) / 100.0).round() as i64;
-        if reward > 0 {
-            let next_bal = inviter_prof.commission_balance.saturating_add(reward);
-            update!(inviter_prof {
-                commission_balance: next_bal,
-            })
-            .await?;
-            create!(CommissionLog {
-                invite_user_id: inviter_id as u64,
-                user_id: buyer_id,
-                trade_no,
-                order_amount: net_amount,
-                get_amount: reward,
-                level: (idx + 1) as i32,
-            })
-            .await?;
-        }
-        match inviter_prof.invite_user_id {
-            Some(next) if next > 0 && next != inviter_id => inviter_id = next,
-            _ => break,
-        }
+    let done = sealed_data.is_some();
+    create!(ProductDelivery {
+        order_id: order.id as i64,
+        user_id: order.user_id,
+        product_id,
+        item_id,
+        sealed_data,
+        status: i32::from(done),
+        delivered_at: done.then_some(now),
+    })
+    .await?;
+    if !done {
+        let text = format!(
+            "🛍 سفارش محصول منتظر تحویل\nمحصول: {}\nسفارش: {}",
+            order.name, extra.trade_no
+        );
+        db::after_commit(move || async move {
+            if let Err(error) = platform::notify_admins_telegram(&text).await {
+                tracing::warn!(%error, "The admins were not told about a waiting product order");
+            }
+            Ok(())
+        })
+        .await?;
     }
     Ok(())
 }
@@ -1890,278 +1381,6 @@ pub async fn create_invite_code(user_id: u64) -> laravel::Result<InviteCode> {
         pv: 0_i64,
     })
     .await
-}
-
-pub async fn transfer_commission_to_wallet(user_id: u64, amount: i64) -> laravel::Result<()> {
-    if amount <= 0 {
-        return Err(laravel::abort_with(422, "مبلغ انتقال معتبر نیست."));
-    }
-    db::transaction(async |_| {
-        let mut prof = auth_api::ensure_profile(user_id).await?;
-        if prof.commission_balance < amount {
-            return Err(laravel::abort_with(422, "موجودی کمیسیون کافی نیست."));
-        }
-        let next = prof.commission_balance - amount;
-        update!(prof {
-            commission_balance: next,
-        })
-        .await?;
-        let reference = format!("commission_transfer:{user_id}:{}", Uuid::new_v4().simple());
-        create!(Posting {
-            user_id,
-            amount,
-            reference: &reference,
-        })
-        .await?;
-        Ok(())
-    })
-    .await
-}
-
-// ── Loyalty Points ─────────────────────────────────────────────────────────
-
-async fn adjust_loyalty_points(
-    user_id: u64,
-    delta: i64,
-    reason: &str,
-    reference: &str,
-    order_id: Option<i64>,
-) -> laravel::Result<i64> {
-    let mut prof = auth_api::ensure_profile(user_id).await?;
-    let next = prof.loyalty_points.saturating_add(delta);
-    update!(prof { loyalty_points: next }).await?;
-    create!(LoyaltyLog {
-        user_id,
-        points: delta,
-        balance_after: next,
-        reason,
-        reference,
-        order_id,
-        meta_json: "{}",
-    })
-    .await?;
-    Ok(next)
-}
-
-async fn award_loyalty_for_order(
-    user_id: u64,
-    order_id: u64,
-    trade_no: &str,
-    net_amount: i64,
-    prior_sub: Option<&Subscription>,
-) -> laravel::Result<()> {
-    if !settings::get_bool("loyalty_enable", false).await? {
-        return Ok(());
-    }
-    let already = LoyaltyLog::query()
-        .filter(LoyaltyLog::order_id.eq(Some(order_id as i64)) & LoyaltyLog::reason.eq("order"))
-        .first()
-        .await?
-        .is_some();
-    if already {
-        return Ok(());
-    }
-    let per_pt = settings::get_i64("loyalty_toman_per_point", 1000).await?.max(1);
-    let pts = net_amount / per_pt;
-    if pts > 0 {
-        adjust_loyalty_points(user_id, pts, "order", trade_no, Some(order_id as i64)).await?;
-    }
-    let mut prof = auth_api::ensure_profile(user_id).await?;
-    if order_id as i64 > prof.loyalty_streak_order {
-        let now = laravel::now().timestamp().as_second();
-        let continues = prior_sub.is_some_and(|s| s.expires + STREAK_GAP_SECONDS >= now);
-        let streak = if continues { prof.loyalty_streak + 1 } else { 1 };
-        let bonus = if streak % 6 == 0 {
-            settings::get_i64("loyalty_streak6_points", 300).await?
-        } else if streak % 3 == 0 {
-            settings::get_i64("loyalty_streak3_points", 100).await?
-        } else {
-            0
-        };
-        update!(prof {
-            loyalty_streak: streak,
-            loyalty_streak_order: order_id as i64,
-        })
-        .await?;
-        if bonus > 0 {
-            adjust_loyalty_points(user_id, bonus, "streak", trade_no, Some(order_id as i64)).await?;
-        }
-    }
-    Ok(())
-}
-
-pub async fn loyalty_info(user_id: u64) -> laravel::Result<Value> {
-    let enabled = settings::get_bool("loyalty_enable", false).await?;
-    let prof = auth_api::ensure_profile(user_id).await?;
-    Ok(json!({
-        "enabled": enabled,
-        "points": prof.loyalty_points,
-        "streak": prof.loyalty_streak,
-        "toman_per_point": settings::get_i64("loyalty_toman_per_point", 1000).await?,
-        "point_toman": settings::get_i64("loyalty_point_toman", 40).await?,
-        "gb_points": settings::get_i64("loyalty_gb_points", 100).await?,
-        "day_points": settings::get_i64("loyalty_day_points", 150).await?,
-        "daily_limit": settings::get_i64("loyalty_daily_limit", 3).await?,
-        "packs": {
-            "gb": [1, 5, 10],
-            "day": [1, 7, 30],
-            "coupon": [250, 500, 1000],
-        }
-    }))
-}
-
-pub async fn loyalty_redeem(user_id: u64, kind: &str, pack: i64) -> laravel::Result<Value> {
-    if !settings::get_bool("loyalty_enable", false).await? {
-        return Err(laravel::abort_with(422, "باشگاه وفاداری غیرفعال است."));
-    }
-    let now = laravel::now().timestamp().as_second();
-    db::transaction(async |_| {
-        let prof = auth_api::ensure_profile(user_id).await?;
-        let (cost, outcome) = match kind {
-            "gb" => {
-                if !matches!(pack, 1 | 5 | 10) {
-                    return Err(laravel::abort_with(422, "بسته حجم معتبر نیست."));
-                }
-                let unit = settings::get_i64("loyalty_gb_points", 100).await?;
-                let cost = unit * pack;
-                if prof.loyalty_points < cost {
-                    return Err(laravel::abort_with(422, "امتیاز کافی نیست."));
-                }
-                let mut sub = Subscription::first_where(Subscription::user_id.eq(user_id))
-                    .await?
-                    .ok_or_else(|| laravel::abort_with(422, "اشتراک فعالی ندارید."))?;
-                let next_q = sub.quota_bytes.saturating_add(pack * BYTES_PER_GB);
-                update!(sub { quota_bytes: next_q }).await?;
-                (cost, json!({ "kind": "gb", "pack": pack }))
-            }
-            "day" => {
-                if !matches!(pack, 1 | 7 | 30) {
-                    return Err(laravel::abort_with(422, "بسته روز معتبر نیست."));
-                }
-                let unit = settings::get_i64("loyalty_day_points", 150).await?;
-                let cost = unit * pack;
-                if prof.loyalty_points < cost {
-                    return Err(laravel::abort_with(422, "امتیاز کافی نیست."));
-                }
-                let mut sub = Subscription::first_where(Subscription::user_id.eq(user_id))
-                    .await?
-                    .ok_or_else(|| laravel::abort_with(422, "اشتراک فعالی ندارید."))?;
-                let next_exp = sub.expires.max(now) + pack * 86400;
-                update!(sub { expires: next_exp }).await?;
-                (cost, json!({ "kind": "day", "pack": pack }))
-            }
-            "coupon" => {
-                if !matches!(pack, 250 | 500 | 1000) {
-                    return Err(laravel::abort_with(422, "بسته کد تخفیف معتبر نیست."));
-                }
-                let pt_val = settings::get_i64("loyalty_point_toman", 40).await?;
-                if pt_val <= 0 || prof.loyalty_points < pack {
-                    return Err(laravel::abort_with(
-                        422,
-                        "امتیاز کافی نیست یا تبدیل به کوپن غیرفعال است.",
-                    ));
-                }
-                let value = pack * pt_val;
-                let code = format!("LOY-{}", Uuid::new_v4().simple().to_string()[..8].to_uppercase());
-                create!(Coupon {
-                    code: &code,
-                    name: "کد تخفیف وفاداری",
-                    coupon_type: 1_i32,
-                    value,
-                    show: true,
-                    limit_use: Some(1_i32),
-                    limit_use_with_user: Some(1_i32),
-                    limit_plan_ids: "[]",
-                    limit_period: "[]",
-                    owner_user_id: Some(user_id as i64),
-                    is_gift: false,
-                    gift_plan_id: None::<i64>,
-                    gift_period: None::<String>,
-                    gift_custom_snapshot: None::<String>,
-                    used_count: 0_i32,
-                    started_at: now - 60,
-                    ended_at: now + 30 * 86400,
-                })
-                .await?;
-                (pack, json!({ "kind": "coupon", "code": code, "value": value }))
-            }
-            _ => return Err(laravel::abort_with(422, "نوع جایزه معتبر نیست.")),
-        };
-        let remaining =
-            adjust_loyalty_points(user_id, -cost, &format!("redeem_{kind}"), &pack.to_string(), None).await?;
-        Ok(json!({ "points": remaining, "spent": cost, "reward": outcome }))
-    })
-    .await
-}
-
-pub async fn loyalty_pay_order(user_id: u64, trade_no: &str, points: i64) -> laravel::Result<Value> {
-    let pt_val = settings::get_i64("loyalty_point_toman", 40).await?;
-    if pt_val <= 0 || points <= 0 {
-        return Err(laravel::abort_with(422, "پرداخت با امتیاز فعال یا معتبر نیست."));
-    }
-    db::transaction(async |_| {
-        let mut extra = OrderExtra::first_where(OrderExtra::trade_no.eq(trade_no))
-            .await?
-            .ok_or_else(|| laravel::abort_with(404, "سفارش یافت نشد."))?;
-        let mut order = Order::find_or_fail(extra.order_id).await?;
-        if order.user_id != user_id || order.status != "pending" {
-            return Err(laravel::abort_with(422, "سفارش قابل تغییر نیست."));
-        }
-        if extra.loyalty_points > 0 {
-            return Err(laravel::abort_with(422, "امتیاز قبلاً روی این سفارش اعمال شده است."));
-        }
-        let prof = auth_api::ensure_profile(user_id).await?;
-        let max_pts = (order.amount / pt_val).min(prof.loyalty_points.max(0));
-        let spend = points.min(max_pts);
-        if spend <= 0 {
-            return Err(laravel::abort_with(422, "امتیاز کافی برای اعمال وجود ندارد."));
-        }
-        let discount = spend * pt_val;
-        let next_amount = (order.amount - discount).max(0);
-        update!(order { amount: next_amount }).await?;
-        update!(extra {
-            loyalty_points: spend,
-            loyalty_amount: discount,
-        })
-        .await?;
-        let rem = adjust_loyalty_points(user_id, -spend, "order_pay", trade_no, Some(order.id as i64)).await?;
-        Ok(json!({ "points": rem, "loyalty_points": spend, "loyalty_amount": discount, "total_amount": next_amount }))
-    })
-    .await
-}
-
-pub async fn loyalty_unpay_order(user_id: u64, trade_no: &str) -> laravel::Result<Value> {
-    db::transaction(async |_| {
-        let mut extra = OrderExtra::first_where(OrderExtra::trade_no.eq(trade_no))
-            .await?
-            .ok_or_else(|| laravel::abort_with(404, "سفارش یافت نشد."))?;
-        let mut order = Order::find_or_fail(extra.order_id).await?;
-        if order.user_id != user_id || order.status != "pending" {
-            return Err(laravel::abort_with(422, "سفارش قابل تغییر نیست."));
-        }
-        let pts = extra.loyalty_points;
-        let amt = extra.loyalty_amount;
-        if pts <= 0 {
-            return Ok(json!({ "total_amount": order.amount }));
-        }
-        let restored = order.amount + amt;
-        update!(order { amount: restored }).await?;
-        update!(extra {
-            loyalty_points: 0_i64,
-            loyalty_amount: 0_i64,
-        })
-        .await?;
-        let rem = adjust_loyalty_points(user_id, pts, "order_unpay", trade_no, Some(order.id as i64)).await?;
-        Ok(json!({ "points": rem, "total_amount": restored }))
-    })
-    .await
-}
-
-pub async fn admin_adjust_loyalty(user_id: u64, delta: i64, reason: &str) -> laravel::Result<i64> {
-    if delta == 0 {
-        return Err(laravel::abort_with(422, "مقدار تغییر نمی‌تواند صفر باشد."));
-    }
-    adjust_loyalty_points(user_id, delta, "admin_adjust", reason.trim(), None).await
 }
 
 // ── Metered Add-on Groups ──────────────────────────────────────────────────
@@ -2292,67 +1511,6 @@ pub async fn expire_pending_orders_and_cards() -> laravel::Result<(usize, usize)
         }
     }
     Ok((expired_orders, expired_cards))
-}
-
-pub async fn run_auto_renewals() -> laravel::Result<usize> {
-    let now = laravel::now().timestamp().as_second();
-    let profiles = UserProfile::query()
-        .filter(UserProfile::auto_renewal.eq(true) & UserProfile::banned.eq(false))
-        .get()
-        .await?;
-    let mut renewed = 0;
-    for prof in profiles {
-        let Some(sub) = Subscription::first_where(Subscription::user_id.eq(prof.user_id)).await? else {
-            continue;
-        };
-        let low_quota = sub.quota_bytes - sub.used_bytes < 200 * 1_048_576;
-        let near_or_recent_expiry = sub.expires <= now + 3600 && sub.expires >= now - 7 * 86400;
-        if !low_quota && !near_or_recent_expiry {
-            continue;
-        }
-        let Some(plan) = Plan::find(sub.plan_id).await? else {
-            continue;
-        };
-        if !plan.enabled {
-            continue;
-        }
-        let bal = billing::balance(prof.user_id).await?;
-        if bal < plan.price {
-            if let Ok(Some(u)) = User::find(prof.user_id).await {
-                let _ = auth_api::send_plain_mail(
-                    &u.email,
-                    "تمدید خودکار انجام نشد",
-                    "موجودی کیف پول برای تمدید خودکار اشتراک کافی نبود.",
-                    "auto_renewal_failed",
-                )
-                .await;
-            }
-            continue;
-        }
-        if let Ok((order, _)) =
-            create_api_order(prof.user_id, plan.id, "month_price", None, None, false, "auto_renewal").await
-            && open_order(order.id, Some("auto_renewal"), true).await.is_ok()
-        {
-            renewed += 1;
-            let day_key = utc_ymd(now);
-            let cnt_key = format!("renewal_daily:{day_key}:count");
-            let rev_key = format!("renewal_daily:{day_key}:revenue");
-            let prev_cnt = laravel::cache::get::<i64>(&cnt_key).await.ok().flatten().unwrap_or(0);
-            let prev_rev = laravel::cache::get::<i64>(&rev_key).await.ok().flatten().unwrap_or(0);
-            let _ = laravel::cache::put(&cnt_key, &(prev_cnt + 1), 72.hours()).await;
-            let _ = laravel::cache::put(&rev_key, &(prev_rev + order.amount), 72.hours()).await;
-            if let Ok(Some(u)) = User::find(prof.user_id).await {
-                let _ = auth_api::send_plain_mail(
-                    &u.email,
-                    "تمدید خودکار موفق",
-                    "اشتراک شما به‌صورت خودکار از کیف پول تمدید شد.",
-                    "auto_renewal_success",
-                )
-                .await;
-            }
-        }
-    }
-    Ok(renewed)
 }
 
 // PHP's ResetTraffic uses Gregorian dates in config/app.php's timezone.
@@ -2497,183 +1655,15 @@ pub async fn send_remind_notifications() -> laravel::Result<Value> {
     Ok(json!({ "expire_sent": expire_sent, "traffic_sent": traffic_sent }))
 }
 
-fn utc_ymd(epoch_secs: i64) -> String {
-    // Howard Hinnant's civil-from-days algorithm (UTC, zero external deps).
-    let z = epoch_secs.div_euclid(86_400) + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
-    format!("{year:04}-{m:02}-{d:02}")
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// Settle pending affiliate commissions for paid orders whose `commission_status` is still 0/1.
-pub async fn check_commissions() -> laravel::Result<Value> {
-    let extras = OrderExtra::query()
-        .filter(OrderExtra::commission_status.eq(0_i32) | OrderExtra::commission_status.eq(1_i32))
-        .get()
-        .await?;
-    let mut checked = 0usize;
-    let mut settled = 0usize;
-    let mut total_reward = 0i64;
-    for mut extra in extras {
-        let Some(order) = Order::find(extra.order_id).await? else {
-            continue;
-        };
-        if order.status != "paid" {
-            continue;
-        }
-        checked += 1;
-        // Skip orders already recorded in CommissionLog to stay idempotent.
-        if CommissionLog::first_where(CommissionLog::trade_no.eq(&extra.trade_no))
-            .await?
-            .is_some()
-        {
-            update!(extra {
-                commission_status: 2_i32
-            })
-            .await?;
-            continue;
-        }
-        let buyer_prof = auth_api::ensure_profile(order.user_id).await?;
-        let Some(inviter_id) = extra.invite_user_id.or(buyer_prof.invite_user_id) else {
-            update!(extra {
-                commission_status: 3_i32
-            })
-            .await?;
-            continue;
-        };
-        if inviter_id <= 0 || inviter_id as u64 == order.user_id {
-            update!(extra {
-                commission_status: 3_i32
-            })
-            .await?;
-            continue;
-        }
-        let net_amount = if extra.commission_balance > 0 {
-            extra.commission_balance
-        } else {
-            order.amount
-        };
-        if net_amount <= 0 {
-            update!(extra {
-                commission_status: 3_i32
-            })
-            .await?;
-            continue;
-        }
-        let default_rate = settings::get_i64("invite_commission", 10).await?;
-        let mut inviter_prof = auth_api::ensure_profile(inviter_id as u64).await?;
-        let eff_rate = inviter_prof.commission_rate.map(i64::from).unwrap_or(default_rate);
-        let reward = ((net_amount as f64) * (eff_rate.clamp(0, 100) as f64) / 100.0).round() as i64;
-        if reward > 0 {
-            let next_bal = inviter_prof.commission_balance.saturating_add(reward);
-            update!(inviter_prof {
-                commission_balance: next_bal,
-            })
-            .await?;
-            create!(CommissionLog {
-                invite_user_id: inviter_id as u64,
-                user_id: order.user_id,
-                trade_no: &extra.trade_no,
-                order_amount: net_amount,
-                get_amount: reward,
-                level: 1_i32,
-            })
-            .await?;
-            total_reward = total_reward.saturating_add(reward);
-        }
-        update!(extra {
-            commission_status: 2_i32
-        })
-        .await?;
-        settled += 1;
-    }
-    Ok(json!({
-        "checked": checked,
-        "settled": settled,
-        "total_reward": total_reward,
-    }))
-}
-
-/// Backfill missing loyalty points for paid orders. Runs as a dry-run unless `apply` is true.
-pub async fn loyalty_backfill(apply: bool, only_user: Option<u64>) -> laravel::Result<Value> {
-    let rate = settings::get_i64("loyalty_earn_rate", 1000).await?.max(1);
-    let orders = Order::query().filter(Order::status.eq("paid")).get().await?;
-    let mut scanned = 0usize;
-    let mut would_award = 0usize;
-    let mut awarded = 0usize;
-    let mut total_points = 0i64;
-    for order in orders {
-        if let Some(uid) = only_user
-            && order.user_id != uid
-        {
-            continue;
-        }
-        scanned += 1;
-        let Some(extra) = OrderExtra::first_where(OrderExtra::order_id.eq(order.id)).await? else {
-            continue;
-        };
-        if order.amount <= 0 {
-            continue;
-        }
-        let existing = LoyaltyLog::query()
-            .filter(
-                LoyaltyLog::user_id.eq(order.user_id)
-                    & LoyaltyLog::reason.eq("order")
-                    & LoyaltyLog::reference.eq(&extra.trade_no),
-            )
-            .first()
-            .await?;
-        if existing.is_some() {
-            continue;
-        }
-        let pts = order.amount / rate;
-        if pts <= 0 {
-            continue;
-        }
-        would_award += 1;
-        total_points = total_points.saturating_add(pts);
-        if apply {
-            adjust_loyalty_points(order.user_id, pts, "order", &extra.trade_no, Some(order.id as i64)).await?;
-            awarded += 1;
+    #[test]
+    fn a_period_lasts_as_long_as_the_persian_month_it_begins_in() {
+        for (day, days) in [("2024-03-01", 29), ("2025-03-01", 30), ("2025-03-22", 31)] {
+            let start = format!("{day}T12:00:00Z").parse::<Timestamp>().unwrap().as_second();
+            assert_eq!(add_persian_months(start, 1).unwrap() - start, days * 86400);
         }
     }
-    Ok(json!({
-        "apply": apply,
-        "user": only_user,
-        "scanned": scanned,
-        "eligible_orders": would_award,
-        "awarded_orders": awarded,
-        "total_points": total_points,
-    }))
-}
-
-/// Build and send the daily auto-renewal report from cache counters.
-pub async fn renewal_daily_report() -> laravel::Result<Value> {
-    let now = laravel::now().timestamp().as_second();
-    let day_key = utc_ymd(now - 86_400);
-    let cnt_key = format!("renewal_daily:{day_key}:count");
-    let rev_key = format!("renewal_daily:{day_key}:revenue");
-    let count = laravel::cache::get::<i64>(&cnt_key).await.ok().flatten().unwrap_or(0);
-    let revenue = laravel::cache::get::<i64>(&rev_key).await.ok().flatten().unwrap_or(0);
-    let currency = settings::get_or("currency_symbol", "تومان").await?;
-    let report = json!({
-        "day": day_key,
-        "count": count,
-        "revenue": revenue,
-        "currency": currency,
-    });
-    if count > 0 {
-        let msg = format!(
-            "گزارش روزانه تمدید خودکار ({day_key})\nتعداد تمدید موفق: {count}\nمجموع درآمد: {revenue} {currency}"
-        );
-        let _ = crate::services::platform::notify_admins_telegram(&msg).await;
-    }
-    Ok(report)
 }

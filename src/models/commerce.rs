@@ -41,6 +41,9 @@ pub struct OrderExtra {
     pub balance_amount: i64,
     pub surplus_amount: i64,
     pub refund_amount: i64,
+    /// The orders (JSON list of ids) whose unused rest pays for `surplus_amount`: this order
+    /// replaces the plan they bought instead of waiting for it to run out.
+    pub surplus_order_ids: Option<String>,
     pub loyalty_points: i64,
     pub loyalty_amount: i64,
     pub payment_id: Option<i64>,
@@ -58,6 +61,8 @@ pub struct OrderExtra {
     pub paid_at: Option<i64>,
     pub commission_status: i32,
     pub commission_balance: i64,
+    /// What the inviters have been paid for this order.
+    pub actual_commission_balance: Option<i64>,
     pub invite_user_id: Option<i64>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,

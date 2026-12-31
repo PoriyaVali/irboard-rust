@@ -69,6 +69,10 @@ export function StoreTab({
                                     <input name="description" maxLength={1000} />
                                 </label>
                                 <label>
+                                    سقف خرید هر کاربر (خالی یعنی بدون سقف)
+                                    <input name="per_user_limit" type="number" min={1} />
+                                </label>
+                                <label>
                                     محتوای نامحدود (فقط در حالت نامحدود)
                                     <input name="unlimited_data" placeholder="کد یا دستورالعمل مشترک" />
                                 </label>

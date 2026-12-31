@@ -302,7 +302,8 @@ pub async fn record_payment(order_id: u64, callback_no: &str) -> laravel::Result
         if returned {
             return credit(&mut order, Some(extra), callback_no).await;
         }
-        update!(order { status: "pending" }).await?;
+        // Not "pending" again: the customer may have another order that waits for its payment.
+        update!(order { status: "processing" }).await?;
         commerce::open_order(order.id, Some(callback_no), false).await?;
         Ok(Paid::Opened)
     }))
