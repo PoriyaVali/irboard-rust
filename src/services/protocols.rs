@@ -2,7 +2,7 @@ use crate::models::{
     AccessKey, Node, NodeAliveUser, NodeExtra, PlanExtra, ServerGroup, ServerRoute, StatServer, StatUserDevice,
     Subscription, TrafficLog, TrafficReport, TunnelMap, UserGroup, UserGroupUsage, UserProfile,
 };
-use crate::services::{access, node_crypto, settings};
+use crate::services::{access, node_crypto, profiles, settings};
 use base64::prelude::{BASE64_STANDARD, BASE64_URL_SAFE_NO_PAD, Engine as _};
 use laravel::{
     db,
@@ -594,6 +594,22 @@ impl FullNode {
             for secret_k in ["private_key", "private-key", "password", "auth_key", "secret"] {
                 obj.remove(secret_k);
             }
+            // Mihomo's own kinds: their options are the credentials of an outside service or the master keys of ours,
+            // and behind a gateway even the address is. A customer's proxy is made for them in their profile.
+            if let Some(protocol) = profiles::registry::get(&normalize_protocol(&self.node.protocol)) {
+                for field in protocol.fields.iter().filter(|field| field.option != "protocol") {
+                    obj.remove(&field.column);
+                    obj.remove(&field.option);
+                }
+                obj.remove("ssr_protocol");
+                let settings = self.protocol_settings();
+                if let Some(settings) = settings.as_object()
+                    && profiles::outbound::has_gateway(&self.node.protocol, settings)
+                {
+                    obj.insert("host".into(), settings["gateway_host"].clone());
+                    obj.insert("port".into(), json!(self.effective_server_port()));
+                }
+            }
         }
         val
     }
@@ -1017,6 +1033,17 @@ pub async fn build_uniproxy_config(full: &FullNode) -> laravel::Result<Value> {
                 payload[k] = ps[k].clone();
             }
             payload["has_ipv6"] = json!(ps.get("has_ipv6").and_then(val_to_bool).unwrap_or(false));
+        }
+        // The key of a Sudoku service outside is what every customer has; only a master key is ours to serve with.
+        "sudoku"
+            if !ps
+                .as_object()
+                .is_some_and(|ps| profiles::outbound::is_managed("sudoku", ps)) =>
+        {
+            return Err(laravel::abort_with(
+                501,
+                "این نود در حالت سرویس خارجی است یا هنوز ورودی سرور چندکاربره ندارد.",
+            ));
         }
         other if MIHOMO_PROTOCOLS.contains(&other) => {
             payload["protocol"] = json!(other);
@@ -2218,29 +2245,17 @@ fn build_clash_proxy(full: &FullNode, uuid: &str, user_id: u64) -> Option<Value>
         .and_then(Value::as_str)
         .filter(|s| s.contains('-') || s.contains(','));
 
-    // Mihomo gateway nodes expose SOCKS5+TLS via gateway_host so upstream credentials are never leaked.
-    if MIHOMO_PROTOCOLS.contains(&proto.as_str())
-        && matches!(
-            proto.as_str(),
-            "wireguard" | "gostrelay" | "ssh" | "openvpn" | "tailscale" | "zerotier" | "easytier"
-        )
-        && let Some(gw_host) = ps
-            .get("gateway_host")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    {
-        return Some(json!({
-            "name": full.node.name,
-            "type": "socks5",
-            "server": gw_host,
-            "port": full.effective_server_port(),
-            "username": uuid,
-            "password": uuid,
-            "tls": true,
-            "skip-cert-verify": true,
-            "udp": true,
-        }));
+    if MIHOMO_PROTOCOLS.contains(&proto.as_str()) {
+        let settings = full.protocol_settings();
+        let node = profiles::outbound::Source {
+            kind: &proto,
+            name: &full.node.name,
+            host: &full.node.host,
+            port: i64::from(full.node.port),
+            server_port: i64::from(full.effective_server_port()),
+            settings: settings.as_object()?,
+        };
+        return profiles::outbound::render(node, profiles::outbound::Customer { id: user_id, uuid }).map(Value::Object);
     }
 
     let obj = match proto.as_str() {
@@ -2533,72 +2548,7 @@ fn build_clash_proxy(full: &FullNode, uuid: &str, user_id: u64) -> Option<Value>
                 "skip-cert-verify": ps.get("cert_type").and_then(Value::as_str).unwrap_or("self-signed") == "self-signed",
             })
         }
-        "wireguard" => {
-            let mut obj = Map::new();
-            obj.insert("name".into(), json!(full.node.name));
-            obj.insert("type".into(), json!("wireguard"));
-            obj.insert("udp".into(), json!(true));
-            if let Some(opts) = ps.as_object() {
-                for (k, v) in opts {
-                    if matches!(k.as_str(), "port_raw" | "managed" | "gateway_host") {
-                        continue;
-                    }
-                    obj.insert(k.clone(), v.clone());
-                }
-            }
-            if !obj.contains_key("peers") {
-                obj.entry("server").or_insert_with(|| json!(full.node.host));
-                obj.entry("port").or_insert_with(|| json!(full.node.port));
-                if obj.contains_key("allowed-ips") {
-                    let mut peer = Map::new();
-                    for key in [
-                        "server",
-                        "port",
-                        "public-key",
-                        "pre-shared-key",
-                        "reserved",
-                        "allowed-ips",
-                    ] {
-                        if let Some(v) = obj.remove(key) {
-                            peer.insert(key.into(), v);
-                        }
-                    }
-                    obj.insert("peers".into(), Value::Array(vec![Value::Object(peer)]));
-                }
-            }
-            Value::Object(obj)
-        }
-        other => {
-            let mut obj = Map::new();
-            obj.insert("name".into(), json!(full.node.name));
-            let mihomo_type = match other {
-                "gostrelay" => "gost-relay",
-                _ => other,
-            };
-            obj.insert("type".into(), json!(mihomo_type));
-            if !matches!(other, "tailscale" | "zerotier" | "easytier") {
-                obj.insert("server".into(), json!(full.node.host));
-                obj.insert("port".into(), json!(full.node.port));
-            }
-            if let Some(opts) = ps.as_object() {
-                for (k, v) in opts {
-                    if matches!(k.as_str(), "port_raw" | "managed" | "gateway_host") {
-                        continue;
-                    }
-                    obj.insert(k.clone(), v.clone());
-                }
-            }
-            if !obj.contains_key("password")
-                && !obj.contains_key("uuid")
-                && !obj.contains_key("psk")
-                && !obj.contains_key("key")
-                && !obj.contains_key("private-key")
-                && !matches!(other, "tailscale" | "zerotier" | "easytier")
-            {
-                obj.insert("password".into(), json!(uuid));
-            }
-            Value::Object(obj)
-        }
+        _ => return None,
     };
     Some(obj)
 }
@@ -3597,6 +3547,7 @@ pub async fn save_node(proto: &str, payload: &Value) -> laravel::Result<FullNode
         .and_then(|e| serde_json::from_str::<Value>(&e.protocol_settings).ok())
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default();
+    let ps_before = ps_map.clone();
     if let Some(nested) = payload
         .get("protocol_settings")
         .or_else(|| payload.get("options"))
@@ -4066,12 +4017,14 @@ pub async fn save_node(proto: &str, payload: &Value) -> laravel::Result<FullNode
         _ => {}
     }
 
-    let protocol_settings_str = serde_json::to_string(&Value::Object(ps_map)).unwrap_or_else(|_| "{}".into());
     let parent_id = if payload.get("parent_id").is_some() {
         payload.get("parent_id").and_then(val_to_i64).filter(|&p| p > 0)
     } else {
         existing_extra.as_ref().and_then(|e| e.parent_id)
     };
+    profiles::outbound::prepare(&protocol, &mut ps_map, &ps_before, parent_id.is_some())
+        .map_err(|problem| laravel::abort_with(422, problem))?;
+    let protocol_settings_str = serde_json::to_string(&Value::Object(ps_map)).unwrap_or_else(|_| "{}".into());
     let sort = payload
         .get("sort")
         .and_then(val_to_i64)

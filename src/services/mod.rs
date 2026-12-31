@@ -20,6 +20,7 @@ pub mod order_view;
 pub mod payments;
 pub mod plan_credit;
 pub mod platform;
+pub mod profiles;
 pub mod protocols;
 pub mod renewals;
 pub mod settings;
