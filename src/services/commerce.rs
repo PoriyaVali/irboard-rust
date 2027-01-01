@@ -218,7 +218,7 @@ pub async fn plan_to_api_json(plan: &Plan, extra: Option<&PlanExtra>) -> Value {
     data
 }
 
-async fn ensure_system_zero_plan() -> laravel::Result<Plan> {
+pub(super) async fn ensure_system_zero_plan() -> laravel::Result<Plan> {
     let key = "system_zero_plan";
     if let Some(pe) = PlanExtra::first_where(PlanExtra::custom_key.eq(key)).await?
         && let Some(p) = Plan::find(pe.plan_id).await?

@@ -4,8 +4,8 @@ use crate::services::payments::{
     recovery::{self, Recovery},
 };
 use crate::services::{
-    access, commerce, commissions, content, delivery, exchange, loyalty, loyalty_history, payments, platform, renewals,
-    settings,
+    access, commerce, commissions, content, delivery, exchange, loyalty, loyalty_history, payments, php_import,
+    platform, renewals, settings,
 };
 use laravel::console::{Console, command};
 use laravel::model::update;
@@ -154,16 +154,28 @@ async fn staff_access(
     Ok(())
 }
 
-/// Import exported legacy PHP Irboard JSON data into SQLite atomically.
+/// Bring a panel of PHP Irboard over, from the file scripts/export_php_irboard.py made of it.
 #[command("irboard:import")]
-async fn import_legacy(path: String, #[arg(long)] dry_run: bool, console: &mut Console) -> laravel::Result<()> {
-    let raw = tokio::fs::read_to_string(&path)
-        .await
-        .map_err(|e| laravel::abort_with(422, format!("Cannot read {path}: {e}")))?;
-    let parsed: serde_json::Value =
-        serde_json::from_str(&raw).map_err(|e| laravel::abort_with(422, format!("Invalid JSON in {path}: {e}")))?;
-    let report = platform::import_legacy_json(&parsed, dry_run).await?;
-    console.line(serde_json::to_string_pretty(&report).unwrap_or_default());
+async fn import_php(
+    path: String,
+    /// Do everything, tell what would happen and take it back.
+    #[arg(long)]
+    dry_run: bool,
+    /// Empty this panel first.
+    #[arg(long)]
+    replace: bool,
+    console: &mut Console,
+) -> laravel::Result<()> {
+    let options = php_import::Options { dry_run, replace };
+    let report = Box::pin(php_import::run(std::path::Path::new(&path), options)).await?;
+    for line in report.lines() {
+        console.line(line);
+    }
+    if dry_run {
+        console.success("این اجرا آزمایشی بود و چیزی ذخیره نشد.");
+    } else {
+        console.success("انتقال انجام شد.");
+    }
     Ok(())
 }
 

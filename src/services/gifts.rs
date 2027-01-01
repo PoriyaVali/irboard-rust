@@ -144,7 +144,7 @@ pub(super) async fn mint(order: &Order, extra: &mut OrderExtra, now: i64) -> lar
 }
 
 /// The parts of a tailored package that belong to whoever gets it.
-fn commercial(raw: &str) -> String {
+pub(super) fn commercial(raw: &str) -> String {
     const KEYS: [&str; 10] = [
         "version",
         "volume_gb",

@@ -733,7 +733,10 @@ pub async fn authorize_node(node_id: u64, node_type: &str, token: &str) -> larav
     let proto = normalize_protocol(node_type);
     // Do NOT require `enabled == true` here: hidden nodes (show = 0) must still connect to
     // V2bX so admins can verify online status before publishing them to subscribers.
-    let node = Node::find(node_id).await?.ok_or_else(|| laravel::abort(403))?;
+    let node = match super::node_numbers::find(&proto, node_id).await? {
+        Some(node) => node,
+        None => Node::find(node_id).await?.ok_or_else(|| laravel::abort(403))?,
+    };
     let node_proto = normalize_protocol(&node.protocol);
     let proto_ok = node_proto == proto || node_proto == "v2node" || proto == "v2node";
     if !proto_ok {

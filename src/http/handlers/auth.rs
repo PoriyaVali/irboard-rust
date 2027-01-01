@@ -1,4 +1,5 @@
 use crate::models::User;
+use crate::services::old_passwords;
 use axum::http::HeaderMap;
 use laravel::auth::Auth;
 use laravel::hash::Password;
@@ -56,6 +57,7 @@ pub struct Login {
 }
 
 pub async fn login(auth: Auth<User>, form: Valid<Login>) -> laravel::Result<Redirect> {
+    old_passwords::prepare(&form.email, form.password.as_str()).await?;
     auth.attempt(&form.email, &form.password).await?;
     Ok(Redirect::to("/dashboard"))
 }

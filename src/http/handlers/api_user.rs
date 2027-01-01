@@ -5,8 +5,8 @@ use crate::models::{
 };
 use crate::services::payments::{self, Checkout, cards, receipts};
 use crate::services::{
-    access, auth_api, billing, commerce, commissions, content, custom_plans, giftcards, loyalty, order_view, platform,
-    protocols, settings,
+    access, auth_api, billing, commerce, commissions, content, custom_plans, giftcards, loyalty, old_passwords,
+    order_view, platform, protocols, settings,
 };
 use axum::{
     extract::Query as UrlQuery,
@@ -103,7 +103,7 @@ pub async fn change_password(headers: HeaderMap, axum::Json(body): axum::Json<Va
         .and_then(Value::as_str)
         .filter(|s| s.len() >= 8)
         .ok_or_else(|| laravel::abort_with(422, "رمز عبور جدید باید حداقل ۸ نویسه باشد."))?;
-    if !hash::check(old_pw, &auth.user.password).await {
+    if !old_passwords::check(old_pw, &auth.user.password).await {
         return Err(laravel::abort_with(422, "رمز عبور فعلی اشتباه است."));
     }
     let mut user = User::find_or_fail(auth.user.id).await?;

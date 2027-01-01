@@ -1,11 +1,11 @@
 use crate::models::{
     AccessKey, Administrator, ApiSession, MailLog, QuickLoginToken, User, UserProfile, VerificationCode,
 };
-use crate::services::{access, device, logging, settings};
+use crate::services::{access, device, logging, old_passwords, settings};
 use axum::http::HeaderMap;
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
 use laravel::{
-    cache, db, hash,
+    cache, db,
     mail::{self, Mailable, Message},
     model::{create, update},
     time::ToSpan,
@@ -315,13 +315,14 @@ pub async fn check_password_with_limit(user: &User, password: &str) -> laravel::
         tracing::warn!(target: "irboard::security", email = %user.email, errors, "login locked due to repeated failed passwords");
         return Ok(Err("locked"));
     }
-    if password.is_empty() || !hash::check(password, &user.password).await {
+    if password.is_empty() || !old_passwords::check(password, &user.password).await {
         if limit_enabled {
             let _ = cache::put(&key, &(errors + 1), (expire_min as i32).minutes()).await;
         }
         return Ok(Err("wrong"));
     }
     let _ = cache::forget(&key).await;
+    old_passwords::renew(user, password).await?;
     Ok(Ok(()))
 }
 

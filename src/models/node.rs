@@ -12,6 +12,8 @@ pub struct Node {
     pub secret_hash: String,
     pub enabled: bool,
     pub seen: i64,
+    /// The number this node had among those of its kind in PHP Irboard, and still has in the configuration of V2bX.
+    pub number: Option<i64>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 }

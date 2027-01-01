@@ -1,6 +1,6 @@
 use crate::{
     models::Node,
-    services::{auth_api, protocols, settings},
+    services::{auth_api, node_numbers, protocols, settings},
 };
 use axum::{
     body::Bytes,
@@ -87,12 +87,9 @@ impl NodeQuery {
     }
 
     async fn find_node(&self, protocol: &str) -> laravel::Result<Option<protocols::FullNode>> {
-        let Some(node) = Node::find(self.node_id).await? else {
+        let Some(node) = node_numbers::find(protocol, self.node_id).await? else {
             return Ok(None);
         };
-        if protocols::normalize_protocol(&node.protocol) != protocol {
-            return Ok(None);
-        }
         use crate::models::NodeExtra;
         let extra = NodeExtra::first_where(NodeExtra::node_id.eq(node.id)).await?;
         Ok(Some(protocols::FullNode { node, extra }))

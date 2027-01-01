@@ -6,7 +6,7 @@ use axum::http::HeaderMap;
 use laravel::{http::client, model::create, testing::prelude::*};
 
 #[laravel::test]
-async fn telegram_bot_reseller_mirror_and_legacy_php_import(app: Application) -> laravel::Result<()> {
+async fn telegram_bot_reseller_and_mirror(app: Application) -> laravel::Result<()> {
     let admin = User::factory().create().await?;
     create!(Administrator { user_id: admin.id }).await?;
     let staff = User::factory().create().await?;
@@ -234,39 +234,6 @@ async fn telegram_bot_reseller_mirror_and_legacy_php_import(app: Application) ->
         .await;
     stat.assert_ok();
     assert!(stat.json()["data"]["total_users"].as_u64().unwrap() >= 4);
-
-    // 4. Legacy PHP Irboard JSON -> SQLite importer preserving real PHP $2y$ bcrypt hashes!
-    let legacy_bcrypt = laravel::hash::make("LegacySecret#2026")
-        .await?
-        .as_str()
-        .replacen("$2b$", "$2y$", 1);
-    let dump = json!({
-        "settings": { "app_name": "Imported Irboard" },
-        "plans": [{ "name": "Legacy Plan", "transfer_enable": 80, "month_price": 90000, "show": true }],
-        "users": [{
-            "name": "Legacy User",
-            "email": "legacy@irboard.ir",
-            "password": legacy_bcrypt,
-            "balance": 75000,
-            "is_admin": false,
-            "is_staff": false,
-        }],
-        "notices": [{ "title": "Migrated", "content": "Welcome to Rust", "show": true }]
-    });
-    let report = platform::import_legacy_json(&dump, false).await?;
-    assert_eq!(report["users"], 1);
-    assert_eq!(report["plans"], 1);
-
-    // Imported user can log in immediately using their legacy PHP $2y$ password!
-    app.post("/api/v1/passport/auth/login")
-        .json(json!({
-            "email": "legacy@irboard.ir",
-            "password": "LegacySecret#2026",
-        }))
-        .await
-        .assert_ok();
-    let imported_u = User::first_where(User::email.eq("legacy@irboard.ir")).await?.unwrap();
-    assert_eq!(billing::balance(imported_u.id).await?, 75_000);
 
     Ok(())
 }

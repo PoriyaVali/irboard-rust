@@ -29,7 +29,7 @@ const READ_AT: &str = "exchange_rate_updated_at";
 const FRESH_AT: &str = "exchange_fresh_at";
 /// When the relay's last reading was taken, by its own clock.
 const RELAY_READ_AT: &str = "exchange_relay_read_at";
-const LAST_GOOD: &str = "exchange_last_good";
+pub const LAST_GOOD: &str = "exchange_last_good";
 const WATCH_STATE: &str = "exchange_watch_state";
 /// The admin's own rate; empty while the market decides.
 pub const MANUAL: &str = "exchange_rate_manual";
