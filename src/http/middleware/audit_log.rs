@@ -3,6 +3,11 @@ use laravel::http::{Middleware, Next, Request, Response};
 use serde_json::json;
 use std::time::Instant;
 
+/// Marks a response that has a 5xx status by agreement and is no failure of the panel: the programs on the nodes read
+/// words of PHP from it. Such a response is not logged. A deleted node asks again and again, and everybody can ask.
+#[derive(Clone)]
+pub struct Agreed;
+
 /// Automatic audit & error logging middleware (PHP `RequestLog` parity).
 /// Logs every mutating request on `/api/v1/admin/*`, `/admin/*`, and `/api/v1/staff/*`
 /// (excluding high-volume chunked music uploads), every 401/403 on admin endpoints,
@@ -25,6 +30,7 @@ impl Middleware for AuditLogMiddleware {
 
         let response = next.run(request).await;
         let status = response.status().as_u16() as i32;
+        let failed = status >= 500 && response.extensions().get::<Agreed>().is_none();
         let duration_ms = start.elapsed().as_millis() as u64;
 
         let is_mutating = matches!(method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE");
@@ -33,11 +39,11 @@ impl Middleware for AuditLogMiddleware {
         let is_upload_piece = path == "/api/v1/admin/music/upload/piece";
 
         let should_log = (is_mutating && (is_admin_path || is_staff_path) && !is_upload_piece)
-            || status >= 500
+            || failed
             || (is_admin_path && matches!(status, 401 | 403));
 
         if should_log {
-            let (level, channel) = if status >= 500 {
+            let (level, channel) = if failed {
                 ("ERROR", "error")
             } else if is_admin_path && matches!(status, 401 | 403) {
                 ("WARN", "security")

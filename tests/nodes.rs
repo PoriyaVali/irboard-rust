@@ -45,7 +45,10 @@ async fn isolated_feed_rotation_and_usage(app: Application) -> laravel::Result<(
     let users = format!("/api/v1/server/UniProxy/user?{query}");
     let push = format!("/api/v1/server/UniProxy/push?{query}");
     let auth = format!("Bearer {secret}");
-    app.get(&users).await.assert_forbidden();
+    let refused = app.get(&users).await;
+    refused
+        .assert_status(500)
+        .assert_json(json!({"message": "token is null"}));
     let response = app.get(&users).header("Authorization", &auth).await;
     response
         .assert_ok()
@@ -93,7 +96,8 @@ async fn isolated_feed_rotation_and_usage(app: Application) -> laravel::Result<(
     ))
     .header("Authorization", &auth)
     .await
-    .assert_forbidden();
+    .assert_status(500)
+    .assert_json(json!({"message": "token is error"}));
     app.get(format!("/api/v1/server/UniProxy/config?{query}"))
         .header("Authorization", &auth)
         .await

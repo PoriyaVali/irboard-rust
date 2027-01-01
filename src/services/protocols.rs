@@ -730,29 +730,6 @@ pub async fn available_nodes_for_user(user_id: u64, sub: &Subscription) -> larav
     Ok(result)
 }
 
-pub async fn authorize_node(node_id: u64, node_type: &str, token: &str) -> laravel::Result<FullNode> {
-    let proto = normalize_protocol(node_type);
-    // Do NOT require `enabled == true` here: hidden nodes (show = 0) must still connect to
-    // V2bX so admins can verify online status before publishing them to subscribers.
-    let node = Node::find(node_id).await?.ok_or_else(|| laravel::abort(403))?;
-    let node_proto = normalize_protocol(&node.protocol);
-    let proto_ok = node_proto == proto || node_proto == "v2node" || proto == "v2node";
-    if !proto_ok {
-        return Err(laravel::abort(403));
-    }
-    let digest = access::hash(token);
-    let per_node_match = crate::services::auth_api::constant_time_eq(node.secret_hash.as_bytes(), digest.as_bytes());
-    let global_match = settings::get("server_token")
-        .await?
-        .filter(|s| !s.is_empty())
-        .is_some_and(|s| crate::services::auth_api::constant_time_eq(s.as_bytes(), token.as_bytes()));
-    if !per_node_match && !global_match {
-        return Err(laravel::abort(403));
-    }
-    let extra = NodeExtra::first_where(NodeExtra::node_id.eq(node.id)).await?;
-    Ok(FullNode { node, extra })
-}
-
 async fn load_routes_for_node(full: &FullNode) -> laravel::Result<Vec<Value>> {
     let route_ids = full.route_ids();
     let mut routes = Vec::new();

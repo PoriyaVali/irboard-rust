@@ -2,6 +2,7 @@
 //! reports traffic, devices and its own health.
 
 pub mod devices;
+pub mod identity;
 
 use crate::services::settings;
 

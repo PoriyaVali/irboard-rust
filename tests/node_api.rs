@@ -1,7 +1,7 @@
 //! The API V2bX talks to: who may ask, what a node is told, and what its reports leave behind.
 
 use app::{
-    models::{Plan, ServerGroup, StatUserDevice, Subscription, User, UserProfile},
+    models::{AuditLog, Plan, ServerGroup, StatUserDevice, Subscription, User, UserProfile},
     services::{access, auth_api, calendar, nodes::devices, protocols, settings},
 };
 use laravel::{
@@ -173,5 +173,124 @@ async fn all_nodes_together_count_the_devices_of_an_account(app: Application) ->
     app.travel(1.seconds());
     assert_eq!(online(&app, "trojan", trojan).await, json!({}));
     assert_eq!(devices::of_user(limited.id).await?, (0, Vec::new()));
+    Ok(())
+}
+
+/// The actions of V2bX with the method it uses.
+const ACTIONS: [(&str, bool); 6] = [
+    ("config", false),
+    ("user", false),
+    ("alivelist", false),
+    ("push", true),
+    ("alive", true),
+    ("status", true),
+];
+
+async fn ask(app: &Application, action: &str, sends: bool, query: &str) -> (u16, Value) {
+    let path = format!("/api/v1/server/UniProxy/{action}?{query}");
+    let answer = if sends {
+        app.post(&path).json(json!({})).await
+    } else {
+        app.get(&path).await
+    };
+    (answer.status().as_u16(), answer.json())
+}
+
+#[laravel::test]
+async fn a_node_that_is_gone_is_told_so_in_the_words_v2bx_stops_at(app: Application) -> laravel::Result<()> {
+    settings::set("server_token", TOKEN).await?;
+    let hysteria = node("hysteria", &[], json!({})).await?;
+    let vmess = node("vmess", &[], json!({"show": 0})).await?;
+    let said = |words: &str| (500, json!({"message": words}));
+    for (action, sends) in ACTIONS {
+        for (query, answer) in [
+            ("node_type=vmess&node_id=1".to_owned(), said("token is null")),
+            (
+                format!("token=0&node_type=vmess&node_id={vmess}"),
+                said("token is null"),
+            ),
+            (
+                format!("token=other&node_type=vmess&node_id={vmess}"),
+                said("token is error"),
+            ),
+            (
+                format!("token={TOKEN}&node_type=vmess&node_id=999999"),
+                said("server is not exist"),
+            ),
+            (
+                format!("token={TOKEN}&node_type=vmess&node_id=abc"),
+                said("server is not exist"),
+            ),
+            (format!("token={TOKEN}&node_type=vmess"), said("server is not exist")),
+            // The setup of V2bX finds the kind of a node by asking for one after the other.
+            (
+                format!("token={TOKEN}&node_type=trojan&node_id={vmess}"),
+                said("server is not exist"),
+            ),
+            (
+                format!("token={TOKEN}&node_type=v2node&node_id={vmess}"),
+                said("server is not exist"),
+            ),
+            (format!("token={TOKEN}&node_id={vmess}"), said("server is not exist")),
+        ] {
+            assert_eq!(ask(&app, action, sends, &query).await, answer, "{action}?{query}");
+        }
+        // Hidden nodes run before customers see them, and two kinds have two names.
+        for query in [
+            format!("token={TOKEN}&node_type=v2ray&node_id={vmess}"),
+            format!("token={TOKEN}&node_type=hysteria2&node_id={hysteria}"),
+        ] {
+            assert_eq!(ask(&app, action, sends, &query).await.0, 200, "{action}?{query}");
+        }
+    }
+    protocols::drop_node(vmess).await?;
+    for (action, sends) in ACTIONS {
+        let query = format!("token={TOKEN}&node_type=vmess&node_id={vmess}");
+        assert_eq!(ask(&app, action, sends, &query).await, said("server is not exist"));
+    }
+
+    // The older programs have their own words, and the configuration of v2node is no error by its status.
+    let words = async |path: &str| {
+        let answer = app.get(format!("/api/{path}")).await;
+        (answer.status().as_u16(), answer.json())
+    };
+    for (path, answer) in [
+        (
+            "v2/server/config".to_owned(),
+            (200, json!({"status": "fail", "message": "token is null"})),
+        ),
+        (
+            "v2/server/config?token=x".into(),
+            (200, json!({"status": "fail", "message": "token is error"})),
+        ),
+        (
+            format!("v2/server/config?token={TOKEN}&node_id=9"),
+            (200, json!({"status": "fail", "message": "server is not exist"})),
+        ),
+        (
+            "v1/server/Deepbwork/user?token=x&node_id=9".into(),
+            said("token is error"),
+        ),
+        (
+            format!("v1/server/Deepbwork/user?token={TOKEN}&node_id=9"),
+            said("fail"),
+        ),
+        (
+            format!("v1/server/Deepbwork/config?token={TOKEN}&node_id=9"),
+            said("پارامتر نادرست است"),
+        ),
+        (
+            format!("v1/server/TrojanTidalab/config?token={TOKEN}&node_id=9&local_port=1"),
+            said("节点 یافت نشد"),
+        ),
+        (
+            format!("v1/server/ShadowsocksTidalab/submit?token={TOKEN}&node_id=9"),
+            (200, json!({"ret": 0, "msg": "server is not found"})),
+        ),
+    ] {
+        assert_eq!(words(&path).await, answer, "{path}");
+    }
+    // These are answers and no failures of the panel: everybody could fill the log with them.
+    assert_eq!(AuditLog::query().count().await?, 0);
     Ok(())
 }
