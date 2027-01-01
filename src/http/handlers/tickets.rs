@@ -1,12 +1,19 @@
-use crate::models::{Administrator, Ticket, TicketMessage, User, UserProfile};
+use crate::{
+    models::{Administrator, TicketMessage, User, UserProfile},
+    services::{
+        payments,
+        tickets::{self, Line, Search},
+    },
+};
+use axum::Extension;
 use laravel::{
     auth::Authenticated,
-    db,
     inertia::{self, Page, props},
-    model::{create, update},
     prelude::*,
     validation::invalid,
 };
+use serde_json::json;
+use std::net::IpAddr;
 
 #[laravel::input]
 #[validate(anyone)]
@@ -25,26 +32,22 @@ pub struct Reply {
     message: String,
 }
 
-async fn visible(user_id: u64, id: u64) -> laravel::Result<Ticket> {
+/// A ticket for whom it concerns: its owner, the reseller who brought them, every administrator.
+async fn visible(user_id: u64, id: u64) -> laravel::Result<Line> {
     if Administrator::check(user_id).await? {
-        return Ticket::find_or_fail(id).await;
+        return Search::everything().find(id).await;
     }
-    let ticket = Ticket::find_or_fail(id).await?;
-    if ticket.user_id == user_id {
-        return Ok(ticket);
+    let own = Search::of(user_id).find(id).await;
+    if own.is_ok() {
+        return own;
     }
-    let viewer_is_staff = UserProfile::first_where(UserProfile::user_id.eq(user_id))
+    let reseller = UserProfile::first_where(UserProfile::user_id.eq(user_id))
         .await?
-        .is_some_and(|p| p.is_staff);
-    if viewer_is_staff {
-        let owner_invited_by_staff = UserProfile::first_where(UserProfile::user_id.eq(ticket.user_id))
-            .await?
-            .is_some_and(|p| p.invite_user_id == Some(user_id as i64) && !p.is_staff);
-        if owner_invited_by_staff && !Administrator::check(ticket.user_id).await? {
-            return Ok(ticket);
-        }
+        .is_some_and(|profile| profile.is_staff);
+    if reseller {
+        return Search::of_customers_of(user_id).find(id).await;
     }
-    Err(laravel::abort(404))
+    own
 }
 
 pub async fn show(user: Authenticated<User>, Params(id): Params<u64>) -> laravel::Result<Page> {
@@ -54,65 +57,58 @@ pub async fn show(user: Authenticated<User>, Params(id): Params<u64>) -> laravel
         .order_by(TicketMessage::id.asc())
         .get()
         .await?;
-    Ok(inertia::render("Thread", props! {ticket,messages,viewer => user.id}))
+    // Whose turn it is: the customer's once support has answered, support's at any time.
+    let may_write = ticket.status == 0 && ticket.reply_status == 1 || ticket.user_id != user.id;
+    let ticket = json!({
+        "id": ticket.id,
+        "user_id": ticket.user_id,
+        "subject": ticket.subject,
+        "level": ticket.level,
+        "closed": ticket.status != 0,
+    });
+    Ok(inertia::render(
+        "Thread",
+        props! {ticket, messages, viewer => user.id, may_write},
+    ))
 }
 
-pub async fn open(user: Authenticated<User>, Valid(form): Valid<Open>) -> laravel::Result<Redirect> {
+pub async fn open(
+    user: Authenticated<User>,
+    Extension(ip): Extension<IpAddr>,
+    Valid(form): Valid<Open>,
+) -> laravel::Result<Redirect> {
     if !(0..=2).contains(&form.level) {
         invalid!(level => "اولویت معتبر نیست");
     }
-    let uid = user.id;
-    let id = db::transaction(async |_| {
-        if Ticket::query()
-            .filter(Ticket::user_id.eq(uid) & Ticket::closed.eq(false))
-            .first()
-            .await?
-            .is_some()
-        {
-            invalid!(subject => "ابتدا درخواست باز قبلی را ببندید.");
-        }
-        let ticket = create!(Ticket {
-            user_id: uid,
-            subject: &form.subject,
-            level: form.level,
-            closed: false
-        })
-        .await?;
-        create!(TicketMessage {
-            ticket_id: ticket.id,
-            user_id: uid,
-            message: &form.message
-        })
-        .await?;
-        Ok(ticket.id)
-    })
-    .await?;
-    Ok(Redirect::to(format!("/tickets/{id}")))
+    let address = ip.to_string();
+    match tickets::open(user.id, &form.subject, form.level, &form.message, Some(&address)).await {
+        Ok(ticket) => Ok(Redirect::to(format!("/tickets/{}", ticket.id))),
+        Err(error) if error.status() == 422 => invalid!(subject => payments::why(&error)),
+        Err(error) => Err(error),
+    }
 }
 
 pub async fn reply(
     user: Authenticated<User>,
+    Extension(ip): Extension<IpAddr>,
     Params(id): Params<u64>,
     Valid(form): Valid<Reply>,
 ) -> laravel::Result<Redirect> {
-    db::transaction(async |_| {
-        if visible(user.id, id).await?.closed {
-            invalid!(message => "درخواست بسته شده است.");
-        }
-        create!(TicketMessage {
-            ticket_id: id,
-            user_id: user.id,
-            message: &form.message
-        })
-        .await?;
-        Ok(())
-    })
-    .await?;
-    Ok(Redirect::to(format!("/tickets/{id}")))
+    let ticket = visible(user.id, id).await?;
+    let written = if ticket.user_id == user.id {
+        let address = ip.to_string();
+        tickets::reply(user.id, id, &form.message, true, Some(&address)).await
+    } else {
+        tickets::answer(id, user.id, &form.message).await
+    };
+    match written {
+        Ok(_) => Ok(Redirect::to(format!("/tickets/{id}"))),
+        Err(error) if error.status() == 422 => invalid!(message => payments::why(&error)),
+        Err(error) => Err(error),
+    }
 }
 
 pub async fn close(user: Authenticated<User>, Params(id): Params<u64>) -> laravel::Result<Redirect> {
-    let mut ticket = visible(user.id, id).await?;
-    update!(ticket { closed: true }).await?;
+    tickets::close(visible(user.id, id).await?.id).await?;
     Ok(Redirect::to("/dashboard"))
 }

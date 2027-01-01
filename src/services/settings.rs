@@ -107,6 +107,16 @@ fn map_json(map: &BTreeMap<String, String>, key: &str, default: Value) -> Value 
         .unwrap_or(default)
 }
 
+const WITHDRAW_METHODS: [&str; 2] = ["کارت بانکی", "USDT"];
+
+/// The ways commission is paid out.
+pub async fn withdraw_methods() -> laravel::Result<Vec<String>> {
+    let saved = get("commission_withdraw_method")
+        .await?
+        .and_then(|saved| serde_json::from_str(&saved).ok());
+    Ok(saved.unwrap_or_else(|| WITHDRAW_METHODS.map(ToOwned::to_owned).to_vec()))
+}
+
 pub const DEFAULT_EMAIL_SUFFIXES: &str =
     "gmail.com,qq.com,163.com,yahoo.com,sina.com,126.com,outlook.com,yeah.net,foxmail.com";
 
@@ -139,7 +149,7 @@ pub async fn guest_config() -> laravel::Result<Value> {
 
 pub async fn user_comm_config() -> laravel::Result<Value> {
     let m = all_map().await?;
-    let withdraw_methods = map_json(&m, "commission_withdraw_method", json!(["کارت بانکی", "USDT"]));
+    let withdraw_methods = map_json(&m, "commission_withdraw_method", json!(WITHDRAW_METHODS));
     Ok(json!({
         "is_telegram": map_i64(&m, "telegram_bot_enable", 0),
         "telegram_discuss_link": m.get("telegram_discuss_link").cloned(),
@@ -172,7 +182,7 @@ pub async fn admin_config(filter_key: Option<&str>) -> laravel::Result<Value> {
             "commission_first_time_enable": map_i64(&m, "commission_first_time_enable", 1),
             "commission_auto_check_enable": map_i64(&m, "commission_auto_check_enable", 1),
             "commission_withdraw_limit": map_i64(&m, "commission_withdraw_limit", 100),
-            "commission_withdraw_method": map_json(&m, "commission_withdraw_method", json!(["کارت بانکی", "USDT"])),
+            "commission_withdraw_method": map_json(&m, "commission_withdraw_method", json!(WITHDRAW_METHODS)),
             "withdraw_close_enable": map_i64(&m, "withdraw_close_enable", 0),
             "commission_distribution_enable": map_i64(&m, "commission_distribution_enable", 0),
             "commission_distribution_l1": map_i64(&m, "commission_distribution_l1", 0),

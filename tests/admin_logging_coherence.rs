@@ -210,21 +210,21 @@ async fn staff_idor_protection_and_own_subuser_access(app: Application) -> larav
             .assert_status(403);
     }
 
-    // Staff A cannot read/reply/close outsider ticket
+    // For staff A the ticket of somebody else's customer does not exist
     app.get(format!("/api/v1/staff/ticket/fetch?id={}", outsider_ticket.id))
         .header("Authorization", &staff_a_jwt)
         .await
-        .assert_status(403);
+        .assert_status(404);
     app.post("/api/v1/staff/ticket/reply")
         .header("Authorization", &staff_a_jwt)
         .json(json!({ "id": outsider_ticket.id, "message": "nope" }))
         .await
-        .assert_status(403);
+        .assert_status(404);
     app.post("/api/v1/staff/ticket/close")
         .header("Authorization", &staff_a_jwt)
         .json(json!({ "id": outsider_ticket.id }))
         .await
-        .assert_status(403);
+        .assert_status(404);
 
     // Staff A CAN inspect, mail, and manage their own invited sub-user and ticket
     app.get(format!("/api/v1/staff/user/getUserInfoById?id={}", owned.id))

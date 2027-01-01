@@ -1,5 +1,6 @@
 use crate::http::handlers::{
-    admin_orders, admin_statistics, admin_users, api_admin, api_guest, api_staff_mirror, api_user, node,
+    admin_orders, admin_statistics, admin_support, admin_users, api_admin, api_guest, api_staff_mirror, api_user, node,
+    user_support,
 };
 use laravel::http::middleware::LimitBody;
 use laravel::prelude::*;
@@ -159,24 +160,24 @@ pub fn routes(route: &mut Router) {
     route.post("/v1/user/music/played", api_user::music_played);
     route.post("/v1/user/music/like", api_user::music_like);
     route.get("/v1/user/server/fetch", api_user::server_fetch);
-    route.get("/v1/user/ticket/fetch", api_user::ticket_fetch);
-    route.post("/v1/user/ticket/save", api_user::ticket_save);
-    route.post("/v1/user/ticket/reply", api_user::ticket_reply);
-    route.post("/v1/user/ticket/close", api_user::ticket_close);
-    route.post("/v1/user/ticket/withdraw", api_user::ticket_withdraw);
-    route.get("/v1/user/notice/fetch", api_user::notice_fetch);
-    route.get("/v1/user/knowledge/fetch", api_user::knowledge_fetch);
-    route.get("/v1/user/tutorial/fetch", api_user::tutorial_fetch);
-    route.get("/v1/user/knowledge/getCategory", api_user::knowledge_categories);
+    route.get("/v1/user/ticket/fetch", user_support::ticket_fetch);
+    route.post("/v1/user/ticket/save", user_support::ticket_save);
+    route.post("/v1/user/ticket/reply", user_support::ticket_reply);
+    route.post("/v1/user/ticket/close", user_support::ticket_close);
+    route.post("/v1/user/ticket/withdraw", user_support::ticket_withdraw);
+    route.get("/v1/user/notice/fetch", user_support::notice_fetch);
+    route.get("/v1/user/knowledge/fetch", user_support::knowledge_fetch);
+    route.get("/v1/user/tutorial/fetch", user_support::tutorial_fetch);
+    route.get("/v1/user/knowledge/getCategory", user_support::knowledge_categories);
     route.get("/v1/user/telegram/getBotInfo", api_user::telegram_bot_info);
     route.post("/v1/user/telegram/link", api_user::telegram_link);
 
     // Staff & Reseller APIs
-    route.get("/v1/staff/ticket/fetch", api_staff_mirror::staff_ticket_fetch);
-    route.post("/v1/staff/ticket/reply", api_staff_mirror::staff_ticket_reply);
-    route.post("/v1/staff/ticket/close", api_staff_mirror::staff_ticket_close);
+    route.get("/v1/staff/ticket/fetch", admin_support::staff_ticket_fetch);
+    route.post("/v1/staff/ticket/reply", admin_support::staff_ticket_reply);
+    route.post("/v1/staff/ticket/close", admin_support::staff_ticket_close);
     route.get("/v1/staff/plan/fetch", api_staff_mirror::staff_plan_fetch);
-    route.get("/v1/staff/notice/fetch", api_staff_mirror::staff_notice_fetch);
+    route.get("/v1/staff/notice/fetch", admin_support::staff_notice_fetch);
     route.get("/v1/staff/user/getUserInfoById", api_staff_mirror::staff_user_info);
     route.post("/v1/staff/user/update", api_staff_mirror::reseller_update_user);
     route.post("/v1/staff/user/ban", api_staff_mirror::staff_user_ban);
@@ -367,20 +368,20 @@ pub fn routes(route: &mut Router) {
     route.post("/v1/admin/agent/item/accept", api_admin::agent_item_accept);
     route.post("/v1/admin/agent/item/refuse", api_admin::agent_item_refuse);
     route.post("/v1/admin/agent/item/again", api_admin::agent_item_again);
-    route.get("/v1/admin/notice/fetch", api_admin::notice_fetch);
-    route.post("/v1/admin/notice/show", api_admin::notice_show);
-    route.post("/v1/admin/notice/save", api_admin::notice_save);
-    route.post("/v1/admin/notice/update", api_admin::notice_save);
-    route.post("/v1/admin/notice/drop", api_admin::notice_drop);
-    route.get("/v1/admin/knowledge/fetch", api_admin::knowledge_fetch);
-    route.get("/v1/admin/knowledge/getCategory", api_admin::knowledge_categories);
-    route.post("/v1/admin/knowledge/show", api_admin::knowledge_show);
-    route.post("/v1/admin/knowledge/sort", api_admin::knowledge_sort);
-    route.post("/v1/admin/knowledge/save", api_admin::knowledge_save);
-    route.post("/v1/admin/knowledge/drop", api_admin::knowledge_drop);
-    route.get("/v1/admin/ticket/fetch", api_admin::ticket_fetch);
-    route.post("/v1/admin/ticket/reply", api_admin::ticket_reply);
-    route.post("/v1/admin/ticket/close", api_admin::ticket_close);
+    route.get("/v1/admin/notice/fetch", admin_support::notice_fetch);
+    route.post("/v1/admin/notice/show", admin_support::notice_show);
+    route.post("/v1/admin/notice/save", admin_support::notice_save);
+    route.post("/v1/admin/notice/update", admin_support::notice_save);
+    route.post("/v1/admin/notice/drop", admin_support::notice_drop);
+    route.get("/v1/admin/knowledge/fetch", admin_support::knowledge_fetch);
+    route.get("/v1/admin/knowledge/getCategory", admin_support::knowledge_categories);
+    route.post("/v1/admin/knowledge/show", admin_support::knowledge_show);
+    route.post("/v1/admin/knowledge/sort", admin_support::knowledge_sort);
+    route.post("/v1/admin/knowledge/save", admin_support::knowledge_save);
+    route.post("/v1/admin/knowledge/drop", admin_support::knowledge_drop);
+    route.get("/v1/admin/ticket/fetch", admin_support::ticket_fetch);
+    route.post("/v1/admin/ticket/reply", admin_support::ticket_reply);
+    route.post("/v1/admin/ticket/close", admin_support::ticket_close);
 
     // Admin Themes
     route.get("/v1/admin/theme/getThemes", api_admin::theme_get_themes);

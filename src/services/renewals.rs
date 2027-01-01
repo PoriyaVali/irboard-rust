@@ -6,7 +6,7 @@
 
 use crate::models::{Plan, PlanExtra, Posting, ReservedPlan, Subscription, User, UserProfile};
 use crate::services::{
-    auth_api, billing, calendar, commerce, delivery, payments::money, platform, protocols::BYTES_PER_GB, settings,
+    auth_api, billing, calendar, commerce, delivery, payments::money, protocols::BYTES_PER_GB, settings, telegram,
 };
 use laravel::{
     cache, db,
@@ -313,7 +313,7 @@ pub async fn daily_report() -> laravel::Result<Value> {
             calendar::jalali(yesterday),
             money(revenue)
         );
-        if let Err(error) = platform::notify_admins_telegram(&text).await {
+        if let Err(error) = telegram::tell_admins(&text).await {
             tracing::warn!(%error, "The renewal report was not sent");
         }
     }

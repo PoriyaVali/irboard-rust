@@ -9,7 +9,7 @@ use crate::services::{
     gifts::{self, FixedGift},
     loyalty,
     plan_credit::{self, Credit},
-    platform, settings,
+    settings, telegram,
 };
 use icu_calendar::{Date, cal::Persian};
 use laravel::{
@@ -1103,7 +1103,7 @@ async fn deliver_product(order: &Order, extra: &OrderExtra, now: i64) -> laravel
             order.name, extra.trade_no
         );
         db::after_commit(move || async move {
-            if let Err(error) = platform::notify_admins_telegram(&text).await {
+            if let Err(error) = telegram::tell_admins(&text).await {
                 tracing::warn!(%error, "The admins were not told about a waiting product order");
             }
             Ok(())
@@ -1404,7 +1404,7 @@ pub async fn send_remind_notifications() -> laravel::Result<Value> {
             tracing::warn!(%error, user = account.id, "A reminder was not sent");
         }
         if let Some(chat) = account.telegram_id {
-            let _ = crate::services::platform::send_telegram_text(chat, &text).await;
+            let _ = telegram::tell(chat, &text).await;
         }
         if account.ends {
             expire_sent += 1;

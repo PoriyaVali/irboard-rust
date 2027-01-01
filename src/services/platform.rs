@@ -9,7 +9,7 @@ use crate::services::{
     delivery::{self, Lasts},
     giftcards,
     payments::{self, bot},
-    protocols, settings, statistics, user_removal,
+    protocols, settings, statistics, telegram, tickets, user_removal,
 };
 use base64::prelude::{BASE64_STANDARD, BASE64_URL_SAFE_NO_PAD, Engine as _};
 use laravel::{
@@ -112,33 +112,6 @@ pub(crate) async fn admin_telegram_targets(
         }
     }
     Ok(targets)
-}
-
-pub async fn send_telegram_text(chat_id: i64, text: &str) -> laravel::Result<bool> {
-    send_telegram_message(chat_id, text, None).await
-}
-
-pub async fn notify_admins_telegram(text: &str) -> laravel::Result<usize> {
-    let targets = admin_telegram_targets(false, false).await?;
-    let mut sent = 0usize;
-    for tg_id in targets {
-        if send_telegram_message(tg_id, text, None).await.unwrap_or(false) {
-            sent += 1;
-        }
-    }
-    Ok(sent)
-}
-
-/// Notify admin Telegram chats honoring the `notify_all_admins` SmartBot toggle.
-pub async fn notify_admins_telegram_by_switch(text: &str) -> laravel::Result<usize> {
-    let targets = admin_telegram_targets(true, false).await?;
-    let mut sent = 0usize;
-    for tg_id in targets {
-        if send_telegram_message(tg_id, text, None).await.unwrap_or(false) {
-            sent += 1;
-        }
-    }
-    Ok(sent)
 }
 
 /// Send a Telegram text message and return `Some(message_id)` (or `Some(0)` if omitted by fake) when accepted.
@@ -469,53 +442,6 @@ pub async fn setup_telegram_webhook(token: &str) -> laravel::Result<Value> {
         "username": username,
         "description": description,
     }))
-}
-
-/// Notify admin Telegram chats about a new support ticket or user reply, honoring `notify_all_admins`.
-pub async fn notify_admins_ticket(
-    ticket: &Ticket,
-    user_id: u64,
-    message: &str,
-    is_reply: bool,
-) -> laravel::Result<usize> {
-    let user_email = User::find(user_id)
-        .await?
-        .map(|u| u.email)
-        .unwrap_or_else(|| format!("#{user_id}"));
-    let bal = tg_money(billing::balance(user_id).await.unwrap_or(0)).await;
-    let sub_line = match Subscription::first_where(Subscription::user_id.eq(user_id)).await? {
-        Some(sub) => {
-            let used = sub.used_bytes as f64 / protocols::BYTES_PER_GB as f64;
-            let total = sub.quota_bytes as f64 / protocols::BYTES_PER_GB as f64;
-            format!("پلن #{} | مصرف: {used:.2}/{total:.2} GiB", sub.plan_id)
-        }
-        None => "بدون اشتراک".to_owned(),
-    };
-    let title = if is_reply {
-        format!("📮 پاسخ کاربر در تیکت #{}", ticket.id)
-    } else {
-        format!("📮 تیکت جدید #{}", ticket.id)
-    };
-    let text = format!(
-        "{title}\nکاربر: {user_email}\nاشتراک: {sub_line}\nموجودی: {bal}\nموضوع: {}\n\n{message}\n\n(برای پاسخ، روی همین پیام ریپلای کنید)",
-        ticket.subject
-    );
-    notify_admins_telegram_by_switch(&text).await
-}
-
-/// Notify the ticket owner on Telegram when an admin or staff member replies.
-pub async fn notify_user_ticket_reply(ticket: &Ticket, message: &str) -> laravel::Result<bool> {
-    let Some(prof) = UserProfile::first_where(UserProfile::user_id.eq(ticket.user_id)).await? else {
-        return Ok(false);
-    };
-    let Some(tg_id) = prof.telegram_id else {
-        return Ok(false);
-    };
-    let text = format!(
-        "💬 پاسخ جدید به تیکت شما\nتیکت #{}\nموضوع: {}\n\n{message}",
-        ticket.id, ticket.subject
-    );
-    send_telegram_message(tg_id, &text, None).await
 }
 
 pub async fn verify_telegram_webhook_token(provided: Option<&str>) -> laravel::Result<bool> {
@@ -1181,19 +1107,9 @@ async fn handle_telegram_webhook_inner(payload: &Value) -> laravel::Result<Value
         && Administrator::check(profile.user_id).await?
         && let Some(tid) = extract_ticket_id(replied)
     {
-        let reply = match Ticket::find(tid).await? {
-            None => format!("❌ تیکت #{tid} یافت نشد."),
-            Some(ticket) if ticket.closed => format!("تیکت #{tid} بسته شده است و امکان پاسخ وجود ندارد."),
-            Some(ticket) => {
-                create!(TicketMessage {
-                    ticket_id: tid,
-                    user_id: profile.user_id,
-                    message: text,
-                })
-                .await?;
-                let _ = notify_user_ticket_reply(&ticket, text).await;
-                format!("پاسخ شما روی تیکت #{tid} ثبت شد و برای کاربر ارسال گردید.")
-            }
+        let reply = match tickets::answer(tid, profile.user_id, text).await {
+            Ok(_) => format!("✅ پاسخ شما برای تیکت #{tid} ثبت و به کاربر ارسال شد."),
+            Err(error) => format!("❌ {}", payments::why(&error)),
         };
         let _ = send_telegram_message(chat_id, &reply, None).await;
         return Ok(json!({ "ok": true, "reply": reply }));
@@ -1322,29 +1238,11 @@ async fn handle_telegram_webhook_inner(payload: &Value) -> laravel::Result<Value
                 let (subject, body) = rest.split_once('|').unwrap_or(("پشتیبانی تلگرام", rest.as_str()));
                 if body.trim().is_empty() {
                     ("قالب صحیح: /ticket موضوع | متن پیام".into(), None)
-                } else if Ticket::query()
-                    .filter(Ticket::user_id.eq(prof.user_id) & Ticket::closed.eq(false))
-                    .first()
-                    .await?
-                    .is_some()
-                {
-                    ("شما یک تیکت باز دارید.".into(), None)
                 } else {
-                    let t = create!(Ticket {
-                        user_id: prof.user_id,
-                        subject: subject.trim(),
-                        level: 1_i32,
-                        closed: false,
-                    })
-                    .await?;
-                    create!(TicketMessage {
-                        ticket_id: t.id,
-                        user_id: prof.user_id,
-                        message: body.trim(),
-                    })
-                    .await?;
-                    let _ = notify_admins_ticket(&t, prof.user_id, body.trim(), false).await;
-                    (format!("تیکت #{} ثبت شد.", t.id), None)
+                    match tickets::open(prof.user_id, subject, 1, body, None).await {
+                        Ok(ticket) => (format!("تیکت #{} ثبت شد.", ticket.id), None),
+                        Err(error) => (format!("❌ {}", payments::why(&error)), None),
+                    }
                 }
             } else {
                 ("ابتدا حساب خود را متصل کنید.".into(), None)
@@ -1462,23 +1360,10 @@ async fn handle_telegram_step(
             data_json: "{}"
         })
         .await?;
-        let reply = if let Ok(tid) = tid_s.parse::<u64>()
-            && let Some(ticket) = Ticket::query()
-                .filter(Ticket::id.eq(tid) & Ticket::user_id.eq(prof.user_id))
-                .first()
-                .await?
-            && !ticket.closed
-        {
-            create!(TicketMessage {
-                ticket_id: ticket.id,
-                user_id: prof.user_id,
-                message: text,
-            })
-            .await?;
-            let _ = notify_admins_ticket(&ticket, prof.user_id, text, true).await;
-            format!("✅ پاسخ شما روی تیکت #{} ثبت شد.", ticket.id)
-        } else {
-            "تیکت یافت نشد یا بسته شده است.".to_owned()
+        let id = tid_s.parse().unwrap_or(0);
+        let reply = match tickets::reply(prof.user_id, id, text, false, None).await {
+            Ok(_) => format!("✅ پاسخ شما برای تیکت #{id} ثبت شد."),
+            Err(error) => format!("❌ {}", payments::why(&error)),
         };
         let _ = send_telegram_message(chat_id, &reply, None).await;
         return Ok(Some(json!({ "ok": true, "reply": reply })));
@@ -1657,12 +1542,9 @@ async fn handle_telegram_callback(
     if let Some(tid_s) = data.strip_prefix("tg_ticket_close_")
         && let Ok(tid) = tid_s.parse::<u64>()
         && let Some(prof) = UserProfile::first_where(UserProfile::telegram_id.eq(Some(from_id))).await?
-        && let Some(mut ticket) = Ticket::query()
-            .filter(Ticket::id.eq(tid) & Ticket::user_id.eq(prof.user_id))
-            .first()
-            .await?
+        && tickets::Search::of(prof.user_id).find(tid).await.is_ok()
     {
-        update!(ticket { closed: true }).await?;
+        tickets::close(tid).await?;
         return Ok((Some(format!("تیکت #{tid} بسته شد.")), None, "تیکت بسته شد.".into()));
     }
     if data == "tg_trial" {
@@ -2425,7 +2307,11 @@ async fn tg_cmd_edit(rest: &str) -> laravel::Result<String> {
     }
 }
 
+/// The ticket a notice of ours was about.
 fn extract_ticket_id(text: &str) -> Option<u64> {
+    if !["📮", "تیکت", "ticket"].iter().any(|word| text.contains(word)) {
+        return None;
+    }
     let idx = text.find('#')?;
     let digits: String = text[idx + 1..].chars().take_while(|c| c.is_ascii_digit()).collect();
     digits.parse().ok()
@@ -3316,7 +3202,7 @@ pub async fn check_servers_health() -> laravel::Result<Value> {
                     "⚠️ هشدار نود آفلاین:\nنود «{}» ({}:{}) حدود {} دقیقه است گزارش وضعیت ارسال نکرده است.",
                     n.name, n.host, n.port, mins
                 );
-                let _ = notify_admins_telegram(&msg).await;
+                let _ = telegram::tell_admins(&msg).await;
                 let _ = laravel::cache::put(&key, &1_i32, 30.minutes()).await;
                 alerted += 1;
             }

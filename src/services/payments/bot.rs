@@ -10,9 +10,9 @@ use super::{
     notices::decision_buttons,
     receipts, why,
 };
-use crate::models::{Administrator, CardPayment, Order, OrderExtra, Payment, Ticket, TicketMessage, UserProfile};
-use crate::services::{commerce, platform};
-use laravel::model::{create, update};
+use crate::models::{Administrator, CardPayment, Order, OrderExtra, Payment, TicketMessage, UserProfile};
+use crate::services::{commerce, platform, tickets};
+use laravel::model::update;
 use serde_json::{Value, json};
 
 /// A message and its buttons.
@@ -180,24 +180,15 @@ pub(crate) async fn remind(user_id: u64, card_payment_id: u64) -> laravel::Resul
     if reminded {
         return Ok(over_chat("برای این سفارش قبلاً یادآوری ثبت شده است."));
     }
-    let ticket = create!(Ticket {
-        user_id,
-        subject: "یادآوری",
-        level: 2_i32,
-        closed: false,
-    })
-    .await?;
     let message = format!(
         "لطفاً وضعیت پرداخت کارت‌به‌کارت با شماره سفارش {} را بررسی کنید.",
         card.trade_no
     );
-    create!(TicketMessage {
-        ticket_id: ticket.id,
-        user_id,
-        message: &message,
-    })
-    .await?;
-    let _ = platform::notify_admins_ticket(&ticket, user_id, &message, false).await;
+    // Into the conversation that is open already: a customer has one at a time.
+    let ticket = match tickets::has_open(user_id).await? {
+        Some(open) => tickets::reply(user_id, open, &message, false, None).await?,
+        None => tickets::open_for(user_id, "یادآوری", 2, &message, None).await?,
+    };
     Ok(said(
         format!("✅ یادآوری در تیکت #{} ثبت شد.", ticket.id),
         "یادآوری برای ادمین ارسال شد.",

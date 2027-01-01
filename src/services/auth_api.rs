@@ -204,17 +204,15 @@ pub async fn issue_session(user: &User, headers: &HeaderMap) -> laravel::Result<
     Ok((jwt, key, is_admin))
 }
 
+/// The header in which `ApiCompatMiddleware` leaves the visitor's address.
+pub const CLIENT_IP: &str = "x-real-ip";
+
 pub fn client_ip(headers: &HeaderMap) -> String {
     headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .or_else(|| headers.get("x-real-ip").and_then(|v| v.to_str().ok()))
+        .get(CLIENT_IP)
+        .and_then(|address| address.to_str().ok())
         .unwrap_or("127.0.0.1")
-        .trim()
-        .chars()
-        .take(64)
-        .collect()
+        .to_owned()
 }
 
 pub fn extract_token<'a>(headers: &'a HeaderMap, query_token: Option<&'a str>) -> Option<&'a str> {

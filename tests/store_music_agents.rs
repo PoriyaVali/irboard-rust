@@ -237,7 +237,9 @@ async fn digital_products_appstore_music_ai_agents_and_content(app: Application)
         .assert_ok();
     app.post("/api/v1/admin/knowledge/save")
         .header("Authorization", &admin_jwt)
-        .json(json!({ "category": "iOS", "title": "Setup", "body": "Steps...", "show": true }))
+        .json(json!({
+            "category": "iOS", "language": "fa-IR", "title": "Setup", "body": "Steps...", "show": true
+        }))
         .await
         .assert_ok();
     let notices = app

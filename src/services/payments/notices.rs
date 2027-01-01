@@ -6,7 +6,7 @@
 
 use super::{cards::Decision, money, receipts};
 use crate::models::{CardPayment, Order, OrderExtra, User, UserProfile};
-use crate::services::{auth_api, platform, subscription_links};
+use crate::services::{auth_api, platform, subscription_links, telegram};
 use laravel::{model::update, time::Timestamp};
 use serde_json::{Value, json};
 
@@ -234,7 +234,7 @@ async fn tell(user_id: u64, text: &str) -> laravel::Result<()> {
         .await?
         .and_then(|profile| profile.telegram_id)
     {
-        platform::send_telegram_text(chat, text).await?;
+        telegram::tell(chat, text).await?;
     }
     Ok(())
 }
@@ -251,7 +251,7 @@ pub(super) async fn gateway_paid(order: &Order, extra: &OrderExtra, card: Option
         |card| format!("{}......{}", &card[card.len() - 4..], &card[..6]),
     );
     let link = subscription_links::url(&auth_api::ensure_access_key(order.user_id).await?).await?;
-    platform::notify_admins_telegram(&format!(
+    telegram::tell_admins(&format!(
         "💰 پرداخت موفق به مبلغ {} تومان\n———————————————\nشماره سفارش: {}\nایمیل کاربر: {email}\nشماره کارت: {card}\n———————————————\nلینک اشتراک: {link}",
         money(order.amount),
         extra.trade_no,

@@ -1,3 +1,4 @@
+use crate::services::auth_api;
 use axum::body::{Body, to_bytes};
 use axum::http::{HeaderValue, Method, header};
 use laravel::http::{Middleware, Next, Request, Response};
@@ -143,6 +144,11 @@ impl Middleware for ApiCompatMiddleware {
     async fn handle(&self, mut request: Request, next: Next) -> laravel::Result<Response> {
         let ip = request.ip();
         request.extensions_mut().insert(ip);
+        // Handlers that only see the headers find the address there (`auth_api::client_ip`). What the
+        // visitor wrote into it, or in front of the proxies' addresses, does not count.
+        if let Ok(ip) = HeaderValue::from_str(&ip.to_string()) {
+            request.headers_mut().insert(auth_api::CLIENT_IP, ip);
+        }
         if !request.uri().path().starts_with("/api/") {
             return Ok(next.run(request).await);
         }

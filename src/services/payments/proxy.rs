@@ -364,7 +364,7 @@ pub async fn check() -> laravel::Result<Value> {
     let broken = matches!(state.as_str(), "degraded" | "down");
     let changed = before.as_deref() != Some(state.as_str());
     if (changed && (before.is_some() || broken)) || (broken && now - alerted >= REMIND_AFTER) {
-        let _ = crate::services::platform::notify_admins_telegram(&describe(&report)).await;
+        let _ = crate::services::telegram::tell_admins(&describe(&report)).await;
         let _ = laravel::cache::put(ALERT_AT_CACHE, &now, 365.days()).await;
     }
     let _ = laravel::cache::put(ALERT_STATE_CACHE, &state, 365.days()).await;

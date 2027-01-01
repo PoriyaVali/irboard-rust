@@ -861,6 +861,18 @@ async fn telegram_two_way_tickets_and_admin_commands(app: Application) -> larave
     fake1.assert_not_sent(|r| r.url().contains("/sendMessage") && r.data()["chat_id"] == 74002);
     drop(fake1);
 
+    // The customer has to wait for an answer before writing again, as in PHP Irboard.
+    app.post("/api/v1/user/ticket/reply")
+        .header("Authorization", &user1_jwt)
+        .json(json!({ "id": ticket.id, "message": "یک پیام دیگر" }))
+        .await
+        .assert_status(422);
+    app.post("/api/v1/admin/ticket/reply")
+        .header("Authorization", &admin_jwt)
+        .json(json!({ "id": ticket.id, "message": "کدام سرور؟" }))
+        .await
+        .assert_ok();
+
     // 2. notify_all_admins = 1 -> sends to both admins on user API reply
     settings::set("notify_all_admins", "1").await?;
     let fake2 = client::fake().with(
@@ -885,7 +897,7 @@ async fn telegram_two_way_tickets_and_admin_commands(app: Application) -> larave
         }
     }))
     .await?;
-    assert!(adm_rep["reply"].as_str().unwrap().contains("ارسال گردید"));
+    assert!(adm_rep["reply"].as_str().unwrap().contains("ثبت و به کاربر ارسال شد"));
     fake2.assert_sent(|r| {
         r.url().contains("/sendMessage")
             && r.data()["chat_id"] == 74101
@@ -920,8 +932,8 @@ async fn telegram_two_way_tickets_and_admin_commands(app: Application) -> larave
     platform::handle_telegram_webhook(&cb_update(74101, "cb-tc", 3, &format!("tg_ticket_close_{}", ticket.id))).await?;
     assert!(Ticket::find_or_fail(ticket.id).await?.closed);
 
-    // Replying to a closed ticket returns clear error
-    let closed_rep = platform::handle_telegram_webhook(&json!({
+    // An administrator's reply opens a closed ticket again, as in PHP Irboard.
+    let late = platform::handle_telegram_webhook(&json!({
         "message": {
             "chat": { "id": 74001, "type": "private" },
             "from": { "id": 74001 },
@@ -930,7 +942,8 @@ async fn telegram_two_way_tickets_and_admin_commands(app: Application) -> larave
         }
     }))
     .await?;
-    assert!(closed_rep["reply"].as_str().unwrap().contains("بسته شده"));
+    assert!(late["reply"].as_str().unwrap().contains("ثبت و به کاربر ارسال شد"));
+    assert!(!Ticket::find_or_fail(ticket.id).await?.closed);
 
     // 4. Admin /search, /edit filters (telegram, notelegram, admin, user) & bulk balance unique Posting.reference
     let non_adm = platform::handle_telegram_webhook(&msg_update(74101, "/admin stats")).await?;
