@@ -440,7 +440,7 @@ pub async fn render_admin_page(user_id: u64, q: BTreeMap<String, String>) -> lar
     let active_tab = q.get("tab").cloned().unwrap_or_else(|| "overview".to_owned());
     let overview = platform::stat_overview().await?;
     let system_status = logging::queue_and_system_metrics().await?;
-    let balances = crate::http::handlers::api_admin::load_balance_map().await?;
+    let balances = crate::services::billing::balances().await?;
     let admins: BTreeSet<u64> = Administrator::query()
         .get()
         .await?

@@ -584,7 +584,7 @@ async fn deleting_many_spares_administrators_and_everyone_else(app: Application)
     let answer = app
         .post("/api/v1/admin/user/allDel")
         .header("Authorization", &admin.jwt)
-        .json(json!({ "filter": [{ "key": "email", "condition": "like", "value": "@bulk.example.com" }] }))
+        .json(json!({ "filter": [{ "key": "email", "condition": "تقریبی", "value": "@bulk.example.com" }] }))
         .await;
     answer.assert_ok();
     assert_eq!(answer.json()["data"], 1_010);

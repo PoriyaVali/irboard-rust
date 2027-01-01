@@ -1,4 +1,4 @@
-use crate::http::handlers::{api_admin, api_guest, api_staff_mirror, api_user, node};
+use crate::http::handlers::{admin_orders, admin_users, api_admin, api_guest, api_staff_mirror, api_user, node};
 use laravel::http::middleware::LimitBody;
 use laravel::prelude::*;
 use serde_json::json;
@@ -241,18 +241,18 @@ pub fn routes(route: &mut Router) {
     route.post("/v1/admin/tunnel/unregister", api_admin::tunnel_unregister);
 
     // Admin Users, Staff, Loyalty, Extra Groups, Device Identity
-    route.get("/v1/admin/user/fetch", api_admin::user_fetch);
-    route.get("/v1/admin/user/getUserInfoById", api_admin::user_by_id);
-    route.post("/v1/admin/user/update", api_admin::user_update);
-    route.post("/v1/admin/user/generate", api_admin::user_generate);
-    route.post("/v1/admin/user/ban", api_admin::user_ban);
-    route.post("/v1/admin/user/delUser", api_admin::user_delete);
-    route.post("/v1/admin/user/allDel", api_admin::user_bulk_delete);
+    route.get("/v1/admin/user/fetch", admin_users::user_fetch);
+    route.get("/v1/admin/user/getUserInfoById", admin_users::user_by_id);
+    route.post("/v1/admin/user/update", admin_users::user_update);
+    route.post("/v1/admin/user/generate", admin_users::user_generate);
+    route.post("/v1/admin/user/ban", admin_users::user_ban);
+    route.post("/v1/admin/user/delUser", admin_users::user_delete);
+    route.post("/v1/admin/user/allDel", admin_users::user_bulk_delete);
     route.post("/v1/admin/user/setInviteUser", api_admin::user_set_invite);
-    route.post("/v1/admin/user/resetSecret", api_admin::user_reset_secret);
-    route.post("/v1/admin/user/dumpCSV", api_admin::user_dump_csv);
-    route.post("/v1/admin/user/sendMail", api_admin::user_send_mail);
-    route.post("/v1/admin/user/deleteReservedPlan", api_admin::user_delete_reserved);
+    route.post("/v1/admin/user/resetSecret", admin_users::user_reset_secret);
+    route.post("/v1/admin/user/dumpCSV", admin_users::user_dump_csv);
+    route.post("/v1/admin/user/sendMail", admin_users::user_send_mail);
+    route.post("/v1/admin/user/deleteReservedPlan", admin_users::user_delete_reserved);
     route.get("/v1/admin/user/loyalty/fetch", api_admin::user_loyalty_fetch);
     route.post("/v1/admin/user/loyalty/adjust", api_admin::user_loyalty_adjust);
     route.get("/v1/admin/user/group/fetch", api_admin::user_group_fetch);
@@ -276,12 +276,12 @@ pub fn routes(route: &mut Router) {
     route.post("/v1/admin/device-identity/forget", api_admin::device_identity_forget);
 
     // Admin Orders, Payments, Card-to-Card, Coupons, Giftcards
-    route.get("/v1/admin/order/fetch", api_admin::order_fetch);
-    route.post("/v1/admin/order/detail", api_admin::order_detail);
-    route.post("/v1/admin/order/assign", api_admin::order_assign);
-    route.post("/v1/admin/order/update", api_admin::order_update);
-    route.post("/v1/admin/order/paid", api_admin::order_paid);
-    route.post("/v1/admin/order/cancel", api_admin::order_cancel);
+    route.get("/v1/admin/order/fetch", admin_orders::order_fetch);
+    route.post("/v1/admin/order/detail", admin_orders::order_detail);
+    route.post("/v1/admin/order/assign", admin_orders::order_assign);
+    route.post("/v1/admin/order/update", admin_orders::order_update);
+    route.post("/v1/admin/order/paid", admin_orders::order_paid);
+    route.post("/v1/admin/order/cancel", admin_orders::order_cancel);
     route.get("/v1/admin/payment/fetch", api_admin::payment_fetch);
     route.get("/v1/admin/payment/getPaymentMethods", api_admin::payment_methods_list);
     route.post("/v1/admin/payment/getPaymentForm", api_admin::payment_form);

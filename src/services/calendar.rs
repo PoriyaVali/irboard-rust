@@ -44,6 +44,15 @@ pub fn jalali(at: i64) -> String {
         .unwrap_or_default()
 }
 
+/// `2026-12-31 12:50:00`, the time it is in Iran, for files people read.
+pub fn date_time(at: i64) -> String {
+    Timestamp::from_second(at)
+        .ok()
+        .and_then(|at| at.in_tz("Asia/Tehran").ok())
+        .map(|at| at.strftime("%Y-%m-%d %H:%M:%S").to_string())
+        .unwrap_or_default()
+}
+
 /// `2026-12-31T17:20:00+08:00`
 pub fn iso8601(at: i64) -> Option<String> {
     let at = Timestamp::from_second(at).ok()?.in_tz(ZONE).ok()?;

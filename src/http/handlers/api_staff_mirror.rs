@@ -1,5 +1,6 @@
+use crate::http::handlers::admin_users::letter;
 use crate::models::{Administrator, Notice, Plan, ResellerLog, Subscription, Ticket, TicketMessage, User, UserProfile};
-use crate::services::{auth_api, platform, protocols, settings};
+use crate::services::{accounts::Search, auth_api, filters::Filter, platform, protocols, settings};
 use axum::{extract::Query as UrlQuery, http::HeaderMap};
 use laravel::{
     model::{create, update},
@@ -152,6 +153,17 @@ pub async fn staff_user_info(
 
 pub async fn staff_user_ban(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
     let staff = auth_api::require_staff(&headers, body.get("auth_data").and_then(Value::as_str)).await?;
+    if body.get("filter").is_some() {
+        let filters = Filter::of_body(&body)?;
+        if filters.is_empty() {
+            return Err(laravel::abort_with(
+                422,
+                "برای مسدودسازی گروهی باید حداقل یک فیلتر مشخص شود",
+            ));
+        }
+        let count = Search::filtered(&filters)?.customers_of(staff.user.id).block().await?;
+        return Ok(Json(json!({ "data": true, "count": count })));
+    }
     let id = body.get("id").and_then(Value::as_u64).unwrap_or(0);
     let (_user, mut prof) = ensure_staff_owns_user(&staff, id).await?;
     if id == staff.user.id {
@@ -170,6 +182,17 @@ pub async fn staff_user_send_mail(
     axum::Json(body): axum::Json<Value>,
 ) -> laravel::Result<Json<Value>> {
     let staff = auth_api::require_staff(&headers, body.get("auth_data").and_then(Value::as_str)).await?;
+    let (subject, content) = letter(&body)?;
+    if body.get("filter").is_some() {
+        // A reseller writes to its own customers, whatever the filter says.
+        let emails = Search::filtered(&Filter::of_body(&body)?)?
+            .customers_of(staff.user.id)
+            .emails()
+            .await?;
+        let count = emails.len();
+        auth_api::queue_letters(emails, subject, content)?;
+        return Ok(Json(json!({ "data": true, "count": count })));
+    }
     let email = body
         .get("email")
         .and_then(Value::as_str)
@@ -182,8 +205,6 @@ pub async fn staff_user_send_mail(
             .ok_or_else(|| laravel::abort_with(403, "ارسال ایمیل فقط به کاربران زیرمجموعه مجاز است."))?;
         let _ = ensure_staff_owns_user(&staff, target.id).await?;
     }
-    let subject = body.get("subject").and_then(Value::as_str).unwrap_or("اطلاع‌رسانی");
-    let content = body.get("content").and_then(Value::as_str).unwrap_or("");
     auth_api::queue_plain_mail(&email, subject, content, "notify").await?;
     Ok(Json(json!({ "data": true })))
 }

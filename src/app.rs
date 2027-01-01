@@ -1,10 +1,9 @@
 use laravel::foundation::ApplicationBuilder;
-use laravel::{Application, inertia, model, prelude::*, time::ToSpan};
+use laravel::{Application, inertia, prelude::*, time::ToSpan};
 
 use crate::http::middleware::{ApiCompatMiddleware, AuditLogMiddleware, HandleInertiaRequests, SecurePathRewrite};
-use crate::models::User;
 use crate::routes;
-use crate::services::refusal::Refusal;
+use crate::services::{refusal::Refusal, website_users::WebsiteUsers};
 
 laravel::db::migrations!(fn migrations = "database/migrations");
 
@@ -13,7 +12,7 @@ pub fn configure() -> ApplicationBuilder {
         .with_migrations(migrations())
         .with_schema(laravel::db::schema!("database/schema"))
         .with_auth(|auth, _| {
-            auth.session::<model::Users<User>>();
+            auth.session::<WebsiteUsers>();
         })
         .with_routing(|routing, _| {
             routing

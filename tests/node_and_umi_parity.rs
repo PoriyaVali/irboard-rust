@@ -842,7 +842,7 @@ async fn umi_admin_and_user_wire_compatibility_endpoints(app: Application) -> la
         .header("Authorization", &admin_jwt)
         .await;
     adm_info.assert_ok();
-    assert_eq!(adm_info.json()["data"]["banned"].as_bool(), Some(false));
+    assert_eq!(adm_info.json()["data"]["banned"], 0);
 
     Ok(())
 }

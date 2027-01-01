@@ -404,6 +404,19 @@ pub async fn queue_plain_mail(email: &str, subject: &str, body: &str, template: 
     Ok(())
 }
 
+/// Queue the same letter for many. Everybody gets theirs even if whoever pressed the button closes
+/// the page meanwhile.
+pub fn queue_letters(emails: Vec<String>, subject: &str, body: &str) -> laravel::Result<()> {
+    let (subject, body) = (subject.to_owned(), body.to_owned());
+    laravel::task::background(async move {
+        for email in &emails {
+            queue_plain_mail(email, &subject, &body, "notify").await?;
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
 pub async fn issue_verification_code(email: &str, scope: &str) -> laravel::Result<String> {
     let normalized = email.trim().to_ascii_lowercase();
     let digest = Sha256::digest(Uuid::new_v4().as_bytes());

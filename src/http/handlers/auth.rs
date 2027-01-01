@@ -1,9 +1,11 @@
 use crate::models::User;
+use crate::services::website_users;
 use axum::http::HeaderMap;
 use laravel::auth::Auth;
 use laravel::hash::Password;
 use laravel::inertia::{self, Inertia, Page, props};
 use laravel::prelude::*;
+use laravel::validation::invalid;
 
 pub async fn show() -> Page {
     inertia::render("Welcome", props! { registering => false })
@@ -56,7 +58,14 @@ pub struct Login {
 }
 
 pub async fn login(auth: Auth<User>, form: Valid<Login>) -> laravel::Result<Redirect> {
-    auth.attempt(&form.email, &form.password).await?;
+    let Some(user) = auth.validate(&form.email, &form.password).await? else {
+        invalid!(email => "ایمیل یا رمز عبور اشتباه است");
+    };
+    // Only somebody who knows the password is told that the account is blocked.
+    if website_users::blocked(user.id).await? {
+        invalid!(email => "حساب کاربری شما مسدود شده است");
+    }
+    auth.login(&user).await?;
     Ok(Redirect::to("/dashboard"))
 }
 

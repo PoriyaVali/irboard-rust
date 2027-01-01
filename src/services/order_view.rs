@@ -155,14 +155,14 @@ impl Shown {
 
 /// What an order is for.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub(super) enum Kind {
     Plan,
     TopUp,
     Product,
 }
 
 impl Kind {
-    fn of(extra: Option<&OrderExtra>) -> Self {
+    pub(super) fn of(extra: Option<&OrderExtra>) -> Self {
         match extra {
             Some(extra) if extra.product_id.is_some() => Self::Product,
             Some(extra) if extra.order_type == 9 || extra.period == "deposit" => Self::TopUp,
