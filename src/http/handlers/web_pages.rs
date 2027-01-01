@@ -17,7 +17,7 @@ use crate::services::{
     custom_plan_pricing::{self, Draft},
     custom_plans::{self, Purchase, Wish},
     delivery::{self, Lasts},
-    device, exchange, giftcards, logging, loyalty, platform, protocols,
+    device, exchange, giftcards, logging, loyalty, old_passwords, platform, protocols,
     refusal::Refusal,
     settings, statistics, tickets,
 };
@@ -309,7 +309,7 @@ pub async fn account_change_password(
     user: Authenticated<User>,
     Valid(form): Valid<ChangePasswordInput>,
 ) -> laravel::Result<Redirect> {
-    if !hash::check(&form.old_password, &user.password).await {
+    if !old_passwords::check(&form.old_password, &user.password).await {
         invalid!(old_password => "رمز عبور فعلی اشتباه است.");
     }
     let mut u = User::find_or_fail(user.id).await?;

@@ -1,5 +1,5 @@
 use crate::models::User;
-use crate::services::website_users;
+use crate::services::{old_passwords, website_users};
 use axum::http::HeaderMap;
 use laravel::auth::Auth;
 use laravel::hash::Password;
@@ -58,6 +58,7 @@ pub struct Login {
 }
 
 pub async fn login(auth: Auth<User>, form: Valid<Login>) -> laravel::Result<Redirect> {
+    old_passwords::prepare(&form.email, form.password.as_str()).await?;
     let Some(user) = auth.validate(&form.email, &form.password).await? else {
         invalid!(email => "ایمیل یا رمز عبور اشتباه است");
     };

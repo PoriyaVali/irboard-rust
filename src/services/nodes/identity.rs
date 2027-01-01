@@ -1,13 +1,8 @@
 //! Which node asks, as `UniProxyController::__construct()` in PHP Irboard tells.
 
 use crate::{
-    models::{Node, NodeExtra},
-    services::{
-        access,
-        auth_api::constant_time_eq,
-        protocols::{FullNode, normalize_protocol},
-        settings,
-    },
+    models::NodeExtra,
+    services::{access, auth_api::constant_time_eq, node_numbers, protocols::FullNode, settings},
 };
 
 /// Why a node gets no answer.
@@ -34,12 +29,9 @@ impl Unknown {
 /// The node with this kind and number: the one place where the numbers in the configuration of V2bX are looked up.
 /// A hidden node is found too, its program runs before customers see it.
 pub async fn find(kind: &str, number: u64) -> laravel::Result<Option<FullNode>> {
-    let Some(node) = Node::find(number).await? else {
+    let Some(node) = node_numbers::find(kind, number).await? else {
         return Ok(None);
     };
-    if normalize_protocol(&node.protocol) != normalize_protocol(kind) {
-        return Ok(None);
-    }
     let extra = NodeExtra::first_where(NodeExtra::node_id.eq(node.id)).await?;
     Ok(Some(FullNode { node, extra }))
 }

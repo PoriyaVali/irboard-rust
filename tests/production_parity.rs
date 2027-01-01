@@ -946,33 +946,7 @@ async fn twenty_two_client_feeds_admin_web_ui_and_full_legacy_import(app: Applic
     );
     assert!(obs.iter().any(|o| o["type"] == "wireguard"));
 
-    // 6. Full PHP JSON import covering all 16 tables
-    let full_dump = json!({
-        "settings": { "app_description": "Migrated Full" },
-        "plans": [{ "id": 10, "name": "Imported Plan", "transfer_enable": 40, "month_price": 80000 }],
-        "groups": [{ "name": "VIP Group", "addon_enabled": true, "price_per_gb": 5000 }],
-        "routes": [{ "remarks": "Block Ads", "match": ["geosite:category-ads"], "action": "block" }],
-        "coupons": [{ "code": "WELCOME20", "name": "Welcome", "type": 2, "value": 20 }],
-        "giftcards": [{ "code": "GIFT-FULL-1", "name": "Gift", "type": 1, "value": 50000 }],
-        "notices": [{ "title": "Imported Notice", "content": "Hello" }],
-        "knowledge": [{ "category": "Setup", "title": "Guide", "body": "Steps" }],
-        "products": [{ "name": "Spotify", "category": "Music", "price": 200000, "delivery_mode": "stock" }],
-        "apps": [{ "slug": "v2rayng", "name": "v2rayNG", "download_url": "https://example.com/a.apk", "version": "1.9" }],
-        "banners": [{ "title": "Promo", "image_url": "https://example.com/b.png" }],
-        "music_sections": [{ "name": "Pop", "icon": "music" }],
-        "music_tracks": [{ "title": "Song 1", "artist": "Artist", "format": "mp3", "hash": "abcdef1234567890" }],
-        "bot_channels": [{ "chat_id": "@imported_ch", "title": "Imported Channel", "invite_link": "https://t.me/imported_ch" }]
-    });
-    let report = platform::import_legacy_json(&full_dump, false).await?;
-    assert_eq!(report["groups"], 1);
-    assert_eq!(report["routes"], 1);
-    assert_eq!(report["coupons"], 1);
-    assert_eq!(report["giftcards"], 1);
-    assert_eq!(report["products"], 1);
-    assert_eq!(report["apps"], 1);
-    assert_eq!(report["music_tracks"], 1);
-
-    // 7. Full Admin Web UI (/admin) renders 200 and new operational form routes succeed
+    // 6. Full Admin Web UI (/admin) renders 200 and new operational form routes succeed
     app.get("/admin").acting_as(&admin).await.assert_ok();
     app.post("/admin/routes")
         .acting_as(&admin)

@@ -60,6 +60,7 @@ const movements: [string, string][] = [
     ['giftcard:', 'کارت هدیه'],
     ['renewal:', 'تمدید خودکار'],
     ['reseller:', 'فروش نمایندگی'],
+    ['migration:', 'موجودی از پنل پیشین'],
 ];
 const movement = (entry: { amount: number; reference: string }) =>
     movements.find(([start]) => entry.reference.startsWith(start))?.[1] ??
