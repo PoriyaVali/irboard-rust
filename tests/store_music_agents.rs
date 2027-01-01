@@ -181,17 +181,22 @@ async fn digital_products_appstore_music_ai_agents_and_content(app: Application)
 
     app.post("/api/v1/user/music/download")
         .header("Authorization", &user_jwt)
-        .json(json!({ "track_id": track_id }))
+        .json(json!({ "id": track_id }))
         .await
         .assert_ok();
-    app.post("/api/v1/user/music/download")
+    // The same song again is today's already, as in PHP: it costs nothing.
+    let again = app
+        .post("/api/v1/user/music/download")
         .header("Authorization", &user_jwt)
-        .json(json!({ "track_id": track_id }))
-        .await
-        .assert_status(429);
+        .json(json!({ "id": track_id }))
+        .await;
+    assert_eq!(
+        (&again.json()["data"]["granted"], &again.json()["data"]["left"]),
+        (&json!(true), &json!(0))
+    );
     app.post("/api/v1/user/music/like")
         .header("Authorization", &user_jwt)
-        .json(json!({ "track_id": track_id }))
+        .json(json!({ "id": track_id, "on": true }))
         .await
         .assert_ok();
 

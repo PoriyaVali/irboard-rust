@@ -17,7 +17,7 @@ use crate::services::{
     custom_plan_pricing::{self, Draft},
     custom_plans::{self, Purchase, Wish},
     delivery::{self, Lasts},
-    device, exchange, giftcards, logging, loyalty, old_passwords, platform, protocols,
+    device, exchange, giftcards, logging, loyalty, music, old_passwords, platform, protocols,
     refusal::Refusal,
     settings, statistics, tickets,
 };
@@ -85,7 +85,7 @@ pub async fn store_show(user: Authenticated<User>) -> laravel::Result<Page> {
         }
     }
     let appstore = content::appstore_catalog_json(false).await?;
-    let music = content::music_catalogue_for_user(uid, None).await?;
+    let music: Value = serde_json::from_str(&music::page(uid, "").await?)?;
     Ok(inertia::render(
         "Store",
         props! { admin, balance, products, purchases, appstore, music },
@@ -1435,6 +1435,7 @@ pub async fn admin_music_stream_create(
             format,
             size: 0_i64,
             duration: 0_i32,
+            bitrate: 0_i32,
             cover: None::<String>,
             color: None::<String>,
             lyrics: None::<String>,

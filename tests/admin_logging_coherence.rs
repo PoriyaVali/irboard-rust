@@ -410,6 +410,7 @@ async fn cascade_deletes_and_card_verify_different_tx(app: Application) -> larav
         format: "mp3",
         size: 0_i64,
         duration: 10_i32,
+        bitrate: 0_i32,
         cover: None::<String>,
         color: None::<String>,
         lyrics: None::<String>,

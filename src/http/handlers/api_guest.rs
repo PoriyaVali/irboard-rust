@@ -1,5 +1,5 @@
 use crate::http::middleware::api_compat::parse_php_form_to_json;
-use crate::models::{AccessKey, InviteCode, MusicTrack, User};
+use crate::models::{AccessKey, InviteCode, User};
 use crate::services::{
     auth_api, calendar, commerce,
     delivery::{self, Lasts},
@@ -14,7 +14,6 @@ use laravel::{
     hash,
     model::{create, update},
     prelude::*,
-    storage,
     view::View,
 };
 use serde::Deserialize;
@@ -661,32 +660,6 @@ pub async fn payment_return(
     payments::pages::bank_return(method, place, &Value::Object(input)).await
 }
 
-pub async fn music_stream_redirect(UrlPath(file): UrlPath<String>) -> laravel::Result<Response> {
-    let Some((hash, fmt)) = file.rsplit_once('.') else {
-        return Err(laravel::abort(404));
-    };
-    if hash.len() != 64 || !matches!(fmt, "mp3" | "m4a") {
-        return Err(laravel::abort(404));
-    }
-    let track = MusicTrack::first_where(MusicTrack::hash.eq(hash))
-        .await?
-        .ok_or_else(|| laravel::abort(404))?;
-    if let Some(stream) = track.stream_url.filter(|s| !s.trim().is_empty()) {
-        return Ok(Response::new("")
-            .with_status(302)
-            .with_header("Location", stream)
-            .with_header("Cache-Control", "public, max-age=300"));
-    }
-    let path = format!("music/t/{hash}.{fmt}");
-    let bytes = storage::get(&path)
-        .await
-        .map_err(|_| laravel::abort(404))?
-        .as_ref()
-        .to_vec();
-    let ct = if fmt == "m4a" { "audio/mp4" } else { "audio/mpeg" };
-    Ok(Response::new(bytes).with_header("Content-Type", ct))
-}
-
 /// Serve `/monitor/api/stats` expected by Admin Umi's dashboard `checkQueue()`.
 pub async fn monitor_stats() -> laravel::Result<Json<Value>> {
     let cfg = laravel::config();
@@ -702,38 +675,4 @@ pub async fn monitor_stats() -> laravel::Result<Json<Value>> {
         "queue_driver": cfg.queue.default,
         "redis_ok": redis_ok,
     })))
-}
-
-/// Serve static music covers/section images/audio under `/music/{*path}` safely.
-pub async fn music_static_file(UrlPath(rel): UrlPath<String>) -> laravel::Result<Response> {
-    let rel = rel.trim_start_matches('/');
-    if rel.is_empty() || rel.contains("..") || rel.contains('\\') || rel.contains('\0') {
-        return Err(laravel::abort(404));
-    }
-    let storage_key = format!("music/{rel}");
-    let bytes = if let Ok(data) = storage::get(&storage_key).await {
-        data.as_ref().to_vec()
-    } else {
-        let public_file = std::path::Path::new("public/music").join(rel);
-        tokio::fs::read(&public_file).await.map_err(|_| laravel::abort(404))?
-    };
-    let lower = rel.to_ascii_lowercase();
-    let ct = if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
-        "image/jpeg"
-    } else if lower.ends_with(".png") {
-        "image/png"
-    } else if lower.ends_with(".webp") {
-        "image/webp"
-    } else if lower.ends_with(".gif") {
-        "image/gif"
-    } else if lower.ends_with(".mp3") {
-        "audio/mpeg"
-    } else if lower.ends_with(".m4a") {
-        "audio/mp4"
-    } else {
-        "application/octet-stream"
-    };
-    Ok(Response::new(bytes)
-        .with_header("Content-Type", ct)
-        .with_header("Cache-Control", "public, max-age=3600"))
 }

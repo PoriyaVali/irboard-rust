@@ -49,8 +49,8 @@ interface AppCategory {
 interface MusicTrack {
     id: number;
     title: string;
-    artist: string;
-    album: string;
+    artist: string | null;
+    album: string | null;
     file: string;
     size: number;
     duration: number;
@@ -67,8 +67,7 @@ interface Props {
     };
     music: {
         enabled?: boolean;
-        daily_limit?: number;
-        remaining_downloads?: number;
+        quota?: { limit: number; left: number };
         tracks?: MusicTrack[];
     };
 }
@@ -231,19 +230,19 @@ export default function Store({ balance, products, purchases, appstore, music }:
                     <div className="flex justify-between items-center flex-wrap gap-2 mb-4">
                         <h2 className="!mb-0">کتابخانه موسیقی</h2>
                         <span className="badge">
-                            سهمیه دانلود باقی‌مانده امروز: {number(music.remaining_downloads ?? 0)} /{' '}
-                            {number(music.daily_limit ?? 10)}
+                            سهمیه دانلود باقی‌مانده امروز: {number(music.quota?.left ?? 0)} /{' '}
+                            {number(music.quota?.limit ?? 0)}
                         </span>
                     </div>
                     {playing && (
                         <div className="flash">
                             <div className="mb-2">
-                                در حال پخش: {playing.title} — {playing.artist}
+                                در حال پخش: {playing.title} — {playing.artist || 'ناشناس'}
                             </div>
                             <audio
                                 controls
                                 autoPlay
-                                src={playing.stream_url || `/music/t/${playing.file}`}
+                                src={playing.stream_url || `/music/${playing.file}`}
                                 className="w-full"
                             />
                         </div>
@@ -263,7 +262,7 @@ export default function Store({ balance, products, purchases, appstore, music }:
                                     پخش
                                 </button>
                                 <a
-                                    href={t.stream_url || `/music/t/${t.file}`}
+                                    href={t.stream_url || `/music/${t.file}`}
                                     target="_blank"
                                     rel="noreferrer"
                                     className="quiet px-3 py-2 rounded-[11px]"

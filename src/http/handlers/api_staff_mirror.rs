@@ -274,7 +274,7 @@ pub async fn reseller_logs(
 
 // ── Iran Mirror Relay API (/api/v1/mirror/*) ───────────────────────────────
 
-async fn require_mirror_secret(headers: &HeaderMap) -> laravel::Result<()> {
+pub async fn require_mirror_secret(headers: &HeaderMap) -> laravel::Result<()> {
     let configured = settings::get("mirror_secret")
         .await?
         .filter(|s| !s.trim().is_empty())
@@ -329,11 +329,6 @@ pub async fn mirror_admin_verify(
         return Ok(Json(json!({ "data": { "ok": false, "reason": "account" } })));
     }
     Ok(Json(json!({ "data": { "ok": true } })))
-}
-
-pub async fn mirror_music(headers: HeaderMap) -> laravel::Result<Json<Value>> {
-    require_mirror_secret(&headers).await?;
-    Ok(Json(platform::mirror_music_files().await?))
 }
 
 pub async fn mirror_apps(headers: HeaderMap) -> laravel::Result<Json<Value>> {

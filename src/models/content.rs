@@ -129,8 +129,12 @@ pub struct MusicTrack {
     pub album: String,
     pub hash: String,
     pub format: String,
+    /// In bytes; 0 for a stream nobody has looked at.
     pub size: i64,
+    /// In milliseconds.
     pub duration: i32,
+    /// In kbit/s.
+    pub bitrate: i32,
     pub cover: Option<String>,
     pub color: Option<String>,
     pub lyrics: Option<String>,
@@ -158,6 +162,7 @@ pub struct MusicDownload {
     pub id: u64,
     pub user_id: u64,
     pub track_id: u64,
+    /// The day in Tehran, as 20261231.
     pub day: i64,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,

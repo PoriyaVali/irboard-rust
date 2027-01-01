@@ -1021,13 +1021,15 @@ async fn what_customers_read_and_bought_comes_over(_app: Application) -> laravel
             "v2_music_section": each(json!({}), &[json!({"id": 1, "name": "تازه", "icon": "star", "show": 1,
                 "sort": 0, "image": "c/1.jpg"})]),
             "v2_music_track": each(json!({"show": 1}), &[json!({"id": 1, "title": "ترانه", "artist": "خواننده",
-                "hash": song, "format": "mp3", "size": 5_000_000, "duration": 215_000, "plays": 50, "downloads": 7,
-                "lyrics": "[00:01]لا"}), json!({"id": 2, "title": "Song", "hash": other, "format": "mp3"})]),
+                "hash": song, "format": "mp3", "size": 5_000_000, "duration": 215_000, "bitrate": 186, "plays": 50,
+                "downloads": 7, "lyrics": "[00:01]لا"}), json!({"id": 2, "title": "Song", "hash": other, "format": "mp3"})]),
             "v2_music_section_track": [{"section_id": 1, "track_id": 2, "sort": 0}, {"section_id": 1, "track_id": 1,
                 "sort": 1}, {"section_id": 9, "track_id": 1, "sort": 0}],
             "v2_music_like": [{"user_id": 3, "track_id": 1, "created_at": 1}, {"user_id": 999, "track_id": 1,
                 "created_at": 1}],
             "v2_music_download": [{"id": 1, "user_id": 3, "track_id": 1, "day": 20_261_231, "created_at": 1}],
+            "v2_music_day": [{"track_id": 1, "day": 20_261_231, "plays": 4, "downloads": 1},
+                {"track_id": 77, "day": 20_261_231, "plays": 9, "downloads": 9}],
             "v2_agent_source": each(json!({}), &[json!({"id": 1, "kind": "music", "name": "سایت",
                 "address": "https://music.example.org", "enabled": 1, "auto": 0, "every": 360, "per_day": 10,
                 "options": "{\"section\":1}"})]),
@@ -1159,13 +1161,17 @@ async fn what_customers_read_and_bought_comes_over(_app: Application) -> laravel
     assert_eq!(
         rows(
             "music_tracks",
-            "id, title, artist, hash, size, duration, stream_url, play_count, like_count, download_count"
+            "id, title, artist, hash, size, duration, bitrate, stream_url, play_count, like_count, download_count"
         )
         .await?,
         json!([
-            [1, "ترانه", "خواننده", song, 5_000_000, 215_000, null, 50, 1, 7],
-            [2, "Song", "", other, 0, 0, "https://cdn.example.org/2.mp3", 0, 0, 0],
+            [1, "ترانه", "خواننده", song, 5_000_000, 215_000, 186, null, 50, 1, 7],
+            [2, "Song", "", other, 0, 0, 0, "https://cdn.example.org/2.mp3", 0, 0, 0],
         ])
+    );
+    assert_eq!(
+        rows("music_days", "track_id, day, plays, downloads").await?,
+        json!([[1, 20_261_231, 4, 1]])
     );
     assert_eq!(
         rows("music_sections", "id, name, icon, image").await?,

@@ -2559,25 +2559,6 @@ pub async fn mirror_export_page(cursor: u64, size: usize) -> laravel::Result<Val
     }))
 }
 
-pub async fn mirror_music_files() -> laravel::Result<Value> {
-    let rev = settings::get_or("music_rev", "1").await?;
-    let tracks = MusicTrack::query().filter(MusicTrack::show.eq(true)).get().await?;
-    let files: Vec<Value> = tracks
-        .into_iter()
-        .filter(|t| t.stream_url.as_deref().is_none_or(str::is_empty))
-        .map(|t| {
-            json!({
-                "hash": t.hash,
-                "format": t.format,
-                "file": format!("{}.{}", t.hash, t.format),
-                "size": t.size,
-                "cover": t.cover,
-            })
-        })
-        .collect();
-    Ok(json!({ "rev": rev, "files": files }))
-}
-
 pub async fn mirror_app_files() -> laravel::Result<Value> {
     let apps = AppCatalogItem::query()
         .filter(AppCatalogItem::show.eq(true) & AppCatalogItem::external.eq(false))

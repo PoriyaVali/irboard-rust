@@ -1,8 +1,8 @@
 use crate::models::{
-    AgentItem, AgentSource, AppBanner, AppCatalogItem, MusicDownload, MusicLike, MusicSection, MusicSectionTrack,
-    MusicTrack, MusicUpload, Product, ProductDelivery, ProductItem, Subscription,
+    AgentItem, AgentSource, AppBanner, AppCatalogItem, MusicDownload, MusicLike, MusicSectionTrack, MusicTrack,
+    MusicUpload, Product, ProductDelivery, ProductItem,
 };
-use crate::services::{access, settings};
+use crate::services::settings;
 use laravel::{
     crypt, db,
     http::client,
@@ -431,153 +431,6 @@ pub async fn bump_music_rev() -> laravel::Result<String> {
     Ok(rev)
 }
 
-pub async fn music_catalogue_for_user(user_id: u64, client_rev: Option<&str>) -> laravel::Result<Value> {
-    let cfg = music_settings().await?;
-    let rev = cfg["rev"].as_str().unwrap_or("1").to_owned();
-    let now = laravel::now().timestamp().as_second();
-    let tehran_day = (now + 12600) - (now + 12600) % 86400;
-    let downloads_today = MusicDownload::query()
-        .filter(MusicDownload::user_id.eq(user_id) & MusicDownload::day.eq(tehran_day))
-        .get()
-        .await?
-        .len() as i64;
-    let liked_ids: Vec<u64> = MusicLike::query()
-        .filter(MusicLike::user_id.eq(user_id))
-        .get()
-        .await?
-        .into_iter()
-        .map(|l| l.track_id)
-        .collect();
-    let limit = cfg["daily_limit"].as_i64().unwrap_or(10);
-
-    if client_rev == Some(rev.as_str()) {
-        return Ok(json!({
-            "unchanged": true,
-            "rev": rev,
-            "enabled": cfg["enabled"],
-            "daily_limit": limit,
-            "remaining_downloads": (limit - downloads_today).max(0),
-            "liked": liked_ids,
-            "hosts": cfg["hosts"],
-        }));
-    }
-
-    let tracks = MusicTrack::query()
-        .filter(MusicTrack::show.eq(true))
-        .order_by(MusicTrack::id.desc())
-        .get()
-        .await?;
-    let shown_ids: BTreeSet<u64> = tracks.iter().map(|t| t.id).collect();
-    let links = MusicSectionTrack::query()
-        .order_by(MusicSectionTrack::sort.asc())
-        .order_by(MusicSectionTrack::track_id.asc())
-        .get()
-        .await?;
-    let mut section_tracks: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
-    for link in links {
-        if shown_ids.contains(&link.track_id) {
-            section_tracks.entry(link.section_id).or_default().push(link.track_id);
-        }
-    }
-    let sections = MusicSection::query()
-        .filter(MusicSection::show.eq(true))
-        .order_by(MusicSection::sort.asc())
-        .order_by(MusicSection::id.asc())
-        .get()
-        .await?;
-    let section_rows: Vec<Value> = sections
-        .into_iter()
-        .filter_map(|s| {
-            let list = section_tracks.remove(&s.id)?;
-            Some(json!({
-                "id": s.id,
-                "name": s.name,
-                "icon": s.icon,
-                "image": s.image,
-                "color": s.color,
-                "tracks": list,
-            }))
-        })
-        .collect();
-    let track_rows: Vec<Value> = tracks
-        .into_iter()
-        .map(|t| {
-            let mut row = json!({
-                "id": t.id,
-                "title": t.title,
-                "artist": t.artist,
-                "album": t.album,
-                "file": format!("{}.{}", t.hash, t.format),
-                "size": t.size,
-                "duration": t.duration,
-                "cover": t.cover,
-                "color": t.color,
-                "lyrics": t.lyrics.as_deref().is_some_and(|l| !l.trim().is_empty()),
-                "added": t.created_at.as_second(),
-            });
-            if let Some(stream) = t.stream_url.filter(|s| !s.is_empty()) {
-                row["stream_url"] = json!(stream);
-            }
-            row
-        })
-        .collect();
-
-    Ok(json!({
-        "unchanged": false,
-        "rev": rev,
-        "enabled": cfg["enabled"],
-        "daily_limit": limit,
-        "remaining_downloads": (limit - downloads_today).max(0),
-        "liked": liked_ids,
-        "hosts": cfg["hosts"],
-        "sections": section_rows,
-        "tracks": track_rows,
-    }))
-}
-
-pub async fn record_music_download(user_id: u64, track_id: u64) -> laravel::Result<Value> {
-    let cfg = music_settings().await?;
-    if !cfg["enabled"].as_bool().unwrap_or(true) {
-        return Err(laravel::abort_with(403, "بخش موزیک غیرفعال است."));
-    }
-    let limit = cfg["daily_limit"].as_i64().unwrap_or(10);
-    if limit <= 0 {
-        return Err(laravel::abort_with(403, "دانلود موزیک غیرفعال است."));
-    }
-    if cfg["active_only"].as_bool().unwrap_or(false) {
-        let active = Subscription::first_where(Subscription::user_id.eq(user_id))
-            .await?
-            .is_some_and(|s| access::active(&s));
-        if !active {
-            return Err(laravel::abort_with(403, "برای دانلود باید اشتراک فعال داشته باشید."));
-        }
-    }
-    let now = laravel::now().timestamp().as_second();
-    let tehran_day = (now + 12600) - (now + 12600) % 86400;
-    let count = MusicDownload::query()
-        .filter(MusicDownload::user_id.eq(user_id) & MusicDownload::day.eq(tehran_day))
-        .get()
-        .await?
-        .len() as i64;
-    if count >= limit {
-        return Err(laravel::abort_with(429, "سقف دانلود روزانه شما تکمیل شده است."));
-    }
-    let mut track = MusicTrack::find_or_fail(track_id).await?;
-    create!(MusicDownload {
-        user_id,
-        track_id,
-        day: tehran_day,
-    })
-    .await?;
-    let dc = track.download_count + 1;
-    update!(track { download_count: dc }).await?;
-    Ok(json!({
-        "allowed": true,
-        "remaining": (limit - count - 1).max(0),
-        "url": track.stream_url.unwrap_or_else(|| format!("/music/t/{}.{}", track.hash, track.format)),
-    }))
-}
-
 pub async fn begin_music_upload(
     user_id: u64,
     filename: &str,
@@ -672,7 +525,8 @@ pub async fn finish_music_upload(
             hash: &hash_hex,
             format: &up.format,
             size: bytes.len() as i64,
-            duration: parsed_tags.duration,
+            duration: parsed_tags.duration.saturating_mul(1000),
+            bitrate: 0_i32,
             cover: None::<String>,
             color: None::<String>,
             lyrics: parsed_tags.lyrics.as_deref(),
@@ -1043,6 +897,7 @@ pub async fn publish_agent_item(item_id: u64, overrides: Option<&Value>) -> lara
                 format,
                 size: 0_i64,
                 duration: 0_i32,
+                bitrate: 0_i32,
                 cover: None::<String>,
                 color: None::<String>,
                 lyrics: None::<String>,

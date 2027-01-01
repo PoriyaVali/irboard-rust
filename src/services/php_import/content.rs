@@ -12,7 +12,7 @@ use crate::{
     },
     services::settings,
 };
-use laravel::model::row;
+use laravel::{db, model::row};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -179,6 +179,7 @@ pub async fn bring_music(dump: &Dump, known: &Known, report: &mut Report) -> lar
     const PLACES: &str = "v2_music_section_track";
     const DOWNLOADS: &str = "v2_music_download";
     const LIKES: &str = "v2_music_like";
+    const DAYS: &str = "v2_music_day";
     let streams = dump.head("streams");
     let mut likes: HashMap<u64, i64> = HashMap::new();
     for like in dump.rows(LIKES)? {
@@ -213,6 +214,7 @@ pub async fn bring_music(dump: &Dump, known: &Known, report: &mut Report) -> lar
             format: track.text("format"),
             size: track.int("size"),
             duration: track.small("duration"),
+            bitrate: track.small("bitrate"),
             cover: track.maybe_text("cover"),
             color: track.maybe_text("color"),
             lyrics: track.maybe_text("lyrics"),
@@ -262,7 +264,40 @@ pub async fn bring_music(dump: &Dump, known: &Known, report: &mut Report) -> lar
             updated_at: like.stamp("created_at"),
         }))
     });
+    let mut rows = dump.rows(DAYS)?;
+    while let Some(batch) = rows.batch()? {
+        let mut days = Vec::with_capacity(batch.len());
+        for row in &batch {
+            let song = row.id("track_id");
+            if !tracks.contains(&song) {
+                report.left(DAYS, NO_TRACK, song);
+                continue;
+            }
+            days.push(SongDay {
+                song,
+                day: row.int("day"),
+                plays: row.int("plays"),
+                downloads: row.int("downloads"),
+            });
+        }
+        report.came(DAYS, days.len());
+        if !days.is_empty() {
+            db::query!(
+                "INSERT INTO music_days (track_id, day, plays, downloads) VALUES {...days(song, day, plays, downloads)}"
+            )
+            .insert()
+            .await?;
+        }
+    }
     Ok(())
+}
+
+/// How often a song was played and downloaded in a day.
+struct SongDay {
+    song: u64,
+    day: i64,
+    plays: i64,
+    downloads: i64,
 }
 
 const NO_TRACK: &str = "آهنگ، بخش یا حسابش حذف شده است";
