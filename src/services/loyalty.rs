@@ -5,7 +5,7 @@
 
 use crate::models::{CardPayment, Coupon, LoyaltyLog, Order, OrderExtra, Subscription, User, UserProfile};
 use crate::services::{
-    auth_api, commerce, commissions, delivery, payments::money, platform, protocols::BYTES_PER_GB, settings,
+    auth_api, commerce, commissions, delivery, payments::money, protocols::BYTES_PER_GB, settings, telegram,
 };
 use laravel::{
     db,
@@ -266,13 +266,7 @@ pub(super) async fn notify(profile: &UserProfile, mut lines: Vec<String>) -> lar
     );
     let text = lines.join("\n");
     db::after_commit(move || async move {
-        let sent = laravel::task::background(async move {
-            if let Err(error) = platform::send_telegram_text(chat, &text).await {
-                tracing::warn!(%error, "A loyalty notice was not sent");
-            }
-            Ok(())
-        });
-        if let Err(error) = sent {
+        if let Err(error) = telegram::tell(chat, &text).await {
             tracing::warn!(%error, "A loyalty notice was not sent");
         }
         Ok(())

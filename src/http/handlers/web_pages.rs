@@ -11,7 +11,7 @@ use crate::services::payments::{
     recovery::{self, Recovery},
 };
 use crate::services::{
-    auth_api, billing,
+    articles, auth_api, billing,
     calendar::{self, DAY},
     commerce, commissions, content,
     custom_plan_pricing::{self, Draft},
@@ -19,7 +19,7 @@ use crate::services::{
     delivery::{self, Lasts},
     device, exchange, giftcards, logging, loyalty, music, platform, protocols,
     refusal::Refusal,
-    settings, statistics,
+    settings, statistics, tickets,
 };
 use axum::extract::Query as UrlQuery;
 use axum::http::header;
@@ -264,24 +264,13 @@ pub async fn account_show(user: Authenticated<User>) -> laravel::Result<Page> {
         .order_by(ReservedPlan::id.desc())
         .get()
         .await?;
-    let notices = Notice::query()
-        .filter(Notice::show.eq(true))
-        .order_by(Notice::id.desc())
-        .limit(20)
-        .get()
+    let (notices, _) = articles::notices(&user, 1, 20).await?;
+    let reader = articles::Reader::of(uid).await?;
+    let articles: Vec<Value> = articles::shown("", "")
         .await?
-        .into_iter()
-        .filter(|n| {
-            n.target_email
-                .as_deref()
-                .is_none_or(|e| e.trim().is_empty() || e.eq_ignore_ascii_case(&user.email))
-        })
-        .collect::<Vec<_>>();
-    let articles = KnowledgeArticle::query()
-        .filter(KnowledgeArticle::show.eq(true))
-        .order_by(KnowledgeArticle::sort.asc())
-        .get()
-        .await?;
+        .iter()
+        .map(|article| reader.article(article))
+        .collect();
     let telegram_username = settings::get_or("telegram_bot_username", "").await?;
     Ok(inertia::render(
         "Account",
@@ -3211,14 +3200,7 @@ pub async fn admin_ticket_reply(
     Valid(form): Valid<AdminTicketReplyInput>,
 ) -> laravel::Result<Redirect> {
     require_web_admin(user.id).await?;
-    let ticket = Ticket::find_or_fail(id).await?;
-    create!(TicketMessage {
-        user_id: user.id,
-        ticket_id: ticket.id,
-        message: form.message.trim(),
-    })
-    .await?;
-    let _ = platform::notify_user_ticket_reply(&ticket, form.message.trim()).await;
+    tickets::answer(id, user.id, &form.message).await?;
     flash(&session, format!("پاسخ تیکت #{id} ارسال شد."));
     Ok(admin_redirect("content").await)
 }
@@ -3229,8 +3211,7 @@ pub async fn admin_ticket_close(
     Params(id): Params<u64>,
 ) -> laravel::Result<Redirect> {
     require_web_admin(user.id).await?;
-    let mut ticket = Ticket::find_or_fail(id).await?;
-    update!(ticket { closed: true }).await?;
+    tickets::close(Ticket::find_or_fail(id).await?.id).await?;
     flash(&session, format!("تیکت #{id} بسته شد."));
     Ok(admin_redirect("content").await)
 }

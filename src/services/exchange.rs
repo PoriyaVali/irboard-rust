@@ -13,7 +13,7 @@
 
 use super::{
     payments::{latin_digits, money},
-    platform, settings,
+    settings, telegram,
 };
 use crate::models::{Plan, PlanExtra};
 use laravel::{http::client, model::update, time::ToSpan};
@@ -497,7 +497,7 @@ pub async fn watch() -> laravel::Result<usize> {
             continue;
         };
         tracing::warn!(target: "irboard::exchange", text, "exchange:watch");
-        platform::notify_admins_telegram_by_switch(&text).await?;
+        telegram::tell_admins_by_switch(&text).await?;
         sent += 1;
     }
     settings::set(WATCH_STATE, serde_json::to_string(&state).unwrap_or_default()).await?;
@@ -506,10 +506,8 @@ pub async fn watch() -> laravel::Result<usize> {
 
 /// One message that says the alarm works.
 pub async fn test_alarm() -> laravel::Result<usize> {
-    platform::notify_admins_telegram_by_switch(
-        "🔔 آزمایش هشدار نرخ دلار\nاگر این پیام رسیده، هشدار تلگرامی نرخ دلار کار می‌کند.",
-    )
-    .await
+    telegram::tell_admins_by_switch("🔔 آزمایش هشدار نرخ دلار\nاگر این پیام رسیده، هشدار تلگرامی نرخ دلار کار می‌کند.")
+        .await
 }
 
 #[cfg(test)]

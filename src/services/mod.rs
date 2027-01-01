@@ -1,5 +1,6 @@
 pub mod access;
 pub mod accounts;
+pub mod articles;
 pub mod auth_api;
 pub mod billing;
 pub mod calendar;
@@ -36,6 +37,8 @@ pub mod settings;
 pub mod smtp;
 pub mod statistics;
 pub mod subscription_links;
+pub mod telegram;
 pub mod themes;
+pub mod tickets;
 pub mod user_removal;
 pub mod website_users;

@@ -7,7 +7,7 @@
 
 use super::{is_zibal, money, proxy, zibal};
 use crate::models::{CardPayment, Order, OrderExtra, Payment, PaymentTrack, Posting, User};
-use crate::services::{commerce, platform};
+use crate::services::{commerce, telegram};
 use laravel::{
     cache::LockTimeout,
     db,
@@ -452,7 +452,7 @@ async fn alert_once(
         extra.trade_no,
         money(order.amount),
     );
-    let _ = platform::notify_admins_telegram(&text).await;
+    let _ = telegram::tell_admins(&text).await;
     Ok(())
 }
 

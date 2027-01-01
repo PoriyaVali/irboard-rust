@@ -6,7 +6,14 @@ interface Message {
     user_id: number;
     message: string;
 }
-export default function Thread({ ticket, messages, viewer }: { ticket: Ticket; messages: Message[]; viewer: number }) {
+interface ThreadProps {
+    ticket: Ticket;
+    messages: Message[];
+    viewer: number;
+    /** Support has answered, or the viewer is support. */
+    may_write: boolean;
+}
+export default function Thread({ ticket, messages, viewer, may_write }: ThreadProps) {
     const path = '/tickets/' + ticket.id;
     return (
         <Panel title={ticket.subject}>
@@ -41,7 +48,8 @@ export default function Thread({ ticket, messages, viewer }: { ticket: Ticket; m
                         <div dir="auto">{m.message}</div>
                     </article>
                 ))}
-                {!ticket.closed && (
+                {!may_write && !ticket.closed && <p>پیام شما رسیده است؛ پس از پاسخ پشتیبانی می‌توانید ادامه دهید.</p>}
+                {may_write && (
                     <Form action={path + '/reply'} method="post" resetOnSuccess>
                         {({ processing, errors }) => (
                             <>
@@ -49,9 +57,7 @@ export default function Thread({ ticket, messages, viewer }: { ticket: Ticket; m
                                     پاسخ
                                     <textarea name="message" rows={3} required maxLength={4000} />
                                 </label>
-                                {errors.message && (
-                                    <small role="alert">پیام ارسال نشد. وضعیت درخواست را بررسی کنید.</small>
-                                )}
+                                {errors.message && <small role="alert">{errors.message}</small>}
                                 <button disabled={processing}>ارسال پاسخ</button>
                             </>
                         )}

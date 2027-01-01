@@ -1,24 +1,13 @@
 use crate::http::handlers::admin_users::letter;
-use crate::models::{Administrator, Notice, Plan, ResellerLog, Subscription, Ticket, TicketMessage, User, UserProfile};
+use crate::models::{Administrator, Plan, ResellerLog, Subscription, User, UserProfile};
 use crate::services::{accounts::Search, auth_api, filters::Filter, platform, protocols, settings};
 use axum::{extract::Query as UrlQuery, http::HeaderMap};
-use laravel::{
-    model::{create, update},
-    prelude::*,
-};
+use laravel::{model::update, prelude::*};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 fn q_auth(q: &BTreeMap<String, String>) -> Option<&str> {
     q.get("auth_data").map(String::as_str)
-}
-
-async fn owned_user_ids(staff_id: u64) -> laravel::Result<BTreeSet<u64>> {
-    let profiles = UserProfile::query()
-        .filter(UserProfile::invite_user_id.eq(Some(staff_id as i64)))
-        .get()
-        .await?;
-    Ok(profiles.into_iter().map(|p| p.user_id).collect())
 }
 
 /// Strictly enforce reseller/staff ownership and prevent targeting admins or other staff members.
@@ -36,81 +25,6 @@ async fn ensure_staff_owns_user(staff: &auth_api::ApiUser, target_uid: u64) -> l
 
 // ── Staff & Reseller API (/api/v1/staff/*) ─────────────────────────────────
 
-pub async fn staff_ticket_fetch(
-    headers: HeaderMap,
-    UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
-) -> laravel::Result<Json<Value>> {
-    let staff = auth_api::require_staff(&headers, q_auth(&q)).await?;
-    let owned = if staff.is_admin {
-        None
-    } else {
-        Some(owned_user_ids(staff.user.id).await?)
-    };
-    if let Some(id) = q.get("id").and_then(|s| s.parse::<u64>().ok()) {
-        let t = Ticket::find_or_fail(id).await?;
-        if let Some(ref ids) = owned
-            && !ids.contains(&t.user_id)
-        {
-            return Err(laravel::abort_with(403, "دسترسی به این تیکت مجاز نیست."));
-        }
-        let msgs = TicketMessage::query()
-            .filter(TicketMessage::ticket_id.eq(id))
-            .order_by(TicketMessage::id.asc())
-            .get()
-            .await?;
-        return Ok(Json(json!({ "data": { "ticket": t, "message": msgs } })));
-    }
-    let all = Ticket::query().order_by(Ticket::id.desc()).get().await?;
-    let list: Vec<Ticket> = match owned {
-        None => all,
-        Some(ids) => all.into_iter().filter(|t| ids.contains(&t.user_id)).collect(),
-    };
-    Ok(Json(json!({ "data": list })))
-}
-
-pub async fn staff_ticket_reply(
-    headers: HeaderMap,
-    axum::Json(body): axum::Json<Value>,
-) -> laravel::Result<Json<Value>> {
-    let staff = auth_api::require_staff(&headers, body.get("auth_data").and_then(Value::as_str)).await?;
-    let id = body.get("id").and_then(Value::as_u64).unwrap_or(0);
-    let msg = body
-        .get("message")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| laravel::abort_with(422, "پیام الزامی است."))?;
-    let ticket = Ticket::find_or_fail(id).await?;
-    if !staff.is_admin {
-        let _ = ensure_staff_owns_user(&staff, ticket.user_id).await?;
-    }
-    if ticket.closed {
-        return Err(laravel::abort_with(422, "تیکت بسته شده است."));
-    }
-    create!(TicketMessage {
-        ticket_id: ticket.id,
-        user_id: staff.user.id,
-        message: msg,
-    })
-    .await?;
-    let _ = platform::notify_user_ticket_reply(&ticket, msg).await;
-    Ok(Json(json!({ "data": true })))
-}
-
-pub async fn staff_ticket_close(
-    headers: HeaderMap,
-    axum::Json(body): axum::Json<Value>,
-) -> laravel::Result<Json<Value>> {
-    let staff = auth_api::require_staff(&headers, body.get("auth_data").and_then(Value::as_str)).await?;
-    let id = body.get("id").and_then(Value::as_u64).unwrap_or(0);
-    let mut ticket = Ticket::find_or_fail(id).await?;
-    if !staff.is_admin {
-        let _ = ensure_staff_owns_user(&staff, ticket.user_id).await?;
-    }
-    update!(ticket { closed: true }).await?;
-    Ok(Json(json!({ "data": true })))
-}
-
 pub async fn staff_plan_fetch(
     headers: HeaderMap,
     UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
@@ -118,15 +32,6 @@ pub async fn staff_plan_fetch(
     let _staff = auth_api::require_staff(&headers, q_auth(&q)).await?;
     let plans = Plan::query().filter(Plan::enabled.eq(true)).get().await?;
     Ok(Json(json!({ "data": plans })))
-}
-
-pub async fn staff_notice_fetch(
-    headers: HeaderMap,
-    UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
-) -> laravel::Result<Json<Value>> {
-    let _staff = auth_api::require_staff(&headers, q_auth(&q)).await?;
-    let notices = Notice::query().order_by(Notice::id.desc()).get().await?;
-    Ok(Json(json!({ "data": notices })))
 }
 
 pub async fn staff_user_info(
