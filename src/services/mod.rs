@@ -18,6 +18,7 @@ pub mod loyalty_history;
 pub mod mail_templates;
 pub mod media_meta;
 pub mod node_crypto;
+pub mod nodes;
 pub mod order_view;
 pub mod payments;
 pub mod plan_credit;

@@ -1,8 +1,9 @@
 use crate::models::{
-    AccessKey, Node, NodeAliveUser, NodeExtra, PlanExtra, ServerGroup, ServerRoute, StatServer, StatUserDevice,
-    Subscription, TrafficLog, TrafficReport, TunnelMap, UserGroup, UserGroupUsage, UserProfile,
+    AccessKey, Node, NodeExtra, PlanExtra, ServerGroup, ServerRoute, StatServer, Subscription, TrafficLog,
+    TrafficReport, TunnelMap, UserGroup, UserGroupUsage, UserProfile,
 };
-use crate::services::{access, node_crypto, profiles, settings};
+pub use crate::services::nodes::devices::{of_user as user_alive_ips, record as record_node_alive};
+use crate::services::{access, calendar, node_crypto, nodes, profiles, settings};
 use base64::prelude::{BASE64_STANDARD, BASE64_URL_SAFE_NO_PAD, Engine as _};
 use laravel::{
     db,
@@ -864,19 +865,14 @@ pub async fn legacy_config(full: &FullNode, api_port: u16) -> laravel::Result<Va
     }))
 }
 
-async fn node_interval(key: &str, minimum: i64) -> laravel::Result<i64> {
-    let seconds = settings::get_i64(key, 60).await?;
-    Ok(if seconds <= 0 { 60 } else { seconds.max(minimum) })
-}
-
 pub async fn build_uniproxy_config(full: &FullNode) -> laravel::Result<Value> {
     let proto = normalize_protocol(&full.node.protocol);
     if proto == "v2node" {
         return build_v2node_config(full).await;
     }
 
-    let pull = node_interval("server_pull_interval", 5).await?;
-    let push = node_interval("server_push_interval", 10).await?;
+    let pull = nodes::pull_interval().await?;
+    let push = nodes::push_interval().await?;
     let min_report = settings::get_i64("server_node_report_min_traffic", 0).await?;
     let min_online = settings::get_i64("server_device_online_min_traffic", 0).await?;
     let server_port = full.effective_server_port();
@@ -1072,8 +1068,8 @@ pub async fn build_uniproxy_config(full: &FullNode) -> laravel::Result<Value> {
 
 /// Configuration requested by V2 nodes.
 pub async fn build_v2node_config(full: &FullNode) -> laravel::Result<Value> {
-    let pull = node_interval("server_pull_interval", 5).await?;
-    let push = node_interval("server_push_interval", 10).await?;
+    let pull = nodes::pull_interval().await?;
+    let push = nodes::push_interval().await?;
     let min_report = settings::get_i64("server_node_report_min_traffic", 0).await?;
     let min_online = settings::get_i64("server_device_online_min_traffic", 0).await?;
     let ps = full.protocol_settings();
@@ -1275,7 +1271,7 @@ pub async fn record_node_push(
     data: &BTreeMap<u64, [i64; 2]>,
 ) -> laravel::Result<()> {
     let now = laravel::now().timestamp().as_second();
-    let day = now - now % 86400;
+    let day = calendar::day_start(now);
     let node_id = full.node.id;
     let rate = full.rate();
     let max_bytes = i64::MAX / (rate.ceil() as i64).max(1);
@@ -1544,140 +1540,6 @@ pub async fn record_node_status(
         }
     }
     Ok(())
-}
-
-pub async fn record_node_alive(node_id: u64, data: &BTreeMap<u64, Vec<String>>) -> laravel::Result<()> {
-    let now = laravel::now().timestamp().as_second();
-    let day = now - now % 86400;
-    // Nodes can still report devices for accounts deleted since their last pull.
-    use crate::models::User;
-    let mut existing = BTreeSet::new();
-    let ids: Vec<_> = data
-        .keys()
-        .copied()
-        .filter(|&id| id > 0 && id <= i64::MAX as u64)
-        .collect();
-    for batch in ids.chunks(500) {
-        let users = User::query().filter(User::id.is_in(batch.to_vec())).get().await?;
-        existing.extend(users.into_iter().map(|user| user.id));
-    }
-    for (&uid, ips) in data {
-        if !existing.contains(&uid) {
-            continue;
-        }
-        let clean: Vec<String> = ips
-            .iter()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty() && s.len() <= 64)
-            .take(64)
-            .collect();
-        let count = clean.len() as i32;
-        let ips_json = serde_json::to_string(&clean).unwrap_or_else(|_| "[]".into());
-        if let Some(mut row) = NodeAliveUser::query()
-            .filter(NodeAliveUser::node_id.eq(node_id) & NodeAliveUser::user_id.eq(uid))
-            .first()
-            .await?
-        {
-            update!(row {
-                ips_json: &ips_json,
-                alive_count: count,
-                updated_at_ts: now,
-            })
-            .await?;
-        } else {
-            create!(NodeAliveUser {
-                node_id,
-                user_id: uid,
-                ips_json: &ips_json,
-                alive_count: count,
-                updated_at_ts: now,
-            })
-            .await?;
-        }
-
-        if let Some(mut stat) = StatUserDevice::query()
-            .filter(StatUserDevice::user_id.eq(uid) & StatUserDevice::day.eq(day))
-            .first()
-            .await?
-        {
-            let peak = stat.peak.max(count);
-            let samples = stat.samples + 1;
-            let total = stat.total_count + i64::from(count);
-            update!(stat {
-                peak: peak,
-                samples: samples,
-                total_count: total,
-            })
-            .await?;
-        } else {
-            create!(StatUserDevice {
-                user_id: uid,
-                day,
-                peak: count,
-                samples: 1_i32,
-                total_count: i64::from(count),
-            })
-            .await?;
-        }
-    }
-    Ok(())
-}
-
-pub async fn alive_list() -> laravel::Result<BTreeMap<String, i32>> {
-    let push_interval = node_interval("server_push_interval", 10).await?;
-    let window = push_interval.saturating_add(40).max(100);
-    let cutoff = laravel::now()
-        .timestamp()
-        .as_second()
-        .saturating_sub(window)
-        .saturating_sub(1);
-    let rows = NodeAliveUser::query()
-        .filter(NodeAliveUser::updated_at_ts.gt(cutoff))
-        .get()
-        .await?;
-    let unique_mode = settings::get_i64("device_limit_mode", 0).await? == 1;
-    let mut by_user_ips: BTreeMap<u64, BTreeSet<String>> = BTreeMap::new();
-    let mut by_user_sum: BTreeMap<u64, i32> = BTreeMap::new();
-    for r in rows {
-        let ips: Vec<String> = serde_json::from_str(&r.ips_json).unwrap_or_default();
-        if unique_mode {
-            let entry = by_user_ips.entry(r.user_id).or_default();
-            for raw_ip in ips {
-                let ip = raw_ip.split('_').next().unwrap_or(&raw_ip).trim();
-                if !ip.is_empty() {
-                    entry.insert(ip.to_owned());
-                }
-            }
-        } else {
-            *by_user_sum.entry(r.user_id).or_insert(0) += r.alive_count;
-        }
-    }
-    let mut out = BTreeMap::new();
-    if unique_mode {
-        for (uid, set) in by_user_ips {
-            out.insert(uid.to_string(), set.len() as i32);
-        }
-    } else {
-        for (uid, sum) in by_user_sum {
-            out.insert(uid.to_string(), sum);
-        }
-    }
-    Ok(out)
-}
-
-pub async fn user_alive_ips(user_id: u64) -> laravel::Result<(i32, Vec<String>)> {
-    let cutoff = laravel::now().timestamp().as_second() - 300;
-    let rows = NodeAliveUser::query()
-        .filter(NodeAliveUser::user_id.eq(user_id) & NodeAliveUser::updated_at_ts.gt(cutoff))
-        .get()
-        .await?;
-    let mut set = BTreeSet::new();
-    for r in rows {
-        let ips: Vec<String> = serde_json::from_str(&r.ips_json).unwrap_or_default();
-        set.extend(ips);
-    }
-    let list: Vec<String> = set.into_iter().collect();
-    Ok((list.len() as i32, list))
 }
 
 fn jalali_date(ts: i64) -> String {

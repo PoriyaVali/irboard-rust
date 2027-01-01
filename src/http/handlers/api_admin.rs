@@ -10,7 +10,7 @@ use crate::services::payments::{
     recovery::{self, Recovery},
 };
 use crate::services::{
-    access, auth_api, billing, commerce, content,
+    access, auth_api, billing, calendar, commerce, content,
     custom_plan_pricing::{self, Draft},
     delivery::{self, Lasts},
     device, exchange, logging, loyalty, media_meta, plan_credit, platform, protocols, settings,
@@ -2082,7 +2082,7 @@ pub async fn group_pricing_fetch(
     let usages = UserGroupUsage::query().get().await?;
     let extras = NodeExtra::query().filter(NodeExtra::show.eq(true)).get().await?;
     let now = laravel::now().timestamp().as_second();
-    let now_day = (now - now % 86400) - 30 * 86400;
+    let now_day = calendar::today() - 30 * 86400;
     let rows: Vec<Value> = groups
         .into_iter()
         .map(|g| {
@@ -4734,9 +4734,9 @@ pub async fn stat_server_today(
     UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
 ) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
-    let now = laravel::now().timestamp().as_second();
-    let today = now - now % 86400;
-    Ok(Json(json!({ "data": platform::stat_server_rank(today).await? })))
+    Ok(Json(
+        json!({ "data": platform::stat_server_rank(calendar::today()).await? }),
+    ))
 }
 
 pub async fn server_traffic_top15(
@@ -4749,8 +4749,7 @@ pub async fn server_traffic_top15(
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(1)
         .clamp(1, 90);
-    let now = laravel::now().timestamp().as_second();
-    let since = (now - now % 86400) - (days - 1) * 86400;
+    let since = calendar::today() - (days - 1) * 86400;
     Ok(Json(json!({ "data": platform::stat_server_rank_since(since).await? })))
 }
 
@@ -4759,8 +4758,7 @@ pub async fn stat_server_last(
     UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
 ) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
-    let now = laravel::now().timestamp().as_second();
-    let yesterday = (now - now % 86400) - 86400;
+    let yesterday = calendar::today() - 86400;
     Ok(Json(json!({ "data": platform::stat_server_rank(yesterday).await? })))
 }
 
@@ -4774,8 +4772,7 @@ pub async fn stat_user_today(
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(1)
         .clamp(1, 90);
-    let now = laravel::now().timestamp().as_second();
-    let since = (now - now % 86400) - (days - 1) * 86400;
+    let since = calendar::today() - (days - 1) * 86400;
     Ok(Json(json!({ "data": platform::stat_user_rank(since).await? })))
 }
 
@@ -4784,8 +4781,7 @@ pub async fn stat_user_last(
     UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
 ) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
-    let now = laravel::now().timestamp().as_second();
-    let yesterday = (now - now % 86400) - 86400;
+    let yesterday = calendar::today() - 86400;
     Ok(Json(json!({ "data": platform::stat_user_rank(yesterday).await? })))
 }
 
@@ -5454,13 +5450,11 @@ pub async fn stat_ranking(
     UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
 ) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
-    let now = laravel::now().timestamp().as_second();
-    let today = now - now % 86400;
     let start_at = q
         .get("start_at")
         .and_then(|s| s.parse::<i64>().ok())
-        .map(|ts| ts - ts.rem_euclid(86400))
-        .unwrap_or(today);
+        .map(calendar::day_start)
+        .unwrap_or_else(calendar::today);
     let kind = q.get("type").map(|s| s.trim().to_ascii_lowercase()).unwrap_or_default();
     let data = match kind.as_str() {
         "user" | "users" | "user_today" | "user_last" => platform::stat_user_rank(start_at).await?,
@@ -5475,11 +5469,10 @@ pub async fn stat_record(
 ) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
     let now = laravel::now().timestamp().as_second();
-    let today = now - now % 86400;
     let start_at = q
         .get("start_at")
         .and_then(|s| s.parse::<i64>().ok())
-        .unwrap_or(today - 29 * 86400);
+        .unwrap_or_else(|| calendar::today() - 29 * 86400);
     let end_at = q.get("end_at").and_then(|s| s.parse::<i64>().ok()).unwrap_or(now);
     let kind = q.get("type").map(|s| s.trim().to_ascii_lowercase()).unwrap_or_default();
     let rows = DailyStat::query()

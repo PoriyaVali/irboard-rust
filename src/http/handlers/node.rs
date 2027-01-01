@@ -1,6 +1,6 @@
 use crate::{
     models::Node,
-    services::{auth_api, protocols, settings},
+    services::{auth_api, nodes::devices, protocols, settings},
 };
 use axum::{
     body::Bytes,
@@ -292,29 +292,33 @@ pub async fn status(
     Ok(Json(json!({ "data": true })))
 }
 
-pub async fn alive(
-    UrlQuery(q): UrlQuery<NodeQuery>,
-    headers: HeaderMap,
-    axum::Json(payload): axum::Json<Value>,
-) -> laravel::Result<Json<Value>> {
-    let full = authorize(q, &headers).await?;
-    let entries = match payload {
-        Value::Object(map) => map,
-        Value::Array(rows) => rows
-            .into_iter()
-            .enumerate()
-            .map(|(i, row)| (i.to_string(), row))
-            .collect(),
+/// The accounts of a report with the addresses of each. What is not one is left out.
+fn device_report(body: &[u8]) -> laravel::Result<BTreeMap<u64, Vec<String>>> {
+    let report = match serde_json::from_slice(body) {
+        Ok(Value::Object(report)) => report,
+        Ok(Value::Array(_) | Value::Null) => return Ok(BTreeMap::new()),
+        Err(_) if body.is_empty() => return Ok(BTreeMap::new()),
         _ => return Err(laravel::abort_with(400, "Invalid online data format")),
     };
-    let data = entries
+    let text = |address: Value| match address {
+        Value::String(address) => address,
+        other => other.to_string(),
+    };
+    Ok(report
         .into_iter()
-        .filter_map(|(key, value)| {
-            let uid = key.parse::<u64>().ok().filter(|id| *id > 0)?;
-            Some((uid, serde_json::from_value::<Vec<String>>(value).ok()?))
+        .filter_map(|(id, addresses)| {
+            let id = id.parse::<u64>().ok().filter(|id| *id > 0)?;
+            let Value::Array(addresses) = addresses else {
+                return None;
+            };
+            Some((id, addresses.into_iter().map(text).collect()))
         })
-        .collect();
-    protocols::record_node_alive(full.node.id, &data).await?;
+        .collect())
+}
+
+pub async fn alive(UrlQuery(q): UrlQuery<NodeQuery>, headers: HeaderMap, body: Bytes) -> laravel::Result<Json<Value>> {
+    let full = authorize(q, &headers).await?;
+    devices::record(full.node.id, &device_report(&body)?).await?;
     Ok(Json(json!({ "data": true })))
 }
 
@@ -325,8 +329,7 @@ pub async fn alivelist(
 ) -> laravel::Result<Json<Value>> {
     q.merge(&body)?;
     let _full = authorize(q, &headers).await?;
-    let map = protocols::alive_list().await?;
-    Ok(Json(json!({ "alive": map })))
+    Ok(Json(json!({ "alive": devices::counts().await? })))
 }
 
 #[derive(Deserialize)]

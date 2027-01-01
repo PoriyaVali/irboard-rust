@@ -11,7 +11,7 @@ use crate::services::payments::{
     recovery::{self, Recovery},
 };
 use crate::services::{
-    auth_api, billing, commerce, commissions, content,
+    auth_api, billing, calendar, commerce, commissions, content,
     custom_plan_pricing::{self, Draft},
     custom_plans::{self, Purchase, Wish},
     delivery::{self, Lasts},
@@ -664,8 +664,7 @@ pub async fn render_admin_page(user_id: u64, q: BTreeMap<String, String>) -> lar
             || !settings::get_or("payment_proxy_secret", "").await?.trim().is_empty(),
     });
     let stock_counts = content::product_stock_counts().await?;
-    let now = laravel::now().timestamp().as_second();
-    let today = now - now % 86400;
+    let today = calendar::today();
     let yesterday = today - 86400;
     let server_rank = platform::stat_server_rank(today).await?;
     let server_last_rank = platform::stat_server_rank(yesterday).await?;

@@ -4,8 +4,8 @@ use crate::services::payments::{
     recovery::{self, Recovery},
 };
 use crate::services::{
-    access, commerce, commissions, content, delivery, exchange, loyalty, loyalty_history, payments, platform, renewals,
-    settings,
+    access, calendar, commerce, commissions, content, delivery, exchange, loyalty, loyalty_history, nodes, payments,
+    platform, renewals, settings,
 };
 use laravel::console::{Console, command};
 use laravel::model::update;
@@ -86,11 +86,10 @@ async fn sync_plan_prices(
     Ok(())
 }
 
-/// Aggregate daily platform statistics for today (UTC).
+/// Aggregate the platform's statistics of the day that has ended.
 #[command("stats:aggregate")]
 async fn aggregate_stats(console: &mut Console) -> laravel::Result<()> {
-    let now = laravel::now().timestamp().as_second();
-    let day = now - now % 86400;
+    let day = calendar::today() - calendar::DAY;
     let stat = platform::aggregate_daily_stats(day).await?;
     console.success(format!(
         "Aggregated day {}: orders={}, paid={}, users={}",
@@ -534,10 +533,10 @@ async fn renewal_health(console: &mut Console) -> laravel::Result<()> {
     Ok(())
 }
 
-/// Snapshot current active per-user device counts into `stat_user_devices` for today.
+/// Note how many devices each account has online now, for the day's peak and average.
 #[command("device:sample")]
 async fn sample_devices(console: &mut Console) -> laravel::Result<()> {
-    let report = platform::sample_user_devices().await?;
-    console.line(serde_json::to_string_pretty(&report).unwrap_or_default());
+    let accounts = nodes::devices::sample().await?;
+    console.line(format!("{accounts} account(s) online."));
     Ok(())
 }

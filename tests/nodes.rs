@@ -211,9 +211,8 @@ async fn uniproxy_health_and_report_validation(app: Application) -> laravel::Res
         .json(json!({"bad":"ignore","999999":["192.0.2.3"],(user.id.to_string()):["192.0.2.1"]}))
         .await
         .assert_ok();
-    assert_eq!(
-        app.get(path("alivelist")).await.json()["alive"],
-        json!({(user.id.to_string()):1})
-    );
+    // Nodes are told of accounts with a device limit only, as by PHP Irboard.
+    assert_eq!(app.get(path("alivelist")).await.json()["alive"], json!({}));
+    assert_eq!(protocols::user_alive_ips(user.id).await?.0, 1);
     Ok(())
 }
