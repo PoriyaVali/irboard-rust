@@ -281,18 +281,22 @@ export interface Giftcard {
 export interface AdminProduct {
     id: number;
     name: string;
-    category: string;
     price: number;
-    delivery_mode: string;
-    show?: boolean;
+    delivery: 'stock' | 'unlimited' | 'manual';
+    stock: { available: number };
+    /** Buyers who have paid and not received anything yet. */
+    waiting: number;
+    show: boolean;
 }
 
+/** A paid order that waits for an administrator to fill it in. */
 export interface AdminDelivery {
     id: number;
-    order_id: number;
+    trade_no: string | null;
+    email: string | null;
     product_id: number;
-    user_id: number;
-    status: number;
+    product: string | null;
+    fields: { key: string; label: string }[];
 }
 
 export interface AdminAppItem {
@@ -528,7 +532,6 @@ export interface AdminProps {
     coupons: Coupon[];
     giftcards: Giftcard[];
     products: AdminProduct[];
-    stock_counts: Record<string, number>;
     deliveries: AdminDelivery[];
     apps: AdminAppItem[];
     banners: AdminBanner[];

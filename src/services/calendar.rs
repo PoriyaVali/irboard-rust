@@ -60,6 +60,12 @@ pub fn date_time(at: i64) -> String {
         .unwrap_or_default()
 }
 
+/// `2026-12-31 17:20:00`, as PHP Irboard writes a time for an app.
+pub fn date_and_time(at: i64) -> Option<String> {
+    let at = Timestamp::from_second(at).ok()?.in_tz(ZONE).ok()?;
+    Some(at.strftime("%Y-%m-%d %H:%M:%S").to_string())
+}
+
 /// `2026-12-31T17:20:00+08:00`
 pub fn iso8601(at: i64) -> Option<String> {
     let at = Timestamp::from_second(at).ok()?.in_tz(ZONE).ok()?;

@@ -4,8 +4,8 @@
 //! when it is placed, and pays it once it has stood for three days, so that an order that is
 //! cancelled, refunded or given up for another plan earns nothing.
 
-use crate::models::{CommissionLog, Order, OrderExtra, Posting, User, UserProfile};
-use crate::services::{auth_api, plan_credit, settings};
+use crate::models::{CommissionLog, InviteCode, Order, OrderExtra, Posting, User, UserProfile};
+use crate::services::{auth_api, codes, plan_credit, settings};
 use laravel::{
     db,
     model::{create, update},
@@ -14,6 +14,26 @@ use laravel::{
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
+
+/// Make a code somebody can invite others with. An account has as many unused ones as the setting
+/// `invite_gen_limit` allows.
+pub async fn new_invitation(user_id: u64) -> laravel::Result<InviteCode> {
+    let most = settings::get_i64("invite_gen_limit", 5).await?;
+    let unused = InviteCode::query()
+        .filter(InviteCode::user_id.eq(user_id) & InviteCode::status.eq(0_i32))
+        .count()
+        .await?;
+    if unused as i64 >= most {
+        return Err(laravel::abort_with(422, "به سقف تعداد کدهای دعوت رسیده‌اید."));
+    }
+    create!(InviteCode {
+        user_id,
+        code: codes::random(8),
+        status: 0_i32,
+        pv: 0_i64,
+    })
+    .await
+}
 
 /// What an order will earn.
 #[derive(Debug, Default, PartialEq, Eq)]

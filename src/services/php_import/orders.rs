@@ -13,9 +13,10 @@ use crate::{
         ReservedPlan,
     },
     services::{
-        commerce, content,
+        commerce,
         delivery::{Lasts, PACKAGE_NAME, Terms},
         gifts::FixedGift,
+        products,
     },
 };
 use laravel::{
@@ -333,22 +334,13 @@ pub async fn bring_deliveries(dump: &Dump, known: &Known, key: &Key, report: &mu
         if data.is_some() && opened.is_none() {
             report.changed(DELIVERIES, catalogue::CLOSED, sent.id("order_id"));
         }
-        // What the admin wrote to the customer stands with what the customer was given.
-        let opened = match (opened, sent.maybe_text("note")) {
-            (Some(mut data), Some(note)) if data.is_object() => {
-                data["note"] = json!(note);
-                Some(data)
-            }
-            (None, Some(note)) => Some(json!({ "note": note })),
-            (data, _) => data,
-        };
-        let sealed_data = opened.and_then(|data| content::seal_json(&data).ok());
         Some(row!(ProductDelivery {
             order_id: sent.int("order_id"),
             user_id: sent.id("user_id"),
             product_id,
             item_id: sent.maybe_int("item_id"),
-            sealed_data,
+            sealed_data: opened.and_then(|data| products::seal(data).ok()),
+            note: sent.maybe_text("note"),
             status: sent.small("status"),
             delivered_at: sent.maybe_int("delivered_at"),
             created_at: sent.stamp("created_at"),

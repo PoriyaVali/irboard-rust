@@ -291,6 +291,7 @@ pub async fn bring_products(dump: &Dump, known: &mut Known, key: &Key, report: &
             fields_json: product.list("fields"),
             unlimited_sealed: sealed,
             per_user_limit: product.maybe_int("per_user_limit"),
+            low_stock: product.small("low_stock"),
             show: product.flag("show"),
             sort: product.small("sort"),
             created_at: product.stamp("created_at"),

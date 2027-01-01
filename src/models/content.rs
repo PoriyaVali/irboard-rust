@@ -40,6 +40,8 @@ pub struct Product {
     pub unlimited_sealed: Option<String>,
     /// How many of it one customer may buy; nothing is no limit.
     pub per_user_limit: Option<i64>,
+    /// From how many units on the store says how few are left.
+    pub low_stock: i32,
     pub show: bool,
     pub sort: i32,
     pub created_at: Timestamp,
@@ -69,6 +71,8 @@ pub struct ProductDelivery {
     pub item_id: Option<i64>,
     #[serde(skip)]
     pub sealed_data: Option<String>,
+    /// From the administrator to the buyer.
+    pub note: Option<String>,
     pub status: i32,
     pub delivered_at: Option<i64>,
     pub created_at: Timestamp,

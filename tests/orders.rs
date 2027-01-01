@@ -9,7 +9,7 @@ use app::{
     services::{
         auth_api, billing,
         commerce::{self, OrderOptions},
-        delivery, giftcards, plan_credit,
+        delivery, giftcards, plan_credit, products,
         protocols::BYTES_PER_GB,
         settings,
     },
@@ -634,6 +634,7 @@ async fn one_customer_buys_a_product_only_so_many_times(_app: Application) -> la
         delivery_mode: "stock",
         fields_json: "[]",
         per_user_limit: Some(1_i64),
+        low_stock: 3_i32,
         show: true,
         sort: 0_i32,
     })
@@ -652,7 +653,7 @@ async fn one_customer_buys_a_product_only_so_many_times(_app: Application) -> la
             source: "api",
             use_wallet: true,
         };
-        commerce::create_product_order(user.id, product.id, options).await
+        products::order(user.id, product.id, options).await
     };
     let user = customer(None).await?;
     deposit(&user, 200_000).await?;

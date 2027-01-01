@@ -9,7 +9,7 @@ use app::{
     services::{
         access, auth_api, content,
         payments::cards::{self, Claim},
-        platform, protocols, user_removal,
+        platform, products, protocols, user_removal,
     },
 };
 use axum::http::HeaderMap;
@@ -394,6 +394,7 @@ async fn a_customer_who_used_everything_can_be_deleted(app: Application) -> lara
         price: 90_000_i64,
         delivery_mode: "stock",
         fields_json: "[]",
+        low_stock: 3_i32,
         show: true,
         sort: 0_i32,
     })
@@ -401,7 +402,7 @@ async fn a_customer_who_used_everything_can_be_deleted(app: Application) -> lara
     let waiting = order(buyer.id, &plan, Some(&product), "pending", 90_000).await?;
     let held = create!(ProductItem {
         product_id: product.id,
-        sealed_data: &content::seal_json(&json!({ "account": "a" }))?,
+        sealed_data: &products::seal([("account".into(), json!("a"))].into_iter().collect())?,
         status: 1_i32,
         order_id: Some(waiting.id as i64),
         reserved_at: Some(day),

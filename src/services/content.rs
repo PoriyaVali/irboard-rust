@@ -1,15 +1,15 @@
 use crate::models::{
     AgentItem, AgentSource, AppBanner, AppCatalogItem, MusicDownload, MusicLike, MusicSectionTrack, MusicTrack,
-    MusicUpload, Product, ProductDelivery, ProductItem,
+    MusicUpload,
 };
 use crate::services::settings;
 use laravel::{
-    crypt, db,
+    db,
     http::client,
     model::{create, update},
     storage,
 };
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
@@ -55,192 +55,6 @@ pub fn validate_public_https_url(raw: &str, allow_http: bool) -> laravel::Result
         return Err(laravel::abort_with(422, "دسترسی به نشانی داخلی یا خصوصی مجاز نیست."));
     }
     Ok(url.to_owned())
-}
-
-// ── Digital Products Store (Encrypted Inventory) ───────────────────────────
-
-pub fn normalize_product_fields(raw: &Value) -> Vec<Value> {
-    let Some(arr) = raw.as_array() else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    let mut seen = BTreeSet::new();
-    for item in arr {
-        let Some(obj) = item.as_object() else {
-            continue;
-        };
-        let label = obj.get("label").and_then(Value::as_str).map(str::trim).unwrap_or("");
-        if label.is_empty() {
-            continue;
-        }
-        let mut key: String = obj
-            .get("key")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase()
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
-            .collect();
-        if key.is_empty() {
-            key = format!("f{}", out.len() + 1);
-        }
-        key.truncate(32);
-        if !seen.insert(key.clone()) {
-            continue;
-        }
-        let ftype = match obj.get("type").and_then(Value::as_str).unwrap_or("text") {
-            "secret" => "secret",
-            "date" => "date",
-            "link" => "link",
-            "note" => "note",
-            _ => "text",
-        };
-        let secret = ftype == "secret" || obj.get("secret").and_then(Value::as_bool).unwrap_or(false);
-        out.push(json!({
-            "key": key,
-            "label": label.chars().take(64).collect::<String>(),
-            "type": ftype,
-            "secret": secret,
-        }));
-        if out.len() >= 20 {
-            break;
-        }
-    }
-    out
-}
-
-pub fn seal_json(data: &Value) -> laravel::Result<String> {
-    crypt::encrypt_string(&data.to_string()).map_err(|_| laravel::abort(500))
-}
-
-pub fn open_json(sealed: Option<&str>) -> Value {
-    let Some(s) = sealed.filter(|s| !s.is_empty()) else {
-        return json!({});
-    };
-    crypt::decrypt_string(s)
-        .ok()
-        .and_then(|plain| serde_json::from_str::<Value>(&plain).ok())
-        .unwrap_or_else(|| json!({}))
-}
-
-pub fn parse_product_import(fields: &[Value], text: &str) -> (Vec<Value>, Vec<usize>) {
-    let keys: Vec<String> = fields
-        .iter()
-        .filter_map(|f| f.get("key").and_then(Value::as_str).map(ToOwned::to_owned))
-        .collect();
-    let mut units = Vec::new();
-    let mut rejected = Vec::new();
-    for (idx, raw_line) in text.lines().enumerate() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let mut obj = Map::new();
-        if line.starts_with('{') {
-            if let Ok(Value::Object(parsed)) = serde_json::from_str::<Value>(line) {
-                for k in &keys {
-                    if let Some(v) = parsed
-                        .get(k)
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        obj.insert(k.clone(), Value::String(v.chars().take(2000).collect()));
-                    }
-                }
-            }
-        } else {
-            let parts: Vec<&str> = line.split(['\t', '|']).collect();
-            for (i, k) in keys.iter().enumerate() {
-                if let Some(&val) = parts.get(i) {
-                    let v = if i + 1 == keys.len() && parts.len() > keys.len() {
-                        parts[i..].join("|")
-                    } else {
-                        val.to_owned()
-                    };
-                    let trimmed = v.trim();
-                    if !trimmed.is_empty() {
-                        obj.insert(k.clone(), Value::String(trimmed.chars().take(2000).collect()));
-                    }
-                }
-            }
-        }
-        if obj.is_empty() {
-            rejected.push(idx + 1);
-        } else {
-            units.push(Value::Object(obj));
-        }
-    }
-    (units, rejected)
-}
-
-pub async fn product_stock_counts() -> laravel::Result<BTreeMap<u64, usize>> {
-    let items = ProductItem::query().filter(ProductItem::status.eq(0_i32)).get().await?;
-    let mut counts = BTreeMap::new();
-    for item in items {
-        *counts.entry(item.product_id).or_insert(0) += 1;
-    }
-    Ok(counts)
-}
-
-pub async fn product_list_for_user() -> laravel::Result<Vec<Value>> {
-    let products = Product::query()
-        .filter(Product::show.eq(true))
-        .order_by(Product::sort.asc())
-        .order_by(Product::id.asc())
-        .get()
-        .await?;
-    let stocks = product_stock_counts().await?;
-    Ok(products
-        .into_iter()
-        .map(|p| {
-            let stock = if p.delivery_mode == "stock" {
-                Some(*stocks.get(&p.id).unwrap_or(&0))
-            } else {
-                None
-            };
-            let in_stock = p.delivery_mode != "stock" || stock.unwrap_or(0) > 0;
-            json!({
-                "id": p.id,
-                "name": p.name,
-                "category": p.category,
-                "description": p.description,
-                "icon": p.icon,
-                "price": p.price,
-                "delivery_mode": p.delivery_mode,
-                "fields": serde_json::from_str::<Value>(&p.fields_json).unwrap_or_else(|_| json!([])),
-                "stock": stock,
-                "in_stock": in_stock,
-            })
-        })
-        .collect())
-}
-
-pub async fn delivery_view_for_order(order_id: u64, user_id: Option<u64>) -> laravel::Result<Option<Value>> {
-    let Some(del) = ProductDelivery::first_where(ProductDelivery::order_id.eq(order_id as i64)).await? else {
-        return Ok(None);
-    };
-    if let Some(uid) = user_id
-        && del.user_id != uid
-    {
-        return Err(laravel::abort_with(403, "دسترسی غیرمجاز"));
-    }
-    let prod = Product::find(del.product_id).await?;
-    let fields: Value = prod
-        .as_ref()
-        .and_then(|p| serde_json::from_str(&p.fields_json).ok())
-        .unwrap_or_else(|| json!([]));
-    Ok(Some(json!({
-        "id": del.id,
-        "order_id": del.order_id,
-        "product_id": del.product_id,
-        "product_name": prod.map(|p| p.name).unwrap_or_default(),
-        "status": del.status,
-        "delivered_at": del.delivered_at,
-        "fields": fields,
-        "data": open_json(del.sealed_data.as_deref()),
-    })))
 }
 
 // ── Managed App Store & Banners ────────────────────────────────────────────

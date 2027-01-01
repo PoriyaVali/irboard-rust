@@ -517,7 +517,7 @@ pub async fn user_generate(headers: HeaderMap, axum::Json(body): axum::Json<Valu
     Ok(csv_file(accounts::csv_of_made(&made).await?, "accounts.csv"))
 }
 
-fn csv_file(text: String, name: &str) -> Response {
+pub(super) fn csv_file(text: String, name: &str) -> Response {
     Response::new(text)
         .with_header("Content-Type", "text/csv; charset=utf-8")
         .with_header("Content-Disposition", format!("attachment; filename=\"{name}\""))

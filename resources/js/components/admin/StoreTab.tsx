@@ -15,7 +15,6 @@ interface Props {
     basePath: string;
     currency: string;
     products: AdminProduct[];
-    stockCounts: Record<string, number>;
     deliveries: AdminDelivery[];
     apps: AdminAppItem[];
     banners: AdminBanner[];
@@ -25,11 +24,12 @@ interface Props {
     musicTracks: MusicTrack[];
 }
 
+const deliveryLabel = { stock: 'انبار آنی', unlimited: 'نامحدود', manual: 'دستی' };
+
 export function StoreTab({
     basePath,
     currency,
     products,
-    stockCounts,
     deliveries,
     apps,
     banners,
@@ -50,14 +50,14 @@ export function StoreTab({
                                     نام محصول / دسته‌بندی
                                     <div className="flex gap-2">
                                         <input name="name" required placeholder="اکانت اپل آیدی" />
-                                        <input name="category" required defaultValue="digital" />
+                                        <input name="category" defaultValue="digital" />
                                     </div>
                                 </label>
                                 <label>
                                     قیمت / نحوه تحویل
                                     <div className="flex gap-2">
                                         <input name="price" type="number" min={0} required />
-                                        <select name="delivery_mode" defaultValue="stock">
+                                        <select name="delivery" defaultValue="stock">
                                             <option value="stock">انبار آنی</option>
                                             <option value="unlimited">نامحدود</option>
                                             <option value="manual">دستی</option>
@@ -74,7 +74,7 @@ export function StoreTab({
                                 </label>
                                 <label>
                                     محتوای نامحدود (فقط در حالت نامحدود)
-                                    <input name="unlimited_data" placeholder="کد یا دستورالعمل مشترک" />
+                                    <input name="content" placeholder="کد یا دستورالعمل مشترک" />
                                 </label>
                                 <button disabled={processing}>ثبت محصول</button>
                             </>
@@ -88,8 +88,10 @@ export function StoreTab({
                                         #{number(p.id)} · {p.name}
                                     </strong>
                                     <p>
-                                        {money(p.price, currency)} · {p.delivery_mode} · موجودی:{' '}
-                                        {number(stockCounts[String(p.id)] ?? 0)}
+                                        {money(p.price, currency)} · {deliveryLabel[p.delivery]}
+                                        {p.delivery === 'stock' && ` · موجودی: ${number(p.stock.available)}`}
+                                        {p.waiting > 0 && ` · در انتظار تحویل: ${number(p.waiting)}`}
+                                        {!p.show && ' · مخفی'}
                                     </p>
                                 </div>
                                 <Link
@@ -122,39 +124,42 @@ export function StoreTab({
                                 </label>
                                 <label>
                                     اقلام (هر خط یک مورد؛ فرمت `account|secret`)
-                                    <textarea name="raw" dir="ltr" rows={3} required />
+                                    <textarea name="text" dir="ltr" rows={3} required />
                                 </label>
                                 <button disabled={processing || !products.length}>افزودن به انبار</button>
                             </>
                         )}
                     </Form>
                     <h3 className="mt-6 font-bold">تحویل‌های در انتظار</h3>
-                    {deliveries.filter((d) => d.status === 0).length === 0 && (
-                        <p className="empty mt-2">تحویل دستی در انتظاری نیست.</p>
-                    )}
-                    {deliveries
-                        .filter((d) => d.status === 0)
-                        .map((d) => (
-                            <Form
-                                key={d.id}
-                                action={`${basePath}/deliveries/${d.id}/deliver`}
-                                method="post"
-                                className="row block"
-                            >
-                                {({ processing }) => (
-                                    <>
-                                        <strong>
-                                            سفارش #{number(d.order_id)} — محصول #{number(d.product_id)}
-                                        </strong>
-                                        <div className="flex gap-2 mt-2">
-                                            <input name="account" required placeholder="اطلاعات حساب" />
-                                            <input name="secret" placeholder="رمز عبور" />
-                                            <button disabled={processing}>تحویل</button>
-                                        </div>
-                                    </>
-                                )}
-                            </Form>
-                        ))}
+                    {!deliveries.length && <p className="empty mt-2">تحویل دستی در انتظاری نیست.</p>}
+                    {deliveries.map((d) => (
+                        <Form
+                            key={d.id}
+                            action={`${basePath}/deliveries/${d.id}/deliver`}
+                            method="post"
+                            className="row block"
+                        >
+                            {({ processing }) => (
+                                <>
+                                    <strong>
+                                        {d.product ?? `محصول #${number(d.product_id)}`} — {d.email ?? '—'}
+                                    </strong>
+                                    <p dir="ltr">{d.trade_no}</p>
+                                    <div className="flex flex-wrap gap-2 mt-2">
+                                        {d.fields.map((field) => (
+                                            <input
+                                                key={field.key}
+                                                name={`data.${field.key}`}
+                                                placeholder={field.label}
+                                            />
+                                        ))}
+                                        <input name="note" placeholder="توضیح برای خریدار (اختیاری)" />
+                                        <button disabled={processing}>تحویل</button>
+                                    </div>
+                                </>
+                            )}
+                        </Form>
+                    ))}
                 </section>
             </div>
 

@@ -5,7 +5,7 @@ use crate::models::{
     TelegramLinkCode, Ticket, TicketMessage, User, UserProfile,
 };
 use crate::services::{
-    access, auth_api, billing, commerce,
+    access, auth_api, billing, codes, commerce, commissions,
     delivery::{self, Lasts},
     giftcards,
     payments::{self, bot},
@@ -987,7 +987,7 @@ async fn apply_telegram_invite(from_id: i64, code: &str) -> laravel::Result<Stri
     if Administrator::check(prof.user_id).await? || prof.is_staff {
         return Ok("کد دعوت برای حساب‌های مدیریتی قابل اعمال نیست.".into());
     }
-    let Some(mut inv) = InviteCode::first_where(InviteCode::code.eq(clean)).await? else {
+    let Some(mut inv) = codes::invitation(clean).await? else {
         return Ok("کد دعوت یافت نشد یا منقضی شده است.".into());
     };
     if inv.user_id == prof.user_id {
@@ -1410,7 +1410,7 @@ async fn handle_telegram_callback(
     }
     if data == "tg_create_invite" {
         if let Some(prof) = UserProfile::first_where(UserProfile::telegram_id.eq(Some(from_id))).await? {
-            return match commerce::create_invite_code(prof.user_id).await {
+            return match commissions::new_invitation(prof.user_id).await {
                 Ok(code) => {
                     let (msg, kb) = telegram_invite_menu(from_id).await?;
                     Ok((

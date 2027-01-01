@@ -1,4 +1,6 @@
+pub mod admin_coupons;
 pub mod admin_orders;
+pub mod admin_products;
 pub mod admin_statistics;
 pub mod admin_support;
 pub mod admin_users;
@@ -12,6 +14,8 @@ pub mod node;
 pub mod shop;
 pub mod tickets;
 pub mod umi;
+pub mod user_account;
 pub mod user_media;
+pub mod user_shop;
 pub mod user_support;
 pub mod web_pages;

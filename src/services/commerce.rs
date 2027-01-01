@@ -1,15 +1,15 @@
 use crate::models::{
-    CardPayment, Coupon, CouponUsage, Giftcard, GiftcardUsage, InviteCode, Order, OrderExtra, Plan, PlanExtra, Posting,
-    Product, ProductDelivery, ProductItem, ReservedPlan, ServerGroup, Subscription, UserGroup, UserGroupUsage,
+    CardPayment, Coupon, CouponUsage, Giftcard, GiftcardUsage, Order, OrderExtra, Plan, PlanExtra, Posting,
+    ReservedPlan, Subscription,
 };
 use crate::services::{
-    access, auth_api, billing, calendar, commissions,
+    auth_api, billing, calendar, codes, commissions,
     delivery::{self, wait_for_plan},
     exchange,
     gifts::{self, FixedGift},
     loyalty,
     plan_credit::{self, Credit},
-    settings, telegram,
+    products, settings, telegram,
 };
 use icu_calendar::{Date, cal::Persian};
 use laravel::{
@@ -269,7 +269,7 @@ pub async fn validate_coupon(
     plan_id: Option<u64>,
     period: Option<&str>,
 ) -> laravel::Result<Coupon> {
-    let coupon = Coupon::first_where(Coupon::code.eq(code.trim()))
+    let coupon = codes::coupon(code)
         .await?
         .ok_or_else(|| refuse("کد تخفیف معتبر نیست."))?;
     let now = laravel::now().timestamp().as_second();
@@ -571,7 +571,7 @@ pub(super) async fn has_open_order(user_id: u64) -> laravel::Result<bool> {
         .await
 }
 
-async fn refuse_second_order(user_id: u64) -> laravel::Result<()> {
+pub(super) async fn refuse_second_order(user_id: u64) -> laravel::Result<()> {
     if has_open_order(user_id).await? {
         return Err(refuse("ابتدا سفارش باز قبلی را پرداخت یا لغو کنید."));
     }
@@ -799,84 +799,6 @@ pub async fn assign_order(
     .await
 }
 
-/// Place an order for one unit of a product. The unit is kept for the customer until the order is
-/// paid or cancelled.
-pub async fn create_product_order(
-    user_id: u64,
-    product_id: u64,
-    options: OrderOptions<'_>,
-) -> laravel::Result<(Order, OrderExtra)> {
-    let exchange_rate = exchange::current().await?;
-    Box::pin(db::transaction(async |_| {
-        let product = Product::find(product_id)
-            .await?
-            .filter(|product| product.show)
-            .ok_or_else(|| laravel::abort_with(404, "این محصول در دسترس نیست"))?;
-        if product.price < 0 {
-            return Err(refuse("قیمت این محصول معتبر نیست"));
-        }
-        refuse_second_order(user_id).await?;
-        if let Some(limit) = product.per_user_limit {
-            let bought = OrderExtra::query()
-                .join("orders", Order::id.eq(OrderExtra::order_id))
-                .filter(Order::user_id.eq(user_id) & OrderExtra::product_id.eq(Some(product.id as i64)))
-                .filter(Order::status.is_in(["pending", "processing", "paid", "completed"]))
-                .count()
-                .await?;
-            if bought as i64 >= limit {
-                return Err(refuse("به سقف خرید این محصول رسیده‌اید"));
-            }
-        }
-        let unit = match product.delivery_mode.as_str() {
-            "stock" => Some(
-                free_unit(product.id)
-                    .await?
-                    .ok_or_else(|| refuse("موجودی این محصول تمام شده است"))?,
-            ),
-            _ => None,
-        };
-        let snapshot = json!({
-            "id": product.id,
-            "name": product.name,
-            "category": product.category,
-            "delivery_mode": product.delivery_mode,
-            "price": product.price,
-        });
-        let (order, extra) = place(NewOrder {
-            user_id,
-            plan_id: ensure_system_zero_plan().await?.id,
-            name: &product.name,
-            period: "product",
-            order_type: 10,
-            due: product.price,
-            product: Some((product.id, snapshot.to_string())),
-            exchange_rate,
-            source: options.source,
-            use_wallet: options.use_wallet,
-            ..NewOrder::default()
-        })
-        .await?;
-        if let Some(mut unit) = unit {
-            update!(unit {
-                status: 1_i32,
-                order_id: Some(order.id as i64),
-                reserved_at: Some(laravel::now().timestamp().as_second()),
-            })
-            .await?;
-        }
-        Ok((order, extra))
-    }))
-    .await
-}
-
-async fn free_unit(product_id: u64) -> laravel::Result<Option<ProductItem>> {
-    ProductItem::query()
-        .filter(ProductItem::product_id.eq(product_id) & ProductItem::status.eq(0_i32))
-        .order_by(ProductItem::id.asc())
-        .first()
-        .await
-}
-
 async fn has_claimed_card(order_id: u64) -> laravel::Result<bool> {
     CardPayment::query()
         .filter(CardPayment::order_id.eq(order_id as i64) & CardPayment::status.eq("claimed"))
@@ -908,15 +830,7 @@ pub async fn cancel_order_by_id(user_id: u64, order_id: u64, allow_any: bool) ->
             if let Some(coupon_id) = extra.coupon_id {
                 release_coupon(order.id, coupon_id as u64).await?;
             }
-            update!(
-                ProductItem::query()
-                    .filter(ProductItem::order_id.eq(Some(order.id as i64)) & ProductItem::status.eq(1_i32)) {
-                    status: 0_i32,
-                    order_id: None::<i64>,
-                    reserved_at: None::<i64>,
-                }
-            )
-            .await?;
+            products::release(order.id).await?;
             if extra.balance_amount > 0 {
                 create!(Posting {
                     user_id: order.user_id,
@@ -989,7 +903,7 @@ async fn open(order_id: u64, callback_no: Option<&str>, from_wallet: bool) -> la
                 })
                 .await?;
             }
-            Some(extra) if extra.product_id.is_some() => deliver_product(&order, extra, now).await?,
+            Some(extra) if extra.product_id.is_some() => products::fulfil(&order, extra, now).await?,
             Some(extra) if extra.is_gift => gifts::mint(&order, extra, now).await?,
             extra => delivery::deliver(&order, extra, now).await?,
         }
@@ -1040,186 +954,6 @@ async fn pay_from_wallet(order: &mut Order, extra: Option<&mut OrderExtra>) -> l
     })
     .await?;
     Ok(())
-}
-
-/// Hand a product over, once. What cannot be delivered now waits for an admin.
-async fn deliver_product(order: &Order, extra: &OrderExtra, now: i64) -> laravel::Result<()> {
-    let delivered = ProductDelivery::query()
-        .filter(ProductDelivery::order_id.eq(order.id as i64))
-        .exists()
-        .await?;
-    if delivered {
-        return Ok(());
-    }
-    let product_id = extra.product_id.unwrap_or(0) as u64;
-    let product = Product::find(product_id).await?;
-    // The way it was sold: an admin may have changed the product since.
-    let sold_as = extra
-        .product_snapshot
-        .as_deref()
-        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        .and_then(|snapshot| snapshot["delivery_mode"].as_str().map(ToOwned::to_owned))
-        .or_else(|| product.as_ref().map(|product| product.delivery_mode.clone()))
-        .unwrap_or_default();
-    // The unit this order has kept is the customer's in any case. After a late payment of a
-    // cancelled order it is any that is still there.
-    let mut unit = ProductItem::query()
-        .filter(ProductItem::order_id.eq(Some(order.id as i64)) & ProductItem::status.eq(1_i32))
-        .first()
-        .await?;
-    if unit.is_none() && sold_as == "stock" {
-        unit = free_unit(product_id).await?;
-    }
-    let (item_id, sealed_data) = if let Some(mut unit) = unit {
-        update!(unit {
-            status: 2_i32,
-            order_id: Some(order.id as i64),
-            sold_at: Some(now),
-        })
-        .await?;
-        (Some(unit.id as i64), Some(unit.sealed_data))
-    } else if sold_as == "unlimited" {
-        (
-            None,
-            product.as_ref().and_then(|product| product.unlimited_sealed.clone()),
-        )
-    } else {
-        (None, None)
-    };
-    let done = sealed_data.is_some();
-    create!(ProductDelivery {
-        order_id: order.id as i64,
-        user_id: order.user_id,
-        product_id,
-        item_id,
-        sealed_data,
-        status: i32::from(done),
-        delivered_at: done.then_some(now),
-    })
-    .await?;
-    if !done {
-        let text = format!(
-            "🛍 سفارش محصول منتظر تحویل\nمحصول: {}\nسفارش: {}",
-            order.name, extra.trade_no
-        );
-        db::after_commit(move || async move {
-            if let Err(error) = telegram::tell_admins(&text).await {
-                tracing::warn!(%error, "The admins were not told about a waiting product order");
-            }
-            Ok(())
-        })
-        .await?;
-    }
-    Ok(())
-}
-
-pub async fn create_invite_code(user_id: u64) -> laravel::Result<InviteCode> {
-    let limit = settings::get_i64("invite_gen_limit", 5).await?.max(1) as usize;
-    let existing = InviteCode::query()
-        .filter(InviteCode::user_id.eq(user_id) & InviteCode::status.eq(0_i32))
-        .get()
-        .await?;
-    if existing.len() >= limit {
-        return Err(laravel::abort_with(422, "به سقف تعداد کدهای دعوت رسیده‌اید."));
-    }
-    let code = Uuid::new_v4().simple().to_string()[..8].to_uppercase();
-    create!(InviteCode {
-        user_id,
-        code: &code,
-        status: 0_i32,
-        pv: 0_i64,
-    })
-    .await
-}
-
-// ── Metered Add-on Groups ──────────────────────────────────────────────────
-
-pub async fn addon_list(user_id: u64) -> laravel::Result<Vec<Value>> {
-    let groups = ServerGroup::query()
-        .filter(ServerGroup::addon_enabled.eq(true) & ServerGroup::price_per_gb.gt(0_i64))
-        .order_by(ServerGroup::id.asc())
-        .get()
-        .await?;
-    let grants: BTreeMap<u64, UserGroup> = UserGroup::query()
-        .filter(UserGroup::user_id.eq(user_id))
-        .get()
-        .await?
-        .into_iter()
-        .map(|g| (g.group_id, g))
-        .collect();
-    let balance = billing::balance(user_id).await?;
-    let now = laravel::now().timestamp().as_second();
-    Ok(groups
-        .into_iter()
-        .map(|g| {
-            let grant = grants.get(&g.id);
-            let enabled = grant.is_some_and(|gr| gr.expired_at.is_none_or(|e| e > now));
-            json!({
-                "group_id": g.id,
-                "name": g.name,
-                "price_per_gb": g.price_per_gb,
-                "note": g.addon_note,
-                "enabled": enabled,
-                "is_paid": grant.map(|gr| gr.is_paid).unwrap_or(false),
-                "unbilled_bytes": grant.map(|gr| gr.unbilled_bytes).unwrap_or(0),
-                "min_balance": g.price_per_gb,
-                "wallet_balance": balance,
-            })
-        })
-        .collect())
-}
-
-pub async fn addon_enable(user_id: u64, group_id: u64) -> laravel::Result<()> {
-    let group = ServerGroup::find_or_fail(group_id).await?;
-    if !group.addon_enabled || group.price_per_gb <= 0 {
-        return Err(laravel::abort_with(422, "این سرویس افزونه برای فروش فعال نیست."));
-    }
-    let sub = Subscription::first_where(Subscription::user_id.eq(user_id))
-        .await?
-        .filter(access::active)
-        .ok_or_else(|| laravel::abort_with(422, "ابتدا اشتراک فعال داشته باشید."))?;
-    let balance = billing::balance(user_id).await?;
-    if balance < group.price_per_gb {
-        return Err(laravel::abort_with(422, "حداقل اعتبار معادل ۱ گیگابایت لازم است."));
-    }
-    if let Some(mut existing) = UserGroup::query()
-        .filter(UserGroup::user_id.eq(user_id) & UserGroup::group_id.eq(group_id))
-        .first()
-        .await?
-    {
-        update!(existing {
-            is_paid: true,
-            expired_at: (sub.expires > 0).then_some(sub.expires),
-        })
-        .await?;
-    } else {
-        create!(UserGroup {
-            user_id,
-            group_id,
-            is_paid: true,
-            unbilled_bytes: 0_i64,
-            expired_at: (sub.expires > 0).then_some(sub.expires),
-        })
-        .await?;
-    }
-    Ok(())
-}
-
-pub async fn addon_disable(user_id: u64, group_id: u64) -> laravel::Result<()> {
-    UserGroup::query()
-        .filter(UserGroup::user_id.eq(user_id) & UserGroup::group_id.eq(group_id) & UserGroup::is_paid.eq(true))
-        .delete()
-        .await?;
-    Ok(())
-}
-
-pub async fn addon_usage(user_id: u64) -> laravel::Result<Vec<UserGroupUsage>> {
-    UserGroupUsage::query()
-        .filter(UserGroupUsage::user_id.eq(user_id))
-        .order_by(UserGroupUsage::day.desc())
-        .limit(60)
-        .get()
-        .await
 }
 
 /// Foreign-key safe deletion of a coupon and its usage history.

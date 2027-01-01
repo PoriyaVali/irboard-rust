@@ -2,9 +2,9 @@
 //!
 //! PHP Irboard's `UserController::redeemgiftcard` and the bot's `processGiftCard`.
 
-use crate::models::{Coupon, Giftcard, GiftcardUsage, Plan, PlanExtra, Posting, Subscription};
+use crate::models::{Giftcard, GiftcardUsage, Plan, PlanExtra, Posting, Subscription};
 use crate::services::{
-    billing, calendar,
+    billing, calendar, codes,
     delivery::{self, Lasts, Terms},
     gifts,
     payments::money,
@@ -53,12 +53,8 @@ fn refuse(why: &'static str) -> laravel::Error {
 }
 
 pub async fn redeem(user_id: u64, code: &str) -> laravel::Result<Redeemed> {
-    let code = code.trim();
     Box::pin(db::transaction(async |_| {
-        let gift = Coupon::query()
-            .filter(Coupon::code.eq(code) & Coupon::is_gift.eq(true))
-            .first()
-            .await?;
+        let gift = codes::coupon(code).await?.filter(|coupon| coupon.is_gift);
         if let Some(mut gift) = gift {
             let extra = gifts::redeem(user_id, &mut gift).await?;
             return Ok(Redeemed {
@@ -69,7 +65,7 @@ pub async fn redeem(user_id: u64, code: &str) -> laravel::Result<Redeemed> {
                 text: "هدیه شما اعمال شد. وضعیت بسته را در اشتراک و سفارش‌ها مشاهده کنید.".into(),
             });
         }
-        let card = Giftcard::first_where(Giftcard::code.eq(code))
+        let card = codes::gift_card(code)
             .await?
             .ok_or_else(|| refuse("کد هدیه معتبر نیست."))?;
         use_card(user_id, card).await

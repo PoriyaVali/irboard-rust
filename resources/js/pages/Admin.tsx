@@ -169,7 +169,6 @@ export default function Admin(props: AdminProps) {
                     basePath={basePath}
                     currency={currency}
                     products={props.products}
-                    stockCounts={props.stock_counts}
                     deliveries={props.deliveries}
                     apps={props.apps}
                     banners={props.banners}

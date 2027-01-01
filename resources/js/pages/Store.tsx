@@ -5,22 +5,54 @@ import { Panel, formatBytes, money, number } from '../Panel';
 interface ProductItem {
     id: number;
     name: string;
-    category: string;
-    description: string;
+    category: string | null;
+    description: string | null;
     price: number;
-    delivery_mode: string;
+    delivery: string;
     in_stock: boolean;
-    stock: number | null;
+    /** Only when they are nearly gone. */
+    remaining: number | null;
 }
 
-interface DeliveryView {
-    id: number;
-    order_id: number;
-    product_id: number;
-    product_name: string;
-    status: number;
-    delivered_at: number | null;
-    data?: Record<string, unknown> | null;
+interface Purchase {
+    trade_no: string;
+    name: string;
+    status: 'delivered' | 'waiting';
+}
+
+/** What a purchase holds. It is sent only when its owner opens it. */
+interface Opened {
+    trade_no: string;
+    delivery: {
+        status: 'delivered' | 'waiting';
+        fields: { key: string; label: string; type: string; secret: boolean; value: unknown }[];
+        note: string | null;
+    } | null;
+}
+
+function Contents({ delivery }: { delivery: Opened['delivery'] }) {
+    if (!delivery?.fields.length) {
+        return <p>هنوز چیزی تحویل نشده است.</p>;
+    }
+    return (
+        <dl className="mt-2 p-3 rounded bg-[#f1f5f3] text-sm overflow-x-auto">
+            {delivery.fields.map((field) => (
+                <div key={field.key} className="flex justify-between gap-4">
+                    <dt>{field.label}</dt>
+                    <dd dir="ltr">
+                        {field.type === 'link' ? (
+                            <a href={String(field.value)} target="_blank" rel="noreferrer">
+                                {String(field.value)}
+                            </a>
+                        ) : (
+                            String(field.value)
+                        )}
+                    </dd>
+                </div>
+            ))}
+            {delivery.note && <p>{delivery.note}</p>}
+        </dl>
+    );
 }
 
 interface AppItem {
@@ -60,7 +92,8 @@ interface MusicTrack {
 interface Props {
     balance: number;
     products: ProductItem[];
-    purchases: DeliveryView[];
+    purchases: Purchase[];
+    opened: Opened | null;
     appstore: {
         banners?: AppBanner[];
         categories?: AppCategory[];
@@ -78,7 +111,7 @@ const deliveryModeLabel: Record<string, string> = {
     manual: 'تحویل دستی توسط پشتیبانی',
 };
 
-export default function Store({ balance, products, purchases, appstore, music }: Props) {
+export default function Store({ balance, products, purchases, opened, appstore, music }: Props) {
     const [tab, setTab] = useState<'products' | 'apps' | 'music'>('products');
     const [playing, setPlaying] = useState<MusicTrack | null>(null);
     const categories = appstore.categories ?? [];
@@ -129,8 +162,9 @@ export default function Store({ balance, products, purchases, appstore, music }:
                                 <div>
                                     <strong>{p.name}</strong>
                                     <p>
-                                        {p.category} · {deliveryModeLabel[p.delivery_mode] ?? p.delivery_mode}
-                                        {p.stock !== null ? ` · موجودی: ${number(p.stock)}` : ''}
+                                        {p.category && `${p.category} · `}
+                                        {deliveryModeLabel[p.delivery] ?? p.delivery}
+                                        {p.remaining ? ` · تنها ${number(p.remaining)} عدد مانده` : ''}
                                     </p>
                                     {p.description && <p>{p.description}</p>}
                                 </div>
@@ -152,28 +186,27 @@ export default function Store({ balance, products, purchases, appstore, music }:
                     <section className="box">
                         <h2>خریدها و تحویل‌های من</h2>
                         {!purchases.length && <p className="empty">هنوز محصولی خریداری نکرده‌اید.</p>}
-                        {purchases.map((d) => (
-                            <div className="row" key={d.id}>
+                        {purchases.map((purchase) => (
+                            <div className="row" key={purchase.trade_no}>
                                 <div className="w-full">
                                     <div className="flex justify-between items-center gap-2">
-                                        <strong>
-                                            {d.product_name || `محصول #${number(d.product_id)}`} (سفارش #
-                                            {number(d.order_id)})
-                                        </strong>
-                                        <span className={d.status === 1 ? 'badge' : 'badge muted'}>
-                                            {d.status === 1 ? 'تحویل شده' : 'در انتظار تحویل'}
+                                        <strong>{purchase.name}</strong>
+                                        <span className={purchase.status === 'delivered' ? 'badge' : 'badge muted'}>
+                                            {purchase.status === 'delivered' ? 'تحویل شده' : 'در انتظار تحویل'}
                                         </span>
                                     </div>
-                                    {d.status === 1 && d.data && (
-                                        <details className="mt-2">
-                                            <summary className="cursor-pointer">نمایش اطلاعات تحویل‌شده</summary>
-                                            <pre
-                                                dir="ltr"
-                                                className="mt-2 p-3 rounded bg-[#f1f5f3] text-xs overflow-x-auto"
+                                    {opened?.trade_no === purchase.trade_no ? (
+                                        <Contents delivery={opened.delivery} />
+                                    ) : (
+                                        purchase.status === 'delivered' && (
+                                            <Link
+                                                href={`/store?order=${purchase.trade_no}`}
+                                                preserveScroll
+                                                preserveState
                                             >
-                                                {JSON.stringify(d.data, null, 2)}
-                                            </pre>
-                                        </details>
+                                                نمایش اطلاعات تحویل‌شده
+                                            </Link>
+                                        )
                                     )}
                                 </div>
                             </div>

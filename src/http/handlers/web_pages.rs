@@ -2,22 +2,22 @@ use crate::http::middleware::secure_path;
 use crate::models::{
     Administrator, AgentItem, AgentSource, ApiSession, AppBanner, AppCatalogItem, BotChannel, BotText, CardPayment,
     CommissionLog, Coupon, DeviceBan, Giftcard, InviteCode, KnowledgeArticle, MusicSection, MusicSectionTrack,
-    MusicTrack, Node, NodeExtra, Notice, Order, OrderExtra, Payment, Plan, PlanExtra, Posting, Product,
-    ProductDelivery, ProductItem, ResellerLog, ReservedPlan, ServerGroup, ServerRoute, Subscription, Ticket,
-    TicketMessage, TunnelMap, User, UserGroupUsage, UserNetwork, UserProfile,
+    MusicTrack, Node, NodeExtra, Notice, Order, OrderExtra, Payment, Plan, PlanExtra, Posting, ResellerLog,
+    ReservedPlan, ServerGroup, ServerRoute, Subscription, Ticket, TicketMessage, TunnelMap, User, UserGroupUsage,
+    UserNetwork, UserProfile,
 };
 use crate::services::payments::{
     self, cards, methods, proxy, receipts,
     recovery::{self, Recovery},
 };
 use crate::services::{
-    articles, auth_api, billing,
+    addons, articles, auth_api, billing,
     calendar::{self, DAY},
-    commerce, commissions, content,
+    codes, commerce, commissions, content,
     custom_plan_pricing::{self, Draft},
     custom_plans::{self, Purchase, Wish},
     delivery::{self, Lasts},
-    device, exchange, giftcards, logging, loyalty, music, old_passwords, platform, protocols,
+    device, exchange, giftcards, logging, loyalty, music, old_passwords, platform, products, protocols,
     refusal::Refusal,
     settings, statistics, tickets,
 };
@@ -57,50 +57,82 @@ fn flash(session: &Session, msg: impl Into<String>) {
     session.put("status", msg.into());
 }
 
-/// Say why something was refused on the page it was asked for.
-fn refused_on_page(session: &Session, error: laravel::Error, page: &str) -> laravel::Result<Redirect> {
+/// Keep the reason of a refusal for the next page; any other error stays one.
+fn say_why(session: &Session, error: laravel::Error) -> laravel::Result<()> {
     if !error.is::<Refusal>() && !error.status().is_client_error() {
         return Err(error);
     }
     flash(session, error.to_string());
+    Ok(())
+}
+
+/// Say why something was refused on the page it was asked for.
+fn refused_on_page(session: &Session, error: laravel::Error, page: &str) -> laravel::Result<Redirect> {
+    say_why(session, error)?;
     Ok(Redirect::to(page))
+}
+
+/// The same on a tab of the admin page.
+async fn refused_on_tab(session: &Session, error: laravel::Error, tab: &str) -> laravel::Result<Redirect> {
+    say_why(session, error)?;
+    Ok(admin_redirect(tab).await)
 }
 
 // ── Storefront, App Store & Music Page (/store) ────────────────────────────
 
-pub async fn store_show(user: Authenticated<User>) -> laravel::Result<Page> {
+pub async fn store_show(
+    user: Authenticated<User>,
+    UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
+) -> laravel::Result<Page> {
     let uid = user.id;
     let admin = Administrator::check(uid).await?;
     let balance = billing::balance(uid).await?;
-    let products = content::product_list_for_user().await?;
-    let deliveries = ProductDelivery::query()
-        .filter(ProductDelivery::user_id.eq(uid))
-        .order_by(ProductDelivery::id.desc())
-        .get()
-        .await?;
-    let mut purchases = Vec::new();
-    for d in deliveries {
-        if let Some(view) = content::delivery_view_for_order(d.order_id as u64, Some(uid)).await? {
-            purchases.push(view);
-        }
-    }
+    let products = products::on_sale().await?;
+    let purchases = products::purchases(uid).await?;
+    let opened = match q.get("order") {
+        Some(trade_no) => opened_purchase(uid, trade_no).await?,
+        None => None,
+    };
     let appstore = content::appstore_catalog_json(false).await?;
     let music: Value = serde_json::from_str(&music::page(uid, "").await?)?;
     Ok(inertia::render(
         "Store",
-        props! { admin, balance, products, purchases, appstore, music },
+        props! { admin, balance, products, purchases, opened, appstore, music },
     ))
 }
 
-pub async fn store_buy_product(user: Authenticated<User>, Params(id): Params<u64>) -> laravel::Result<Redirect> {
+/// What one of a customer's own purchases holds, once they ask to see it.
+async fn opened_purchase(user: u64, trade_no: &str) -> laravel::Result<Option<Value>> {
+    let Some(extra) = OrderExtra::first_where(OrderExtra::trade_no.eq(trade_no)).await? else {
+        return Ok(None);
+    };
+    let own = Order::query()
+        .filter(Order::id.eq(extra.order_id) & Order::user_id.eq(user))
+        .exists()
+        .await?;
+    if !own {
+        return Ok(None);
+    }
+    let delivery = products::delivery(extra.order_id).await?;
+    Ok(Some(json!({ "trade_no": trade_no, "delivery": delivery })))
+}
+
+pub async fn store_buy_product(
+    user: Authenticated<User>,
+    session: Session,
+    Params(id): Params<u64>,
+) -> laravel::Result<Redirect> {
     let options = commerce::OrderOptions {
         source: "web",
         use_wallet: true,
     };
-    let (order, _extra) = commerce::create_product_order(user.id, id, options).await?;
+    let (order, extra) = match products::order(user.id, id, options).await {
+        Ok(placed) => placed,
+        Err(error) => return refused_on_page(&session, error, "/store"),
+    };
     if order.amount == 0 {
         commerce::open_order(order.id, Some("wallet"), false).await?;
-        return Ok(Redirect::to("/store"));
+        return Ok(Redirect::to(format!("/store?order={}", extra.trade_no)));
     }
     Ok(Redirect::to("/shop"))
 }
@@ -124,7 +156,7 @@ pub async fn invites_show(user: Authenticated<User>) -> laravel::Result<Page> {
         .await?;
     let loyalty = loyalty::info(uid).await?;
     let loyalty_logs = loyalty::history(uid, 1, None).await?["data"].take();
-    let addons = commerce::addon_list(uid).await?;
+    let addons = addons::list(uid).await?["items"].take();
     let custom_plan = custom_plans::catalogue().await?;
     Ok(inertia::render(
         "Invites",
@@ -141,9 +173,16 @@ pub async fn invites_show(user: Authenticated<User>) -> laravel::Result<Page> {
     ))
 }
 
-pub async fn invites_generate(user: Authenticated<User>) -> laravel::Result<Redirect> {
-    commerce::create_invite_code(user.id).await?;
-    Ok(Redirect::to("/invites"))
+/// Back to the page of invitations, with what was refused if something was.
+fn back_to_invites<T>(session: &Session, done: laravel::Result<T>) -> laravel::Result<Redirect> {
+    match done {
+        Ok(_) => Ok(Redirect::to("/invites")),
+        Err(error) => refused_on_page(session, error, "/invites"),
+    }
+}
+
+pub async fn invites_generate(user: Authenticated<User>, session: Session) -> laravel::Result<Redirect> {
+    back_to_invites(&session, commissions::new_invitation(user.id).await)
 }
 
 #[laravel::input]
@@ -154,10 +193,10 @@ pub struct TransferInput {
 
 pub async fn invites_transfer(
     user: Authenticated<User>,
+    session: Session,
     Valid(form): Valid<TransferInput>,
 ) -> laravel::Result<Redirect> {
-    commissions::transfer_to_wallet(user.id, form.amount).await?;
-    Ok(Redirect::to("/invites"))
+    back_to_invites(&session, commissions::transfer_to_wallet(user.id, form.amount).await)
 }
 
 #[laravel::input]
@@ -167,9 +206,16 @@ pub struct RedeemInput {
     code: String,
 }
 
-pub async fn redeem_code(user: Authenticated<User>, Valid(form): Valid<RedeemInput>) -> laravel::Result<Redirect> {
-    giftcards::redeem(user.id, &form.code).await?;
-    Ok(Redirect::to("/invites"))
+pub async fn redeem_code(
+    user: Authenticated<User>,
+    session: Session,
+    Valid(form): Valid<RedeemInput>,
+) -> laravel::Result<Redirect> {
+    let redeemed = giftcards::redeem(user.id, &form.code).await;
+    if let Ok(redeemed) = &redeemed {
+        flash(&session, redeemed.text.as_str());
+    }
+    back_to_invites(&session, redeemed)
 }
 
 #[laravel::input]
@@ -182,20 +228,26 @@ pub struct LoyaltyRedeemInput {
 
 pub async fn loyalty_redeem_web(
     user: Authenticated<User>,
+    session: Session,
     Valid(form): Valid<LoyaltyRedeemInput>,
 ) -> laravel::Result<Redirect> {
-    loyalty::redeem(user.id, &form.r#type, form.size).await?;
-    Ok(Redirect::to("/invites"))
+    back_to_invites(&session, loyalty::redeem(user.id, &form.r#type, form.size).await)
 }
 
-pub async fn addon_enable_web(user: Authenticated<User>, Params(gid): Params<u64>) -> laravel::Result<Redirect> {
-    commerce::addon_enable(user.id, gid).await?;
-    Ok(Redirect::to("/invites"))
+pub async fn addon_enable_web(
+    user: Authenticated<User>,
+    session: Session,
+    Params(gid): Params<u64>,
+) -> laravel::Result<Redirect> {
+    back_to_invites(&session, addons::enable(user.id, gid).await)
 }
 
-pub async fn addon_disable_web(user: Authenticated<User>, Params(gid): Params<u64>) -> laravel::Result<Redirect> {
-    commerce::addon_disable(user.id, gid).await?;
-    Ok(Redirect::to("/invites"))
+pub async fn addon_disable_web(
+    user: Authenticated<User>,
+    session: Session,
+    Params(gid): Params<u64>,
+) -> laravel::Result<Redirect> {
+    back_to_invites(&session, addons::disable(user.id, gid).await)
 }
 
 #[laravel::input]
@@ -562,12 +614,8 @@ pub async fn render_admin_page(user_id: u64, q: BTreeMap<String, String>) -> lar
 
     let coupons = Coupon::query().order_by(Coupon::id.desc()).limit(100).get().await?;
     let giftcards = Giftcard::query().order_by(Giftcard::id.desc()).limit(100).get().await?;
-    let products = Product::query().order_by(Product::id.desc()).get().await?;
-    let deliveries = ProductDelivery::query()
-        .order_by(ProductDelivery::id.desc())
-        .limit(50)
-        .get()
-        .await?;
+    let products = products::all().await?;
+    let (deliveries, _) = products::deliveries(Some(products::WAITING), None, 1, 50).await?;
     let apps = AppCatalogItem::query()
         .order_by(AppCatalogItem::id.desc())
         .get()
@@ -654,7 +702,6 @@ pub async fn render_admin_page(user_id: u64, q: BTreeMap<String, String>) -> lar
         "has_secret": !settings::get_or("mirror_secret", "").await?.trim().is_empty()
             || !settings::get_or("payment_proxy_secret", "").await?.trim().is_empty(),
     });
-    let stock_counts = content::product_stock_counts().await?;
     let today = calendar::today();
     let server_rank = statistics::nodes_by_traffic(today, today + DAY).await?;
     let server_last_rank = statistics::nodes_by_traffic(today - DAY, today).await?;
@@ -764,7 +811,6 @@ pub async fn render_admin_page(user_id: u64, q: BTreeMap<String, String>) -> lar
             coupons,
             giftcards,
             products,
-            stock_counts,
             deliveries,
             apps,
             banners,
@@ -991,30 +1037,27 @@ pub struct AdminCouponInput {
 
 pub async fn admin_coupon_create(
     user: Authenticated<User>,
+    session: Session,
     Valid(form): Valid<AdminCouponInput>,
 ) -> laravel::Result<Redirect> {
     require_web_admin(user.id).await?;
     let now = laravel::now().timestamp().as_second();
-    create!(Coupon {
-        code: form.code.trim(),
-        name: &form.name,
-        coupon_type: 2_i32,
+    let draft = codes::CouponDraft {
+        code: form.code.trim().to_owned(),
+        name: form.name.trim().to_owned(),
+        kind: 2,
         value: form.value.clamp(1, 100),
-        show: true,
-        limit_use: Some(100_i32),
-        limit_use_with_user: Some(1_i32),
-        limit_plan_ids: "[]",
-        limit_period: "[]",
-        owner_user_id: None::<i64>,
-        is_gift: false,
-        gift_plan_id: None::<i64>,
-        gift_period: None::<String>,
-        gift_custom_snapshot: None::<String>,
-        used_count: 0_i32,
+        limit_use: Some(100),
+        limit_use_with_user: Some(1),
+        plans: Vec::new(),
+        periods: Vec::new(),
         started_at: now - 60,
-        ended_at: now + 90 * 86400,
-    })
-    .await?;
+        ended_at: now + 90 * DAY,
+    };
+    match codes::add_coupon(&draft, true).await {
+        Ok(coupon) => flash(&session, format!("کد تخفیف {} ساخته شد.", coupon.code)),
+        Err(error) => return refused_on_tab(&session, error, "finance").await,
+    }
     Ok(admin_redirect("finance").await)
 }
 
@@ -1031,27 +1074,31 @@ pub struct AdminGiftcardInput {
     name: String,
     card_type: i32,
     value: i64,
+    /// For a card that gives a plan.
+    plan_id: Option<u64>,
 }
 
 pub async fn admin_giftcard_create(
     user: Authenticated<User>,
+    session: Session,
     Valid(form): Valid<AdminGiftcardInput>,
 ) -> laravel::Result<Redirect> {
     require_web_admin(user.id).await?;
     let now = laravel::now().timestamp().as_second();
-    let code = format!("GC-{}", uuid::Uuid::new_v4().simple().to_string()[..10].to_uppercase());
-    create!(Giftcard {
-        code: &code,
-        name: &form.name,
-        card_type: form.card_type.clamp(1, 5),
-        value: form.value.max(1),
-        plan_id: None::<i64>,
-        limit_use: 1_i32,
-        used_count: 0_i32,
+    let draft = codes::CardDraft {
+        code: String::new(),
+        name: form.name.trim().to_owned(),
+        kind: form.card_type,
+        value: form.value.max(0),
+        plan_id: form.plan_id,
+        limit_use: Some(1),
         started_at: now - 60,
-        ended_at: now + 90 * 86400,
-    })
-    .await?;
+        ended_at: now + 90 * DAY,
+    };
+    match codes::add_card(&draft).await {
+        Ok(card) => flash(&session, format!("کارت هدیه ساخته شد: {}", card.code)),
+        Err(error) => return refused_on_tab(&session, error, "finance").await,
+    }
     Ok(admin_redirect("finance").await)
 }
 
@@ -1151,54 +1198,49 @@ pub async fn admin_payment_check_pending(user: Authenticated<User>, request: Req
 #[laravel::input]
 #[validate(anyone)]
 pub struct AdminProductInput {
-    #[validate(required, max_length(80))]
+    #[validate(required, max_length(255))]
     name: String,
-    #[validate(required, max_length(40))]
-    category: String,
+    #[validate(max_length(100))]
+    category: Option<String>,
     price: i64,
     #[validate(required, max_length(20))]
-    delivery_mode: String,
+    delivery: String,
     #[validate(max_length(1000))]
     description: Option<String>,
-    #[validate(max_length(4000))]
-    unlimited_data: Option<String>,
+    /// What every buyer gets, of a product without a stock.
+    #[validate(max_length(2000))]
+    content: Option<String>,
     per_user_limit: Option<i64>,
 }
 
+/// A product with the two fields nearly all have. The API takes any.
 pub async fn admin_product_create(
     user: Authenticated<User>,
+    session: Session,
     Valid(form): Valid<AdminProductInput>,
 ) -> laravel::Result<Redirect> {
     require_web_admin(user.id).await?;
-    let mode = match form.delivery_mode.as_str() {
-        "manual" => "manual",
-        "unlimited" => "unlimited",
-        _ => "stock",
-    };
-    let unlimited_sealed = if mode == "unlimited" {
-        let raw = form.unlimited_data.as_deref().unwrap_or("").trim();
-        if raw.is_empty() {
-            None
-        } else {
-            Some(content::seal_json(&json!({ "account": raw }))?)
-        }
-    } else {
-        None
-    };
-    create!(Product {
+    let draft = products::Draft {
         name: &form.name,
-        category: &form.category,
-        description: form.description.as_deref().unwrap_or("").trim(),
-        icon: None::<String>,
-        price: form.price.max(0),
-        delivery_mode: mode,
-        fields_json: r#"[{"key":"account","label":"مشخصات","type":"text","secret":false},{"key":"secret","label":"رمز","type":"secret","secret":true}]"#,
-        unlimited_sealed,
-        per_user_limit: form.per_user_limit.filter(|limit| *limit > 0),
+        category: form.category.as_deref().unwrap_or_default(),
+        description: form.description.as_deref().unwrap_or_default(),
+        image: "",
+        price: Some(form.price),
+        delivery: &form.delivery,
+        fields: &json!([
+            { "key": "account", "label": "مشخصات", "type": "text" },
+            { "key": "secret", "label": "رمز", "type": "secret" },
+        ]),
+        content: &json!({ "account": form.content }),
+        per_user_limit: form.per_user_limit,
+        low_stock: 3,
         show: true,
-        sort: 0_i32,
-    })
-    .await?;
+        sort: 0,
+    };
+    match products::save(None, draft).await {
+        Ok(id) => flash(&session, format!("محصول #{id} ثبت شد.")),
+        Err(error) => return refused_on_tab(&session, error, "store").await,
+    }
     Ok(admin_redirect("store").await)
 }
 
@@ -1206,8 +1248,8 @@ pub async fn admin_product_create(
 #[validate(anyone)]
 pub struct AdminProductStockInput {
     product_id: u64,
-    #[validate(required, max_length(20000))]
-    raw: String,
+    #[validate(required, max_length(1000000))]
+    text: String,
 }
 
 pub async fn admin_product_stock_import(
@@ -1216,60 +1258,36 @@ pub async fn admin_product_stock_import(
     Valid(form): Valid<AdminProductStockInput>,
 ) -> laravel::Result<Redirect> {
     require_web_admin(user.id).await?;
-    let product = Product::find_or_fail(form.product_id).await?;
-    let fields: Vec<Value> = serde_json::from_str(&product.fields_json).unwrap_or_default();
-    let (units, rejected) = content::parse_product_import(&fields, &form.raw);
-    for u in &units {
-        let sealed = content::seal_json(u)?;
-        create!(ProductItem {
-            product_id: product.id,
-            sealed_data: &sealed,
-            status: 0_i32,
-            order_id: None::<i64>,
-            reserved_at: None::<i64>,
-            sold_at: None::<i64>,
-        })
-        .await?;
-    }
-    flash(
-        &session,
-        format!(
-            "ورود انبار انجام شد: {} مورد ثبت و {} خط رد شد.",
-            units.len(),
-            rejected.len()
+    match products::stock_up(form.product_id, &form.text).await {
+        Ok((added, rejected)) => flash(
+            &session,
+            format!("ورود انبار انجام شد: {added} مورد ثبت و {} خط رد شد.", rejected.len()),
         ),
-    );
+        Err(error) => return refused_on_tab(&session, error, "store").await,
+    }
     Ok(admin_redirect("store").await)
 }
 
 #[laravel::input]
 #[validate(anyone)]
 pub struct AdminManualDeliverInput {
-    #[validate(required, max_length(2000))]
-    account: String,
+    /// What the buyer gets, by the keys of the product's fields.
+    data: BTreeMap<String, String>,
     #[validate(max_length(2000))]
-    secret: Option<String>,
+    note: Option<String>,
 }
 
 pub async fn admin_product_deliver(
     user: Authenticated<User>,
+    session: Session,
     Params(id): Params<u64>,
     Valid(form): Valid<AdminManualDeliverInput>,
 ) -> laravel::Result<Redirect> {
     require_web_admin(user.id).await?;
-    let mut del = ProductDelivery::find_or_fail(id).await?;
-    let payload = json!({
-        "account": form.account.trim(),
-        "secret": form.secret.as_deref().unwrap_or("").trim(),
-    });
-    let sealed = content::seal_json(&payload)?;
-    let now = laravel::now().timestamp().as_second();
-    update!(del {
-        sealed_data: Some(sealed),
-        status: 1_i32,
-        delivered_at: Some(now),
-    })
-    .await?;
+    match products::deliver(id, &json!(form.data), form.note.as_deref().unwrap_or_default()).await {
+        Ok(()) => flash(&session, "سفارش تحویل داده شد."),
+        Err(error) => return refused_on_tab(&session, error, "store").await,
+    }
     Ok(admin_redirect("store").await)
 }
 
@@ -2944,25 +2962,16 @@ pub async fn admin_product_drop(
     Params(id): Params<u64>,
 ) -> laravel::Result<Redirect> {
     require_web_admin(user.id).await?;
-    ProductItem::query()
-        .filter(ProductItem::product_id.eq(id))
-        .delete()
-        .await?;
-    let pending_del = ProductDelivery::query()
-        .filter(ProductDelivery::product_id.eq(id))
-        .count()
-        .await?;
-    if pending_del > 0 {
-        let mut p = Product::find_or_fail(id).await?;
-        update!(p { show: false }).await?;
-        flash(
-            &session,
-            format!("محصول #{id} دارای {pending_del} تحویل تاریخی است؛ مخفی شد."),
-        );
+    let gone = match products::remove(id).await {
+        Ok(gone) => gone,
+        Err(error) => return refused_on_tab(&session, error, "store").await,
+    };
+    let text = if gone {
+        format!("محصول #{id} حذف شد.")
     } else {
-        Product::query().filter(Product::id.eq(id)).delete().await?;
-        flash(&session, format!("محصول #{id} حذف شد."));
-    }
+        format!("محصول #{id} فروش داشته است؛ مخفی شد و حذف نشد.")
+    };
+    flash(&session, text);
     Ok(admin_redirect("store").await)
 }
 

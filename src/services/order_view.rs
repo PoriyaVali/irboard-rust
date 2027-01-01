@@ -2,9 +2,9 @@
 
 use crate::models::{Coupon, Order, OrderExtra, Plan, PlanExtra, ProductDelivery, ReservedPlan};
 use crate::services::{
-    calendar, commerce, content,
+    calendar, commerce,
     delivery::{PACKAGE_NAME, Package},
-    gifts, plan_credit, settings,
+    gifts, plan_credit, products, settings,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -123,26 +123,16 @@ impl Shown {
     }
 
     fn product(&self, shown: &mut Value, order: &Order, extra: &OrderExtra) {
-        let sold: Value = extra
-            .product_snapshot
-            .as_deref()
-            .and_then(|raw| serde_json::from_str(raw).ok())
-            .unwrap_or_default();
+        let sold = products::sold(extra, &order.name);
         shown["is_product"] = json!(true);
-        shown["product"] = json!({
-            "id": extra.product_id,
-            "name": sold["name"].as_str().unwrap_or(&order.name),
-            "category": sold["category"],
-            "image": sold["image"],
-            "delivery": sold["delivery_mode"],
-        });
         shown["plan"] = json!({
             "id": 0,
-            "name": sold["name"].as_str().unwrap_or(&order.name),
+            "name": sold["name"],
             "transfer_enable": 0,
             "is_wallet_recharge": false,
             "is_product": true,
         });
+        shown["product"] = sold;
         if commerce::order_status_code(&order.status) == 3 {
             let delivered = self
                 .deliveries
@@ -204,7 +194,7 @@ pub async fn detail(user_id: u64, trade_no: &str) -> laravel::Result<Value> {
     detail["user_id"] = json!(order.user_id);
     match Kind::of(Some(&extra)) {
         Kind::Product => {
-            detail["delivery"] = json!(content::delivery_view_for_order(order.id, Some(user_id)).await?);
+            detail["delivery"] = json!(products::delivery(order.id).await?);
         }
         Kind::TopUp => {
             let bonus = commerce::deposit_bonus(order.amount).await?;

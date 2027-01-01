@@ -1,7 +1,7 @@
 use crate::http::middleware::api_compat::parse_php_form_to_json;
-use crate::models::{AccessKey, InviteCode, User};
+use crate::models::User;
 use crate::services::{
-    auth_api, calendar, commerce,
+    auth_api, calendar, codes,
     delivery::{self, Lasts},
     device, exchange, payments, platform, settings,
 };
@@ -63,56 +63,6 @@ pub async fn api_test() -> laravel::Result<Json<Value>> {
         "laravel": laravel::VERSION,
         "time": laravel::now().timestamp().as_second(),
     })))
-}
-
-pub async fn wallet_options() -> laravel::Result<Json<Value>> {
-    let amounts = [100_000_i64, 250_000, 500_000, 1_000_000, 2_000_000];
-    let mut opts = Vec::new();
-    for amount in amounts {
-        let bonus = commerce::deposit_bonus(amount).await?;
-        opts.push(json!({
-            "amount": amount,
-            "bonus": bonus,
-            "total": amount + bonus,
-        }));
-    }
-    Ok(Json(json!({ "data": opts })))
-}
-
-pub async fn email_by_token(axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
-    let token = body
-        .get("token")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| laravel::abort_with(400, "توکن الزامی است."))?;
-    let key = AccessKey::first_where(AccessKey::token.eq(token))
-        .await?
-        .ok_or_else(|| laravel::abort_with(404, "کاربر یافت نشد."))?;
-    let user = User::find_or_fail(key.user_id).await?;
-    let prof = auth_api::ensure_profile(user.id).await?;
-    if prof.banned {
-        return Err(laravel::abort_with(403, "حساب کاربری مسدود شده است."));
-    }
-    let masked = mask_email(&user.email);
-    Ok(Json(json!({
-        "data": {
-            "email": user.email,
-            "masked_email": masked,
-        }
-    })))
-}
-
-fn mask_email(email: &str) -> String {
-    let Some((name, domain)) = email.split_once('@') else {
-        return email.to_owned();
-    };
-    let chars: Vec<char> = name.chars().collect();
-    if chars.len() <= 2 {
-        format!("{name}***@{domain}")
-    } else {
-        format!("{}***{}@{domain}", chars[0], chars[chars.len() - 1])
-    }
 }
 
 // ── Passport Auth Endpoints ────────────────────────────────────────────────
@@ -239,11 +189,7 @@ async fn create_account(headers: &HeaderMap, body: &Value, verified: bool) -> la
             .filter(|s| !s.is_empty());
         let mut inviter_id = None;
         if let Some(code) = invite_code_str {
-            if let Some(mut inv) = InviteCode::query()
-                .filter(InviteCode::code.eq(code) & InviteCode::status.eq(0_i32))
-                .first()
-                .await?
-            {
+            if let Some(mut inv) = codes::invitation(code).await?.filter(|inv| inv.status == 0) {
                 inviter_id = Some(inv.user_id as i64);
                 if !settings::get_bool("invite_never_expire", false).await? {
                     update!(inv { status: 1_i32 }).await?;
@@ -434,7 +380,7 @@ pub async fn passport_quick_login_url(
 
 pub async fn passport_pv(axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
     if let Some(code) = body.get("invite_code").and_then(Value::as_str)
-        && let Some(mut inv) = InviteCode::first_where(InviteCode::code.eq(code.trim())).await?
+        && let Some(mut inv) = codes::invitation(code).await?
     {
         let pv = inv.pv + 1;
         update!(inv { pv }).await?;

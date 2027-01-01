@@ -1,12 +1,12 @@
 use app::{
     models::{Plan, PlanExtra, Setting, Subscription, User, UserProfile},
     services::{
-        access, billing, calendar, commerce, content,
+        access, billing, calendar, commerce,
         delivery::{self, Lasts, Terms},
         gifts::FixedGift,
         nodes,
         php_import::{self, Options, Report},
-        protocols, settings,
+        products, protocols, settings,
     },
 };
 use laravel::{
@@ -998,7 +998,7 @@ async fn what_customers_read_and_bought_comes_over(_app: Application) -> laravel
                 "tags": "[\"app\"]", "target_email": "customer3@example.org"})]),
             "v2_knowledge": each(json!({}), &[json!({"id": 4, "language": "fa-IR", "category": "راهنما", "title": "t",
                 "body": "b", "sort": 7, "show": 1})]),
-            "v2_product": each(json!({"show": 1, "sort": 1, "low_stock": 3}), &[
+            "v2_product": each(json!({"show": 1, "sort": 1, "low_stock": 5}), &[
                 json!({"id": 1, "name": "حساب", "category": "apple-id", "price": 250_000, "delivery": "stock",
                     "fields": fields, "per_user_limit": 2, "image": "https://example.org/p.png"}),
                 json!({"id": 2, "name": "راهنما", "category": "learn", "price": 50_000, "delivery": "unlimited",
@@ -1084,25 +1084,26 @@ async fn what_customers_read_and_bought_comes_over(_app: Application) -> laravel
     );
 
     // Products: what was sealed in PHP is sealed here, and what its key does not open is told.
-    let products = "id, name, price, delivery_mode, fields_json ->> '$[0].key', per_user_limit, icon";
+    let products = "id, name, price, delivery_mode, fields_json ->> '$[0].key', per_user_limit, low_stock, icon";
     assert_eq!(
         rows("products", products).await?,
         json!([
-            [1, "حساب", 250_000, "stock", "email", 2, "https://example.org/p.png"],
-            [2, "راهنما", 50_000, "unlimited", null, null, null],
+            [1, "حساب", 250_000, "stock", "email", 2, 5, "https://example.org/p.png"],
+            [2, "راهنما", 50_000, "unlimited", null, null, 5, null],
         ])
     );
     let open = async |from: &str| -> laravel::Result<Value> {
         let sealed = rows(from, "sealed").await?[0][0].clone();
         assert!(!sealed.as_str().unwrap().contains("example"));
-        Ok(content::open_json(sealed.as_str()))
+        Ok(Value::Object(products::open(sealed.as_str())))
     };
     let guide = open("(SELECT unlimited_sealed AS sealed FROM products WHERE id = 2)").await?;
     assert_eq!(guide, json!({"link": "https://example.org/video"}));
     let free = open("(SELECT sealed_data AS sealed FROM product_items WHERE status = 0)").await?;
     assert_eq!(free, json!({"email": "دو"}));
     let given = open("(SELECT sealed_data AS sealed FROM product_deliveries WHERE order_id = 104)").await?;
-    assert_eq!(given, json!({"email": "یک", "note": "خوش آمدید"}));
+    assert_eq!(given, json!({"email": "یک"}));
+    assert_eq!(rows("product_deliveries", "note").await?, json!([["خوش آمدید"]]));
     let told = "موجودی محصولات: 1 مورد اطلاعاتش با APP_KEY داخل فایل باز نشد (3)";
     assert!(report.text().contains(told), "{}", report.text());
     assert_eq!(rows("orders", "name, amount").await?, json!([["حساب", 250_000]]));

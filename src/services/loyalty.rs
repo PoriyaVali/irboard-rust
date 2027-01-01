@@ -5,7 +5,7 @@
 
 use crate::models::{CardPayment, Coupon, LoyaltyLog, Order, OrderExtra, Subscription, User, UserProfile};
 use crate::services::{
-    auth_api, commerce, commissions, delivery, payments::money, protocols::BYTES_PER_GB, settings, telegram,
+    auth_api, codes, commerce, commissions, delivery, payments::money, protocols::BYTES_PER_GB, settings, telegram,
 };
 use laravel::{
     db,
@@ -13,7 +13,6 @@ use laravel::{
     time::ToSpan,
 };
 use serde_json::{Value, json};
-use uuid::Uuid;
 
 /// How long after the end of a plan its owner may buy the next one without breaking the run.
 const STREAK_GAP: i64 = 2 * DAY;
@@ -21,8 +20,6 @@ const DAY: i64 = 86_400;
 const COUPON_DAYS: i64 = 30;
 /// What points buy, and in which sizes: gigabytes, days, and a discount code for so many points.
 const PACKS: [(&str, [i64; 3]); 3] = [("gb", [1, 5, 10]), ("day", [1, 7, 30]), ("coupon", [250, 500, 1000])];
-/// Without the letters and digits that are taken for each other.
-const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 const PAGE: u64 = 10;
 
 fn refuse(why: impl Into<String>) -> laravel::Error {
@@ -418,14 +415,8 @@ pub async fn redeem(user_id: u64, kind: &str, size: i64) -> laravel::Result<Valu
 
 async fn issue_coupon(user_id: u64, value: i64, now: i64) -> laravel::Result<Coupon> {
     let code = loop {
-        let random = Uuid::new_v4().into_bytes();
-        let code: String = random
-            .iter()
-            .take(8)
-            .map(|byte| char::from(CODE_ALPHABET[usize::from(*byte) % CODE_ALPHABET.len()]))
-            .collect();
-        let code = format!("LP{code}");
-        if !Coupon::query().filter(Coupon::code.eq(&code)).exists().await? {
+        let code = format!("LP{}", codes::random(8));
+        if codes::coupon(&code).await?.is_none() {
             break code;
         }
     };

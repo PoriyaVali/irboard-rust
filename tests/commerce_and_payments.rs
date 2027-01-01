@@ -58,7 +58,19 @@ async fn custom_plan_gift_reserved_coupons_giftcards_invites_and_loyalty(app: Ap
             "value": 20,
             "limit_use": 10,
             "limit_use_with_user": 5,
+            "started_at": 0,
+            "ended_at": laravel::now().timestamp().as_second() + 86_400,
         }))
+        .await
+        .assert_ok();
+    // A new one waits until it is switched on.
+    let coupon = app::models::Coupon::first_where(app::models::Coupon::code.eq("SAVE20"))
+        .await?
+        .unwrap();
+    assert!(!coupon.show);
+    app.post("/api/v1/admin/coupon/show")
+        .header("Authorization", &admin_jwt)
+        .json(json!({ "id": coupon.id }))
         .await
         .assert_ok();
 
@@ -251,10 +263,20 @@ async fn custom_plan_gift_reserved_coupons_giftcards_invites_and_loyalty(app: Ap
     let gc = app
         .post("/api/v1/admin/giftcard/generate")
         .header("Authorization", &admin_jwt)
-        .json(json!({ "name": "Welcome", "type": 1, "value": 55_000, "limit_use": 1 }))
+        .json(json!({
+            "name": "Welcome",
+            "type": 1,
+            "value": 55_000,
+            "limit_use": 1,
+            "started_at": 0,
+            "ended_at": laravel::now().timestamp().as_second() + 86_400,
+        }))
         .await;
     gc.assert_ok();
-    let gc_code = gc.json()["data"][0]["code"].as_str().unwrap().to_owned();
+    let gc_code = app::models::Giftcard::first_where(app::models::Giftcard::name.eq("Welcome"))
+        .await?
+        .unwrap()
+        .code;
     app.post("/api/v1/user/redeemgiftcard")
         .header("Authorization", &friend_jwt)
         .json(json!({ "giftcard": gc_code }))

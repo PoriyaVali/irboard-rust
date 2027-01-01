@@ -28,7 +28,7 @@ async fn digital_products_appstore_music_ai_agents_and_content(app: Application)
             "category": "AI",
             "description": "Shared account",
             "price": 250_000,
-            "delivery_mode": "stock",
+            "delivery": "stock",
             "fields": [
                 {"key": "email", "label": "Email", "type": "text", "secret": false},
                 {"key": "pass", "label": "Pass", "type": "secret", "secret": true}
@@ -44,7 +44,7 @@ async fn digital_products_appstore_music_ai_agents_and_content(app: Application)
         .header("Authorization", &admin_jwt)
         .json(json!({
             "product_id": prod.id,
-            "raw": "acc1@example.com|Secret#1\nacc2@example.com|Secret#2",
+            "text": "acc1@example.com|Secret#1\nacc2@example.com|Secret#2",
         }))
         .await
         .assert_ok();
@@ -69,9 +69,11 @@ async fn digital_products_appstore_music_ai_agents_and_content(app: Application)
         .await;
     deliv.assert_ok();
     let djson = deliv.json();
-    assert_eq!(djson["data"]["status"], 1);
-    assert_eq!(djson["data"]["data"]["email"], "acc1@example.com");
-    assert_eq!(djson["data"]["data"]["pass"], "Secret#1");
+    assert_eq!(djson["data"]["status"], 3);
+    let delivered = &djson["data"]["delivery"];
+    assert_eq!(delivered["status"], "delivered");
+    assert_eq!(delivered["fields"][0]["value"], "acc1@example.com");
+    assert_eq!(delivered["fields"][1]["value"], "Secret#1");
 
     // 2. Managed App Store + SSRF protection + live merge into guest appConfig
     app.post("/api/v1/admin/appstore/probe-url")

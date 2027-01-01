@@ -38,8 +38,14 @@ interface Addon {
     group_id: number;
     name: string;
     price_per_gb: number;
-    note: string;
-    enabled: boolean;
+    note: string | null;
+    /** The customer pays for this group by the gigabyte. */
+    active: boolean;
+    /** The customer may use it without paying for it. */
+    granted: boolean;
+    can_enable: boolean;
+    /** Why it cannot be switched on now. */
+    reason: string | null;
 }
 
 interface Props {
@@ -336,15 +342,21 @@ export default function Invites({
                                         تعرفه: {money(a.price_per_gb)} به ازای هر گیگابایت
                                         {a.note ? ` · ${a.note}` : ''}
                                     </p>
+                                    {!a.active && a.reason && <p>{a.reason}</p>}
                                 </div>
-                                <Link
-                                    as="button"
-                                    method="post"
-                                    className={a.enabled ? 'quiet' : ''}
-                                    href={`/invites/addons/${a.group_id}/${a.enabled ? 'disable' : 'enable'}`}
-                                >
-                                    {a.enabled ? 'غیرفعال‌سازی' : 'فعال‌سازی'}
-                                </Link>
+                                {a.granted ? (
+                                    <span className="badge">در اختیار شماست</span>
+                                ) : (
+                                    <Link
+                                        as="button"
+                                        method="post"
+                                        className={a.active ? 'quiet' : ''}
+                                        disabled={!a.active && !a.can_enable}
+                                        href={`/invites/addons/${a.group_id}/${a.active ? 'disable' : 'enable'}`}
+                                    >
+                                        {a.active ? 'غیرفعال‌سازی' : 'فعال‌سازی'}
+                                    </Link>
+                                )}
                             </div>
                         ))}
                     </section>
