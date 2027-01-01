@@ -1,7 +1,7 @@
 //! The configuration a node gets: `UniProxyController::config()` of PHP Irboard for V2bX, and `V2\ServerController` for
 //! the program v2node.
 
-use super::{managed, pull_interval, push_interval, xhttp};
+use super::{gateway, managed, pull_interval, push_interval, xhttp};
 use crate::{
     models::{Node, NodeExtra, ServerRoute},
     services::{
@@ -40,7 +40,7 @@ pub async fn of(full: &FullNode) -> laravel::Result<Result<Value, Declined>> {
     let mut config = match kind.as_str() {
         "v2node" => return Ok(Ok(v2node(full).await?)),
         "trusttunnel" => trusttunnel(full).await?,
-        kind if registry::get(kind).is_some() => match mihomo(full, kind) {
+        kind if registry::get(kind).is_some() => match mihomo(full, kind).await? {
             Ok(config) => config,
             Err(declined) => return Ok(Err(declined)),
         },
@@ -183,29 +183,44 @@ fn presented_name(full: &FullNode) -> String {
         .to_owned()
 }
 
-/// Mihomo's kinds. V2bX can serve some of them, and only when the node is its and no service outside.
-fn mihomo(full: &FullNode, kind: &str) -> Result<Value, Declined> {
+/// Mihomo's kinds. V2bX serves some of them itself, and can be the entry to a service outside of some others.
+async fn mihomo(full: &FullNode, kind: &str) -> laravel::Result<Result<Value, Declined>> {
     if full
         .extra
         .as_ref()
         .and_then(|extra| extra.parent_id)
         .is_some_and(|id| id > 0)
     {
-        return Err(Declined::new(
+        return Ok(Err(Declined::new(
             409,
             "node_has_parent",
             "برای نود دارای والد، V2bX را به شناسهٔ نود اصلی متصل کنید.",
-        ));
+        )));
     }
     let own = full.protocol_settings();
-    match own.as_object() {
-        Some(own) if outbound::is_managed(kind, own) => Ok(managed::config(kind, &full.node.host, own)?),
-        _ => Err(Declined::new(
-            501,
-            "node_unmanaged",
-            "این نود در حالت سرویس خارجی است یا هنوز ورودی سرور چندکاربره ندارد.",
-        )),
+    let own = own.as_object().cloned().unwrap_or_default();
+    if outbound::has_gateway(kind, &own) {
+        let node = outbound::Source {
+            kind,
+            name: &full.node.name,
+            host: &full.node.host,
+            port: full.node.port.into(),
+            server_port: full.effective_server_port().into(),
+            settings: &own,
+        };
+        let routes = managed::check_routes(&full.route_ids()).await?;
+        return Ok(routes
+            .and_then(|()| gateway::config(full.node.id, node))
+            .map_err(Declined::from));
     }
+    if outbound::is_managed(kind, &own) {
+        return Ok(managed::config(kind, &full.node.host, &own).map_err(Declined::from));
+    }
+    Ok(Err(Declined::new(
+        501,
+        "node_unmanaged",
+        "این نود در حالت سرویس خارجی است یا هنوز ورودی سرور چندکاربره ندارد.",
+    )))
 }
 
 /// The configuration the program v2node asks for.

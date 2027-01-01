@@ -3,6 +3,7 @@
 
 pub mod config;
 pub mod devices;
+pub mod gateway;
 pub mod identity;
 pub mod managed;
 pub mod xhttp;

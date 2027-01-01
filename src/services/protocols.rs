@@ -2885,11 +2885,17 @@ pub async fn save_node(proto: &str, payload: &Value) -> laravel::Result<FullNode
     if !allow_empty_host && !has_port_range {
         laravel::abort_unless((1..=65535).contains(&port), 422)?;
     }
-    let server_port = payload
-        .get("server_port")
-        .and_then(val_to_i64)
-        .filter(|&p| (1..=65535).contains(&p))
-        .unwrap_or(i64::from(port.clamp(1, 65535))) as i32;
+    // A port of V2bX's own stays when an edit does not speak of it; otherwise it listens on the node's port.
+    let listener = match payload.get("server_port") {
+        Some(port) => val_to_i64(port),
+        None => existing_node
+            .as_ref()
+            .zip(existing_extra.as_ref())
+            .filter(|(node, extra)| extra.server_port != node.port)
+            .map(|(_, extra)| extra.server_port.into()),
+    }
+    .filter(|port| (1..=65535).contains(port));
+    let server_port = listener.unwrap_or(i64::from(port.clamp(1, 65535))) as i32;
 
     let plan_id = payload.get("plan_id").and_then(val_to_u64).unwrap_or(1);
     let enabled = payload
@@ -3507,10 +3513,26 @@ pub async fn save_node(proto: &str, payload: &Value) -> laravel::Result<FullNode
     profiles::outbound::prepare(&protocol, &mut ps_map, &ps_before, parent_id.is_some())
         .map_err(|problem| laravel::abort_with(422, problem))?;
     // A node V2bX could not serve is refused here, where the administrator reads why.
-    if parent_id.is_none() && profiles::outbound::is_managed(&protocol, &ps_map) {
+    let is_gateway = profiles::outbound::has_gateway(&protocol, &ps_map);
+    if is_gateway && parent_id.is_some() {
+        return Err(laravel::abort_with(422, "درگاه باید نود مستقل و بدون والد باشد."));
+    }
+    if is_gateway || (parent_id.is_none() && profiles::outbound::is_managed(&protocol, &ps_map)) {
         let routes: Vec<Value> = serde_json::from_str(&route_ids_str).unwrap_or_default();
         let routes: Vec<u64> = routes.iter().filter_map(val_to_u64).collect();
-        nodes::managed::check(&protocol, &ps_map)
+        let settings = if is_gateway {
+            nodes::gateway::check(profiles::outbound::Source {
+                kind: &protocol,
+                name,
+                host,
+                port: port.into(),
+                server_port: listener.unwrap_or(0),
+                settings: &ps_map,
+            })
+        } else {
+            nodes::managed::check(&protocol, &ps_map)
+        };
+        settings
             .and(nodes::managed::check_routes(&routes).await?)
             .map_err(|(_, text)| laravel::abort_with(422, text))?;
     }

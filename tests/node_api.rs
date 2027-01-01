@@ -456,3 +456,116 @@ async fn a_node_v2bx_could_not_serve_is_refused_when_it_is_saved(_app: Applicati
     }
     Ok(())
 }
+
+#[laravel::test]
+async fn v2bx_is_the_entry_to_a_service_outside(app: Application) -> laravel::Result<()> {
+    settings::set("server_token", TOKEN).await?;
+    let host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
+    let with = |settings: Value| {
+        let mut all = json!({"host": "service.example.org", "port": 22, "server_port": 8443,
+            "gateway_host": "gate.example.org"});
+        all.as_object_mut()
+            .unwrap()
+            .extend(settings.as_object().unwrap().clone());
+        all
+    };
+    // An overlay network has no address of its own.
+    let within = |settings: Value| {
+        let mut all = with(settings);
+        all["host"] = json!("");
+        all["port"] = Value::Null;
+        all
+    };
+    // The ways on are what PHP answers for the same nodes.
+    for (kind, settings, gateway) in [
+        (
+            "ssh",
+            with(json!({"username": "root", "password": "pw", "host_key": [host_key]})),
+            json!({"type": "ssh", "username": "root", "password": "pw", "host-key": [host_key],
+                "host-key-algorithms": ["ssh-ed25519"], "server": "service.example.org", "port": 22}),
+        ),
+        (
+            "wireguard",
+            with(
+                json!({"port": 51820, "ip": "10.0.0.2", "private_key": "own", "public_key": "its", "udp": true,
+                "allowed_ips": ["0.0.0.0/0"]}),
+            ),
+            json!({"type": "wireguard", "ip": "10.0.0.2", "private-key": "own", "udp": true, "peers": [{
+                "public-key": "its", "allowed-ips": ["0.0.0.0/0"], "server": "service.example.org", "port": 51820}]}),
+        ),
+        (
+            "gostrelay",
+            with(json!({"port": 8443, "username": "u", "password": "p", "tls": 1, "udp": true, "sni": ""})),
+            json!({"type": "gost-relay", "udp": true, "tls": true, "username": "u", "password": "p",
+                "server": "service.example.org", "port": 8443}),
+        ),
+        (
+            "openvpn",
+            with(json!({"port": 1194, "proto": "udp", "ca": "the CA", "username": "u", "password": "p"})),
+            json!({"type": "openvpn", "proto": "udp", "ca": "the CA", "username": "u", "password": "p",
+                "server": "service.example.org", "port": 1194}),
+        ),
+        (
+            "zerotier",
+            within(json!({"network": "8056c2e21c000001", "udp": true})),
+            json!({"type": "zerotier", "network": "8056c2e21c000001", "udp": true}),
+        ),
+        (
+            "easytier",
+            within(json!({"network_name": "net", "network_secret": "s", "peers": ["tcp://peer.example.org:11010"]})),
+            json!({"type": "easytier", "network-name": "net", "network-secret": "s",
+                "peers": ["tcp://peer.example.org:11010"], "no-listener": true}),
+        ),
+    ] {
+        assert_eq!(
+            of_node(&app, kind, settings).await?,
+            json!({"host": "gate.example.org", "server_name": "gate.example.org", "server_port": 8443, "tls": true,
+                "username": "{{uuid}}", "password": "{{uuid}}", "gateway": gateway}),
+            "{kind}"
+        );
+    }
+    let tailscale = node("tailscale", &[], within(json!({"auth_key": "tskey-1", "udp": true}))).await?;
+    let (_, config) = configuration(&app, "tailscale", tailscale).await;
+    assert_eq!(
+        config["gateway"],
+        json!({"type": "tailscale", "auth-key": "tskey-1", "udp": true, "hostname": format!("irboard-{tailscale}")})
+    );
+    // Without an entry of V2bX's these are services outside.
+    let outside = node("zerotier", &[], json!({"network": "8056c2e21c000001"})).await?;
+    assert_eq!(configuration(&app, "zerotier", outside).await.0, 501);
+
+    for (kind, settings, reason) in [
+        (
+            "gostrelay",
+            with(json!({"gateway_host": "https://gate.example.org/x"})),
+            "دامنهٔ عمومی",
+        ),
+        ("gostrelay", with(json!({"server_port": null})), "پورت ورودی درگاه"),
+        (
+            "gostrelay",
+            with(json!({"host": "GATE.example.org", "port": 8443})),
+            "همان ورودی درگاه",
+        ),
+        ("gostrelay", with(json!({"interface_name": "eth0"})), "مجاز نیست"),
+        ("gostrelay", with(json!({"username": "{{uuid}}"})), "قالب کاربر"),
+        ("gostrelay", with(json!({"parent_id": tailscale})), "بدون والد"),
+        ("ssh", with(json!({"username": "root", "password": "pw"})), "کلید عمومی"),
+        (
+            "ssh",
+            with(json!({"username": "root", "host_key": [host_key]})),
+            "password",
+        ),
+        ("tailscale", with(json!({"auth_key": "k"})), "شبکهٔ مجازی"),
+        (
+            "tailscale",
+            within(json!({"control_url": "http://head.example.org"})),
+            "https://",
+        ),
+        ("zerotier", within(json!({"network": "x"})), "network"),
+        ("easytier", within(json!({"network_name": "net"})), "همتای خروجی"),
+    ] {
+        let refused = node(kind, &[], settings).await.expect_err(reason);
+        assert!(refused.to_string().contains(reason), "{kind}: {refused}");
+    }
+    Ok(())
+}
