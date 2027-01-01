@@ -1,4 +1,5 @@
-//! What a request sends, read the way PHP's controllers read it.
+//! The fields of a request as PHP's `$request->input()` gives them: those of its body and those of its address together,
+//! each read with PHP's casts.
 
 use crate::{http::middleware::api_compat::parse_php_form_to_json, services::profiles::php};
 use axum::{
@@ -10,9 +11,9 @@ use serde_json::{Map, Value};
 
 /// The fields of a request's body and of its address; those of the body come first.
 #[derive(Debug, Clone, Default)]
-pub struct Input(pub Map<String, Value>);
+pub struct Fields(pub Map<String, Value>);
 
-impl<S: Send + Sync> FromRequest<S> for Input {
+impl<S: Send + Sync> FromRequest<S> for Fields {
     type Rejection = JsonRejection;
 
     async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
@@ -30,7 +31,7 @@ impl<S: Send + Sync> FromRequest<S> for Input {
     }
 }
 
-impl From<Value> for Input {
+impl From<Value> for Fields {
     fn from(fields: Value) -> Self {
         match fields {
             Value::Object(fields) => Self(fields),
@@ -39,7 +40,7 @@ impl From<Value> for Input {
     }
 }
 
-impl Input {
+impl Fields {
     /// Whether the field was sent, be it empty.
     pub fn has(&self, name: &str) -> bool {
         self.0.contains_key(name)

@@ -14,7 +14,6 @@ pub mod exchange;
 pub mod filters;
 pub mod giftcards;
 pub mod gifts;
-pub mod input;
 pub mod logging;
 pub mod loyalty;
 pub mod loyalty_history;

@@ -5,10 +5,10 @@
 
 use super::api_staff_mirror::require_mirror_secret;
 use crate::{
+    http::fields::{Fields, ids},
     models::MusicTrack,
     services::{
         auth_api,
-        input::{Input, ids},
         music::{self, files, usage},
         pcre::{Pcre, re},
     },
@@ -24,8 +24,8 @@ use serde_json::{Value, json};
 const FOR_GOOD: &str = "public, max-age=31536000, immutable";
 
 /// The signed-in account and the music page's settings, if there is such a page.
-async fn open(headers: &HeaderMap, input: &Input) -> laravel::Result<(u64, music::Settings)> {
-    let user = account(headers, input).await?;
+async fn open(headers: &HeaderMap, fields: &Fields) -> laravel::Result<(u64, music::Settings)> {
+    let user = account(headers, fields).await?;
     let settings = music::settings().await?;
     if !settings.enabled {
         return Err(abort_with(404, "موزیک در دسترس نیست"));
@@ -33,27 +33,27 @@ async fn open(headers: &HeaderMap, input: &Input) -> laravel::Result<(u64, music
     Ok((user, settings))
 }
 
-async fn account(headers: &HeaderMap, input: &Input) -> laravel::Result<u64> {
-    let token = input.get("auth_data").and_then(Value::as_str);
+async fn account(headers: &HeaderMap, fields: &Fields) -> laravel::Result<u64> {
+    let token = fields.get("auth_data").and_then(Value::as_str);
     Ok(auth_api::authenticate(headers, token).await?.user.id)
 }
 
 /// The list, or only what differs for this account when the app has revision `rev`.
-pub async fn music_fetch(headers: HeaderMap, input: Input) -> laravel::Result<Response> {
-    let user = account(&headers, &input).await?;
-    let page = music::page(user, &input.text("rev")).await?;
+pub async fn music_fetch(headers: HeaderMap, fields: Fields) -> laravel::Result<Response> {
+    let user = account(&headers, &fields).await?;
+    let page = music::page(user, &fields.text("rev")).await?;
     Ok(Response::new(format!(r#"{{"data":{page}}}"#)).with_header("Content-Type", "application/json"))
 }
 
-pub async fn music_lyrics(headers: HeaderMap, input: Input) -> laravel::Result<Json<Value>> {
-    open(&headers, &input).await?;
-    Ok(Json(json!({ "data": music::lyrics(input.id("id")).await? })))
+pub async fn music_lyrics(headers: HeaderMap, fields: Fields) -> laravel::Result<Json<Value>> {
+    open(&headers, &fields).await?;
+    Ok(Json(json!({ "data": music::lyrics(fields.id("id")).await? })))
 }
 
 /// Asks for one of today's downloads; the app fetches the file only when it is granted.
-pub async fn music_download(headers: HeaderMap, input: Input) -> laravel::Result<Json<Value>> {
-    let (user, settings) = open(&headers, &input).await?;
-    let id = input.id("id");
+pub async fn music_download(headers: HeaderMap, fields: Fields) -> laravel::Result<Json<Value>> {
+    let (user, settings) = open(&headers, &fields).await?;
+    let id = fields.id("id");
     let there = MusicTrack::query()
         .filter(MusicTrack::id.eq(id) & MusicTrack::show.eq(true))
         .exists()
@@ -64,9 +64,9 @@ pub async fn music_download(headers: HeaderMap, input: Input) -> laravel::Result
     Ok(Json(json!({ "data": usage::download(user, id, &settings).await? })))
 }
 
-pub async fn music_played(headers: HeaderMap, input: Input) -> laravel::Result<Json<Value>> {
-    let (user, _) = open(&headers, &input).await?;
-    let heard = match input.get("ids") {
+pub async fn music_played(headers: HeaderMap, fields: Fields) -> laravel::Result<Json<Value>> {
+    let (user, _) = open(&headers, &fields).await?;
+    let heard = match fields.get("ids") {
         Some(list @ (Value::Array(_) | Value::Object(_))) => ids(list),
         Some(one) => ids(&json!([one])),
         None => Vec::new(),
@@ -74,9 +74,9 @@ pub async fn music_played(headers: HeaderMap, input: Input) -> laravel::Result<J
     Ok(Json(json!({ "data": usage::played(user, &heard).await? })))
 }
 
-pub async fn music_like(headers: HeaderMap, input: Input) -> laravel::Result<Json<Value>> {
-    let (user, _) = open(&headers, &input).await?;
-    usage::like(user, input.id("id"), input.yes("on")).await?;
+pub async fn music_like(headers: HeaderMap, fields: Fields) -> laravel::Result<Json<Value>> {
+    let (user, _) = open(&headers, &fields).await?;
+    usage::like(user, fields.id("id"), fields.yes("on")).await?;
     Ok(Json(json!({ "data": true })))
 }
 
@@ -84,10 +84,10 @@ pub async fn music_like(headers: HeaderMap, input: Input) -> laravel::Result<Jso
 
 /// What the relay in Iran keeps a copy of, so that people there hear songs from a server in the country and the tunnel
 /// carries each song once. Switched off for a while is no reason to fetch everything again later.
-pub async fn mirror_music(headers: HeaderMap, input: Input) -> laravel::Result<Json<Value>> {
+pub async fn mirror_music(headers: HeaderMap, fields: Fields) -> laravel::Result<Json<Value>> {
     require_mirror_secret(&headers).await?;
     let rev = music::settings().await?.rev;
-    if input.text("rev") == rev {
+    if fields.text("rev") == rev {
         return Ok(Json(json!({ "data": { "rev": rev } })));
     }
     Ok(Json(json!({ "data": { "rev": rev, "files": music::files().await? } })))
