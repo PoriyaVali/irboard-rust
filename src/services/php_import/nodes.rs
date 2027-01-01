@@ -42,6 +42,7 @@ pub async fn bring(dump: &Dump, known: &mut Known, report: &mut Report) -> larav
         above = above.max(day?.id("server_id"));
     }
     known.nodes = ids(nodes.iter().map(|(_, kind, node)| (*kind, node.int("id"))), above);
+    put_in_order(&mut nodes);
     let highest = nodes.iter().map(|(_, _, node)| node.id("id")).max().unwrap_or(0);
     super::raise("nodes", highest.max(above)).await?;
 
@@ -115,6 +116,32 @@ fn ids<'a>(nodes: impl Iterator<Item = (&'a str, i64)>, least: u64) -> BTreeMap<
         .collect()
 }
 
+/// Customers see the nodes by `sort`, and here those of the same place by their id. PHP puts of these the kinds with
+/// the shorter rows first (`array_multisort` in `ServerService` compares the rows), and the nodes of a kind by their
+/// number. Where an admin has never sorted the nodes, or not the newest ones, all get the place they have in PHP.
+fn put_in_order(nodes: &mut [(&str, &str, Row)]) {
+    // The kinds that came with Mihomo have shortened rows, whatever their tables hold.
+    let length = |kind: &str, node: &Row| match kind {
+        "shadowsocks" | "vmess" | "trojan" | "tuic" | "vless" | "anytls" | "v2node" | "mdns" | "trusttunnel" => {
+            node.0.len()
+        }
+        "hysteria" => node.0.len() + 1,
+        _ => 0,
+    };
+    nodes.sort_by_cached_key(|(_, kind, node)| {
+        let (sort, length) = (node.int("sort"), length(kind, node));
+        (sort, length, node.int("id"), (*kind).to_owned())
+    });
+    if nodes
+        .windows(2)
+        .any(|pair| pair[0].2.int("sort") == pair[1].2.int("sort"))
+    {
+        for (place, (_, _, node)) in (1..).zip(nodes) {
+            node.0.insert("sort".into(), json!(place));
+        }
+    }
+}
+
 /// A row of a node's table as the admin panel would send it.
 fn payload(known: &Known, kind: &str, id: u64, node: &Row) -> Value {
     let mut payload = node.0.clone();
@@ -149,6 +176,51 @@ async fn bring_tunnels(dump: &Dump, known: &Known, report: &mut Report) -> larav
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn customers_see_the_nodes_in_the_order_they_know() {
+        let node = |id: i64, sort: Value, columns: usize| {
+            let mut row = json!({"id": id, "sort": sort});
+            for column in 2..columns {
+                row[format!("column{column}")] = Value::Null;
+            }
+            Row(row.as_object().cloned().unwrap_or_default())
+        };
+        let order = |mut nodes: Vec<(&'static str, &'static str, Row)>| -> Vec<(String, i64)> {
+            put_in_order(&mut nodes);
+            nodes
+                .iter()
+                .map(|(_, kind, node)| (format!("{kind} {}", node.int("id")), node.int("sort")))
+                .collect()
+        };
+        let places = |all: &[(&str, i64)]| -> Vec<(String, i64)> {
+            all.iter().map(|(name, place)| ((*name).to_owned(), *place)).collect()
+        };
+        // Nobody has sorted them: the kind with the shorter row is first, then the smaller number.
+        let unsorted = vec![
+            ("", "vmess", node(1, Value::Null, 21)),
+            ("", "vless", node(2, json!(0), 21)),
+            ("", "vless", node(1, Value::Null, 21)),
+            ("", "shadowsocks", node(7, Value::Null, 17)),
+            ("", "mieru", node(3, json!(0), 29)),
+        ];
+        assert_eq!(
+            order(unsorted),
+            places(&[
+                ("mieru 3", 1),
+                ("shadowsocks 7", 2),
+                ("vless 1", 3),
+                ("vmess 1", 4),
+                ("vless 2", 5)
+            ])
+        );
+        // An admin has: the places stay as they are.
+        let sorted = vec![
+            ("", "vmess", node(1, json!(8), 21)),
+            ("", "vless", node(1, json!(3), 21)),
+        ];
+        assert_eq!(order(sorted), places(&[("vless 1", 3), ("vmess 1", 8)]));
+    }
 
     #[test]
     fn a_kind_and_a_number_mean_one_node() {

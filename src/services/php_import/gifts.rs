@@ -32,7 +32,7 @@ impl FromOrders {
         for order in dump.rows("v2_order")? {
             let order = order?;
             found.highest_plan = found.highest_plan.max(order.id("plan_id"));
-            // A cancelled order has given its use back.
+            // A cancelled order does not count against what one customer may use.
             if let Some(coupon) = order.maybe_id("coupon_id")
                 && order.int("status") != 2
             {

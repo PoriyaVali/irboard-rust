@@ -182,7 +182,10 @@ pub async fn bring_music(dump: &Dump, known: &Known, report: &mut Report) -> lar
     let streams = dump.head("streams");
     let mut likes: HashMap<u64, i64> = HashMap::new();
     for like in dump.rows(LIKES)? {
-        *likes.entry(like?.id("track_id")).or_default() += 1;
+        let like = like?;
+        if known.users.contains(&like.id("user_id")) {
+            *likes.entry(like.id("track_id")).or_default() += 1;
+        }
     }
     let (mut sections, mut tracks) = (HashSet::new(), HashSet::new());
     copy!(dump, report, "v2_music_section", MusicSection, |section| {

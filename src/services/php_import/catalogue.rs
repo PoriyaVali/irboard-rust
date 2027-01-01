@@ -163,8 +163,8 @@ pub async fn bring_payments(dump: &Dump, report: &mut Report) -> laravel::Result
     Ok(())
 }
 
-/// PHP counts a coupon's `limit_use` down with every order and back up when one is cancelled. Here the limit stays as
-/// it is and the orders that hold a use are counted.
+/// PHP counts a coupon's `limit_use` down with every order. Here the limit stays as it is and the uses are counted:
+/// those of the orders there are, so that as many are left as in PHP.
 pub async fn bring_coupons(
     dump: &Dump,
     known: &Known,

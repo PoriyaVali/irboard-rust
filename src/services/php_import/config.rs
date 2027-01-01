@@ -160,7 +160,11 @@ fn bring_tables(dump: &Dump, found: &mut BTreeMap<String, String>, report: &mut 
     let mut last = None;
     for prices in dump.rows("v2_plan_prices")? {
         let prices = prices?;
-        let read = (prices.time("updated_at"), prices.int("last_exchange_rate"));
+        let at = prices.maybe_time("price_updated_at");
+        let read = (
+            at.unwrap_or_else(|| prices.time("updated_at")),
+            prices.int("last_exchange_rate"),
+        );
         if read.1 > 0 && last.is_none_or(|last| last < read) {
             last = Some(read);
         }

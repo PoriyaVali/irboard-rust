@@ -215,7 +215,7 @@ fn connects(account: &Row, now: i64) -> bool {
 
 fn has_traffic_and_time(account: &Row, now: i64) -> bool {
     account.int("u") + account.int("d") < account.int("transfer_enable")
-        && account.maybe_int("expired_at").is_none_or(|end| end > now)
+        && account.end("expired_at").is_none_or(|end| end > now)
 }
 
 fn email(account: &Row) -> String {
@@ -308,7 +308,7 @@ fn subscription(account: &Row, plan_id: u64, tells_online: bool) -> db::Values {
         user_id: account.id("id"),
         plan_id: plan_id,
         // NULL is never in PHP and 0 is never here; a plan with an end long ago has ended.
-        expires: account.maybe_int("expired_at").map_or(0, |end| end.max(1)),
+        expires: account.end("expired_at").map_or(0, |end| end.max(1)),
         quota_bytes: account.int("transfer_enable"),
         used_bytes: uploaded + account.int("d").max(0),
         uploaded: uploaded,
@@ -339,7 +339,7 @@ pub async fn bring_belongings(dump: &Dump, known: &Known, report: &mut Report) -
             group_id,
             is_paid: grant.flag("is_paid"),
             unbilled_bytes: grant.int("unbilled_bytes"),
-            expired_at: grant.maybe_int("expired_at"),
+            expired_at: grant.end("expired_at"),
             created_at: grant.stamp("created_at"),
             updated_at: grant.stamp("updated_at"),
         }))

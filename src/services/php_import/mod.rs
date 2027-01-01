@@ -118,7 +118,8 @@ pub async fn run(path: &Path, options: Options) -> laravel::Result<Report> {
         }
     };
     all.commit().await?;
-    put_rules(&dump, &mut report);
+    let folder = laravel::config().app.resource_path("rules");
+    put_rules(&folder, dump.head("rules"), &mut report);
     // What a running panel remembers of the settings it had.
     for key in [
         SECURE_PATH_CACHE_KEY,
@@ -203,6 +204,16 @@ const OWN: [&str; 16] = [
     "traffic_reports",
 ];
 
+/// What an admin knows a panel by; of the other tables only their number is told.
+const KNOWN_BY: [(&str, &str); 6] = [
+    ("users", "حساب"),
+    ("orders", "سفارش"),
+    ("plans", "پلن"),
+    ("nodes", "نود"),
+    ("payments", "روش پرداخت"),
+    ("tickets", "تیکت"),
+];
+
 /// PHP's numbers have to be free here: only an empty panel can take them, or one that is emptied for it.
 async fn make_room(replace: bool, report: &mut Report) -> laravel::Result<()> {
     let tables: Vec<(String,)> = db::query!(
@@ -211,12 +222,19 @@ async fn make_room(replace: bool, report: &mut Report) -> laravel::Result<()> {
     )
     .select_as()
     .await?;
-    let mut filled = Vec::new();
+    let (mut filled, mut others) = (Vec::new(), 0);
     for (table,) in tables.iter().filter(|(table,)| !OWN.contains(&table.as_str())) {
         let rows = db::table(table.as_str()).count().await?;
-        if rows > 0 {
-            filled.push(format!("{table}: {rows}"));
+        match KNOWN_BY.iter().position(|(known, _)| known == table) {
+            _ if rows == 0 => {}
+            Some(at) => filled.push((at, format!("{rows} {}", KNOWN_BY[at].1))),
+            None => others += 1,
         }
+    }
+    filled.sort();
+    let mut filled: Vec<String> = filled.into_iter().map(|(_, what)| what).collect();
+    if others > 0 {
+        filled.push(format!("{others} جدول دیگر"));
     }
     if !filled.is_empty() {
         let filled = filled.join("، ");
@@ -303,14 +321,20 @@ fn to_do(dump: &Dump, report: &mut Report) {
     for (table, files) in [
         (
             "v2_music_track",
-            "public/music/t و public/music/c (آهنگ‌ها و تصویرهایشان)",
+            "پوشه‌های public/music/t و public/music/c نسخهٔ PHP (آهنگ‌ها و تصویرها) را در همان مسیر این پنل کپی کنید.",
         ),
-        ("store", "public/app-files (فایل‌ها و تصویرهای فروشگاه)"),
-        ("v2_bot_texts", "public/bot_files (فایل‌های راهنمای ربات)"),
-        ("v2_card_payments", "storage/app/card-receipts (رسیدهای کارت‌به‌کارت)"),
+        (
+            "store",
+            "پوشهٔ public/app-files نسخهٔ PHP (فایل‌ها و تصویرهای فروشگاه) را در همان مسیر این پنل کپی کنید.",
+        ),
+        (
+            "v2_card_payments",
+            "پوشهٔ storage/app/card-receipts نسخهٔ PHP (رسیدهای کارت‌به‌کارت) را در storage/app/private/card-receipts \
+             این پنل کپی کنید.",
+        ),
     ] {
         if report.count(table) > 0 {
-            report.note(format!("این پوشه را از نسخهٔ PHP به همان جای این پنل کپی کنید: {files}"));
+            report.note(files);
         }
     }
     if let Some(rules) = dump.head("rules").as_object()
@@ -334,9 +358,8 @@ fn to_do(dump: &Dump, report: &mut Report) {
 
 /// The admin's own templates for what clients get, which PHP has beside its own. A file of the same name that says
 /// something else stays as `….old`.
-fn put_rules(dump: &Dump, report: &mut Report) {
-    let folder = laravel::config().app.resource_path("rules");
-    for (name, text) in dump.head("rules").as_object().into_iter().flatten() {
+fn put_rules(folder: &Path, rules: &Value, report: &mut Report) {
+    for (name, text) in rules.as_object().into_iter().flatten() {
         let (Some(text), false) = (text.as_str(), name.contains(['/', '\\'])) else {
             continue;
         };
@@ -346,7 +369,7 @@ fn put_rules(dump: &Dump, report: &mut Report) {
             Ok(_) => {
                 std::fs::rename(&path, folder.join(format!("{name}.old"))).and_then(|()| std::fs::write(&path, text))
             }
-            Err(_) => std::fs::create_dir_all(&folder).and_then(|()| std::fs::write(&path, text)),
+            Err(_) => std::fs::create_dir_all(folder).and_then(|()| std::fs::write(&path, text)),
         };
         if let Err(error) = written {
             report.note(format!(
@@ -354,5 +377,38 @@ fn put_rules(dump: &Dump, report: &mut Report) {
                 path.display()
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn templates_of_the_admin_replace_ours_and_keep_them() -> std::io::Result<()> {
+        let folder = std::env::temp_dir().join(format!("irboard-rules-{}", uuid::Uuid::new_v4()));
+        let rules = json!({"custom.clash.yaml": "theirs", "../outside.yaml": "x", "no text": 7});
+        let mut report = Report::default();
+        put_rules(&folder, &rules, &mut report);
+        let read = |name: &str| std::fs::read_to_string(folder.join(name));
+        assert_eq!(read("custom.clash.yaml")?, "theirs");
+        // The same once more changes nothing; something else than what is there puts that aside.
+        put_rules(&folder, &rules, &mut report);
+        assert!(read("custom.clash.yaml.old").is_err());
+        std::fs::write(folder.join("custom.clash.yaml"), "ours")?;
+        put_rules(&folder, &rules, &mut report);
+        assert_eq!(
+            (read("custom.clash.yaml")?, read("custom.clash.yaml.old")?),
+            ("theirs".into(), "ours".into())
+        );
+        assert_eq!(std::fs::read_dir(&folder)?.count(), 2);
+        assert!(!folder.join("../outside.yaml").exists());
+        assert_eq!(
+            report.lines().len(),
+            Report::default().lines().len(),
+            "nothing went wrong"
+        );
+        std::fs::remove_dir_all(&folder)
     }
 }

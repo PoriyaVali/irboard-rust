@@ -203,6 +203,11 @@ impl Row {
         }
     }
 
+    /// When something ends: NULL is never. What is no number has ended, so that nothing lasts for ever by mistake.
+    pub fn end(&self, column: &str) -> Option<i64> {
+        self.value(column).map(|_| self.int(column))
+    }
+
     /// For the columns that are narrower here; what does not fit becomes the nearest number that does.
     pub fn small(&self, column: &str) -> i32 {
         self.maybe_small(column).unwrap_or(0)
