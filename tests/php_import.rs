@@ -3,7 +3,7 @@ use app::{
     services::{
         access, billing, commerce,
         delivery::{self, Lasts, Terms},
-        platform, protocols,
+        nodes, platform, protocols,
     },
 };
 use laravel::testing::prelude::*;
@@ -91,8 +91,8 @@ async fn imported_group_override_matches_feed_node_and_billing(_app: Application
     assert_eq!(feed[0].node.name, "Override");
     let reports = std::collections::BTreeMap::from([(sub.user_id, [20, 30])]);
     for node in protocols::load_full_nodes().await? {
-        let users = protocols::eligible_users_for_node(&node).await?;
-        assert_eq!(users.len(), usize::from(node.node.name == "Override"));
+        let users = nodes::users::of(&node).await?;
+        assert_eq!(users.accounts.len(), usize::from(node.node.name == "Override"));
         protocols::record_node_push(&node, None, &reports).await?;
     }
     // Both nodes' reports count: a node says who used it, not who may.

@@ -488,7 +488,8 @@ async fn all_node_protocols_uniproxy_v2node_subs_and_security(app: Application) 
     assert_eq!(packed.header("content-type"), Some("application/x-msgpack"));
     let decoded: serde_json::Value = rmp_serde::from_slice(packed.bytes()).unwrap();
     assert_eq!(decoded, users.json());
-    assert_ne!(users.header("etag"), packed.header("etag"));
+    // One list, in whatever form: V2bX keeps its ETag when it is sent changes.
+    assert_eq!(users.header("etag"), packed.header("etag"));
     app.post(path)
         .header("X-Response-Format", "msgpack")
         .header("If-None-Match", packed.header("etag").unwrap())

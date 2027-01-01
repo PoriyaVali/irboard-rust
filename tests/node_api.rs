@@ -1,15 +1,20 @@
 //! The API V2bX talks to: who may ask, what a node is told, and what its reports leave behind.
 
 use app::{
-    models::{AuditLog, Plan, ServerGroup, ServerRoute, StatUserDevice, Subscription, User, UserProfile},
-    services::{access, auth_api, calendar, nodes::devices, protocols, settings},
+    models::{
+        AuditLog, Plan, Posting, ServerGroup, ServerRoute, StatUserDevice, Subscription, User, UserGroup, UserProfile,
+    },
+    services::{access, auth_api, calendar, node_crypto, nodes::devices, protocols, settings},
 };
 use laravel::{
+    db,
     model::{create, update},
     testing::prelude::*,
     time::ToSpan,
 };
 use serde_json::Value;
+use sha1::{Digest, Sha1};
+use std::collections::BTreeMap;
 
 const TOKEN: &str = "node-api-token";
 const GIB: i64 = 1_073_741_824;
@@ -567,5 +572,228 @@ async fn v2bx_is_the_entry_to_a_service_outside(app: Application) -> laravel::Re
         let refused = node(kind, &[], settings).await.expect_err(reason);
         assert!(refused.to_string().contains(reason), "{kind}: {refused}");
     }
+    Ok(())
+}
+
+/// A node that keeps its list like V2bX: it says which one it has, applies the changes it is sent, and
+/// works out the hash of what it ends up with.
+struct Follower {
+    path: String,
+    etag: String,
+    users: BTreeMap<u64, Value>,
+}
+
+#[derive(Debug, PartialEq)]
+enum Told {
+    Nothing,
+    Everything,
+    /// How many accounts were set and how many taken away.
+    Changes(usize, usize),
+}
+
+impl Follower {
+    fn of(kind: &str, node: u64) -> Self {
+        Self {
+            path: path("user", kind, node),
+            etag: String::new(),
+            users: BTreeMap::new(),
+        }
+    }
+
+    fn hash(&self) -> String {
+        let limit = |user: &Value, name: &str| user[name].as_i64().unwrap_or(0);
+        let lines: Vec<_> = self
+            .users
+            .iter()
+            .map(|(id, user)| {
+                let (speed, devices) = (limit(user, "speed_limit"), limit(user, "device_limit"));
+                format!("{id},{speed},{devices},{}", user["uuid"].as_str().unwrap())
+            })
+            .collect();
+        node_crypto::hex_lower(&Sha1::digest(lines.join("\n")))
+    }
+
+    async fn ask(&mut self, app: &Application) -> Told {
+        let asked = app
+            .get(&self.path)
+            .header("If-None-Match", &self.etag)
+            .header("X-Response-Format", "msgpack")
+            .header("X-User-Delta", if self.etag.is_empty() { "" } else { "1" })
+            .await;
+        let etag = asked.header("etag").unwrap().to_owned();
+        let whole = app.get(&self.path).await;
+        assert_eq!(whole.header("etag"), Some(etag.as_str()));
+        let of = |users: &Value| -> BTreeMap<u64, Value> {
+            let users = users.as_array().unwrap().iter();
+            users.map(|user| (user["id"].as_u64().unwrap(), user.clone())).collect()
+        };
+        let told = if asked.status() == 304 {
+            assert_eq!(etag, self.etag);
+            Told::Nothing
+        } else {
+            asked.assert_ok();
+            assert_eq!(asked.header("content-type"), Some("application/x-msgpack"));
+            let body: Value = rmp_serde::from_slice(asked.bytes()).unwrap();
+            if asked.header("x-user-delta") == Some("1") {
+                assert_eq!(format!("{:?}", body["base"].as_str().unwrap()), self.etag);
+                let (set, del) = (of(&body["set"]), body["del"].as_array().unwrap());
+                let told = Told::Changes(set.len(), del.len());
+                self.users.extend(set);
+                self.users.retain(|id, _| !del.contains(&json!(id)));
+                assert_eq!(self.hash(), body["hash"]);
+                told
+            } else {
+                self.users = of(&body["users"]);
+                Told::Everything
+            }
+        };
+        assert_eq!(self.users, of(&whole.json()["users"]));
+        assert_eq!(format!("{:?}", self.hash()), etag);
+        self.etag = etag;
+        told
+    }
+}
+
+async fn changes_of_access() -> laravel::Result<i64> {
+    let changes = db::query!("SELECT seq FROM sqlite_sequence WHERE name = 'access_changes'");
+    Ok(changes.scalar().await?.unwrap())
+}
+
+/// One statement about one account, as somebody at the database would write it.
+async fn write(sql: &'static str, account: u64) -> laravel::Result<()> {
+    let written = db::default_connection()?.query(sql).bind(account).update().await?;
+    assert_eq!(written, 1, "{sql}");
+    Ok(())
+}
+
+async fn pay(user: &User, amount: i64) -> laravel::Result<()> {
+    let reference = format!("test:{}:{amount}", user.id);
+    create!(Posting {
+        user_id: user.id,
+        amount,
+        reference: &reference,
+    })
+    .await?;
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_node_hears_of_every_change_of_its_users_and_of_nothing_else(app: Application) -> laravel::Result<()> {
+    app.freeze_second();
+    settings::set("server_token", TOKEN).await?;
+    let plan = plan().await?;
+    let (own, relay) = (group("own").await?, group("relay").await?);
+    let node = node("vless", &[own, relay], json!({})).await?;
+    let (user, other) = (customer(&plan, own).await?, customer(&plan, own).await?);
+    let guest = customer(&plan, 999).await?;
+    let mut v2bx = Follower::of("vless", node);
+    assert_eq!(v2bx.ask(&app).await, Told::Everything);
+    assert_eq!(v2bx.users.keys().copied().collect::<Vec<_>>(), [user.id, other.id]);
+    assert_eq!(v2bx.ask(&app).await, Told::Nothing);
+
+    // What decides nothing does not even make the panel look: traffic within a plan, money of somebody
+    // who bought no group, a new link.
+    let before = changes_of_access().await?;
+    let traffic = json!({(user.id.to_string()): [GIB, GIB], (other.id.to_string()): [1, 2]});
+    app.post(path("push", "vless", node)).json(traffic).await.assert_ok();
+    pay(&user, 500).await?;
+    write("UPDATE access_keys SET token = 'another' WHERE user_id = ?", user.id).await?;
+    write("UPDATE user_profiles SET remarks = 'known' WHERE user_id = ?", user.id).await?;
+    assert_eq!(changes_of_access().await?, before);
+    assert_eq!(v2bx.ask(&app).await, Told::Nothing);
+
+    for (sql, told) in [
+        (
+            "UPDATE user_profiles SET speed_limit = 50 WHERE user_id = ?",
+            Told::Changes(1, 0),
+        ),
+        (
+            "UPDATE user_profiles SET device_limit = 3 WHERE user_id = ?",
+            Told::Changes(1, 0),
+        ),
+        (
+            "UPDATE user_profiles SET speed_limit = 0 WHERE user_id = ?",
+            Told::Changes(1, 0),
+        ),
+        (
+            "UPDATE access_keys SET uuid = 'another' WHERE user_id = ?",
+            Told::Changes(1, 0),
+        ),
+        (
+            "UPDATE user_profiles SET banned = 1 WHERE user_id = ?",
+            Told::Changes(0, 1),
+        ),
+        (
+            "UPDATE user_profiles SET banned = 0 WHERE user_id = ?",
+            Told::Changes(1, 0),
+        ),
+        (
+            "UPDATE user_profiles SET group_id = 999 WHERE user_id = ?",
+            Told::Changes(0, 1),
+        ),
+        ("UPDATE subscriptions SET expires = 1 WHERE user_id = ?", Told::Nothing),
+    ] {
+        write(sql, user.id).await?;
+        assert_eq!(v2bx.ask(&app).await, told, "{sql}");
+    }
+
+    // A plan that is used up, and one whose time is over: nobody writes that down.
+    let mut month = Subscription::first_where(Subscription::user_id.eq(other.id))
+        .await?
+        .unwrap();
+    let all = json!({(other.id.to_string()): [0, 100 * GIB]});
+    app.post(path("push", "vless", node)).json(all).await.assert_ok();
+    assert_eq!(v2bx.ask(&app).await, Told::Changes(0, 1));
+    let ends = laravel::now().timestamp().as_second() + 100;
+    update!(month {
+        used_bytes: 0_i64,
+        expires: ends
+    })
+    .await?;
+    assert_eq!(v2bx.ask(&app).await, Told::Changes(1, 0));
+    for (seconds, told) in [(100, Told::Nothing), (1, Told::Changes(0, 1))] {
+        app.travel(seconds.seconds());
+        assert_eq!(v2bx.ask(&app).await, told);
+    }
+
+    // A group beside the plan's, for a while.
+    let now = laravel::now().timestamp().as_second();
+    let mut grant = create!(UserGroup {
+        user_id: guest.id,
+        group_id: relay,
+        is_paid: true,
+        unbilled_bytes: 0_i64,
+        expired_at: Some(now + 60),
+    })
+    .await?;
+    assert_eq!(v2bx.ask(&app).await, Told::Changes(1, 0));
+    for (seconds, told) in [(59, Told::Nothing), (1, Told::Changes(0, 1))] {
+        app.travel(seconds.seconds());
+        assert_eq!(v2bx.ask(&app).await, told);
+    }
+    update!(grant { expired_at: None }).await?;
+    assert_eq!(v2bx.ask(&app).await, Told::Changes(1, 0));
+    // Once it has a price, it takes a wallet with something in it.
+    let mut tier = ServerGroup::find_or_fail(relay).await?;
+    update!(tier {
+        addon_enabled: true,
+        price_per_gb: 1000_i64
+    })
+    .await?;
+    assert_eq!(v2bx.ask(&app).await, Told::Changes(0, 1));
+    pay(&guest, 5_000).await?;
+    assert_eq!(v2bx.ask(&app).await, Told::Changes(1, 0));
+    let before = changes_of_access().await?;
+    for (gigabytes, told) in [(1, Told::Nothing), (2, Told::Nothing), (3, Told::Changes(0, 1))] {
+        let traffic = json!({(guest.id.to_string()): [gigabytes * GIB, 0]});
+        app.post(path("push", "vless", node)).json(traffic).await.assert_ok();
+        assert_eq!(v2bx.ask(&app).await, told);
+    }
+    assert_eq!(changes_of_access().await?, before + 1);
+    update!(tier { addon_enabled: false }).await?;
+    assert_eq!(v2bx.ask(&app).await, Told::Changes(1, 0));
+    UserGroup::query().filter(UserGroup::id.eq(grant.id)).delete().await?;
+    assert_eq!(v2bx.ask(&app).await, Told::Changes(0, 1));
+    assert!(v2bx.users.is_empty());
     Ok(())
 }

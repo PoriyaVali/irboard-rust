@@ -1,12 +1,11 @@
 use crate::{
     http::middleware::audit_log::Agreed,
-    models::Node,
     services::{
         auth_api,
         nodes::{
             config, devices,
             identity::{self, Unknown},
-            traffic,
+            traffic, users,
         },
         protocols::{self, FullNode},
         settings,
@@ -17,7 +16,7 @@ use axum::{
     extract::Query as UrlQuery,
     http::{HeaderMap, Uri},
 };
-use laravel::{http::IntoResponse, model::update, prelude::*};
+use laravel::{db, http::IntoResponse, prelude::*};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -111,6 +110,23 @@ fn done() -> Response {
     Response::new(Json(json!({"data": true})))
 }
 
+/// Note when a node last asked for its users, and from where.
+async fn heard(full: &FullNode, headers: &HeaderMap) -> laravel::Result<()> {
+    let (node, now) = (full.node.id, laravel::now().timestamp().as_second());
+    if full.node.seen + 30 < now {
+        db::query!("UPDATE nodes SET seen = {now} WHERE id = {node}")
+            .update()
+            .await?;
+    }
+    let ip = auth_api::client_ip(headers);
+    if !ip.is_empty() && full.extra.as_ref().is_some_and(|extra| extra.reporter_ip != ip) {
+        db::query!("UPDATE node_extras SET reporter_ip = {ip} WHERE node_id = {node}")
+            .update()
+            .await?;
+    }
+    Ok(())
+}
+
 fn cached_bytes(body: Vec<u8>, mime: &str, digest: &[u8], headers: &HeaderMap) -> Response {
     use sha1::{Digest, Sha1};
     let hash = crate::services::node_crypto::hex_lower(&Sha1::digest(if digest.is_empty() { &body } else { digest }));
@@ -195,25 +211,25 @@ pub async fn legacy(uri: Uri, UrlQuery(asked): UrlQuery<Asked>, headers: HeaderM
             Ok(Response::new(Json(json!({"ret":1,"msg":"ok"}))))
         }
         "user" => {
-            let mut list = protocols::eligible_users_for_node(&full).await?;
-            for user in &mut list {
-                let uuid = user["uuid"].take();
-                user.as_object_mut().unwrap().remove("uuid");
-                match proto {
-                    "vmess" => {
-                        user["v2ray_user"] = json!({"uuid":uuid,"email":format!("{}@v2board.user",uuid.as_str().unwrap_or_default()),"alter_id":0,"level":0})
+            heard(&full, &headers).await?;
+            let list: Vec<Value> = users::of(&full)
+                .await?
+                .accounts
+                .iter()
+                .map(|account| {
+                    let (id, uuid) = (account.id, &account.uuid);
+                    match proto {
+                        "vmess" => json!({"id": id, "v2ray_user": {
+                            "uuid": uuid, "email": format!("{uuid}@v2board.user"), "alter_id": 0, "level": 0,
+                        }}),
+                        "trojan" => json!({"id": id, "trojan_user": {"password": uuid}}),
+                        _ => json!({
+                            "id": id, "port": full.effective_server_port(), "secret": uuid,
+                            "cipher": full.extra.as_ref().map(|extra| &extra.cipher),
+                        }),
                     }
-                    "trojan" => user["trojan_user"] = json!({"password":uuid}),
-                    _ => {
-                        *user = json!({"id":user["id"],"port":full.effective_server_port(),"cipher":full.extra.as_ref().map(|e| &e.cipher),"secret":uuid})
-                    }
-                }
-            }
-            let now = laravel::now().timestamp().as_second();
-            let mut node = full.node;
-            if node.seen + 30 < now {
-                update!(node { seen: now }).await?;
-            }
+                })
+                .collect();
             let mut payload = json!({"data":list});
             if proto != "shadowsocks" {
                 payload["msg"] = json!("ok");
@@ -237,33 +253,35 @@ pub async fn config(UrlQuery(asked): UrlQuery<Asked>, headers: HeaderMap, body: 
     }
 }
 
+/// The accounts that may use the node, all of them or only what changed since the list it has.
 pub async fn users(UrlQuery(asked): UrlQuery<Asked>, headers: HeaderMap, body: Bytes) -> Answer {
     let full = asked.with(&body).node(&headers).await?;
-    let now = laravel::now().timestamp().as_second();
-    let list = protocols::eligible_users_for_node(&full).await?;
-    if full.node.seen + 30 < now
-        && let Some(mut node) = Node::find(full.node.id).await?
-    {
-        update!(node { seen: now }).await?;
-    }
-    let ip = auth_api::client_ip(&headers);
-    if !ip.is_empty()
-        && full.extra.as_ref().is_none_or(|e| e.reporter_ip != ip)
-        && let Some(mut ex) =
-            crate::models::NodeExtra::first_where(crate::models::NodeExtra::node_id.eq(full.node.id)).await?
-    {
-        update!(ex { reporter_ip: &ip }).await?;
-    }
-    let payload = json!({ "users": list });
-    if headers
-        .get("x-response-format")
-        .and_then(|h| h.to_str().ok())
-        .is_some_and(|s| s.contains("msgpack"))
-    {
-        let bytes = rmp_serde::to_vec_named(&payload).map_err(|_| laravel::abort(500))?;
-        return Ok(cached_bytes(bytes, "application/x-msgpack", &[], &headers));
-    }
-    Ok(cached(payload, &headers))
+    heard(&full, &headers).await?;
+    let list = users::of(&full).await?;
+    let header = |name: &str| {
+        let value = headers.get(name).and_then(|value| value.to_str().ok());
+        value.unwrap_or_default()
+    };
+    let known = header("if-none-match");
+    let response = if known.contains(&list.hash) {
+        Response::new("").with_status(304)
+    } else if !header("x-response-format").contains("msgpack") {
+        Response::new(list.json()).with_header("Content-Type", "application/json")
+    } else {
+        let base = known.trim_start_matches("W/").trim_matches('"');
+        let changes = match header("x-user-delta") {
+            "1" => list.changes_since(base),
+            _ => None,
+        };
+        match changes {
+            Some(changes) => Response::new(changes).with_header("X-User-Delta", "1"),
+            None => Response::new(list.msgpack()),
+        }
+        .with_header("Content-Type", "application/x-msgpack")
+    };
+    Ok(response
+        .with_header("ETag", format!("\"{}\"", list.hash))
+        .with_header("Cache-Control", "private, no-cache"))
 }
 
 pub async fn push(UrlQuery(asked): UrlQuery<Asked>, headers: HeaderMap, body: Bytes) -> Answer {

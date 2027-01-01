@@ -59,8 +59,6 @@ pub async fn record(node_id: u64, reports: &BTreeMap<u64, Vec<String>>) -> larav
 struct Online {
     user_id: u64,
     devices: i64,
-    /// The account may connect, and only with so many devices.
-    limited: bool,
 }
 
 /// Every account a node reported lately.
@@ -73,18 +71,12 @@ async fn online() -> laravel::Result<Vec<Online>> {
         "WITH recent AS ( \
              SELECT user_id, alive_count, ips_json, updated_at_ts, \
                  MAX(updated_at_ts) OVER (PARTITION BY user_id) AS last \
-             FROM node_alive_users WHERE updated_at_ts >= {oldest}), \
-         online AS ( \
-             SELECT user_id, CASE WHEN {by_address} \
-                 THEN COUNT(DISTINCT substr(ip.value, 1, instr(ip.value || '_', '_') - 1)) \
-                 ELSE SUM(alive_count) END AS devices \
-             FROM recent LEFT JOIN json_each(CASE WHEN {by_address} THEN ips_json ELSE '[]' END) AS ip \
-             WHERE last > {held} AND updated_at_ts >= last - {counts} GROUP BY user_id) \
-         SELECT online.user_id, online.devices, EXISTS ( \
-             SELECT 1 FROM user_profiles AS p JOIN subscriptions AS s ON s.user_id = p.user_id \
-             WHERE p.user_id = online.user_id AND p.device_limit > 0 AND NOT p.banned \
-                 AND s.used_bytes < s.quota_bytes AND (s.expires = 0 OR s.expires >= {now})) AS limited \
-         FROM online"
+             FROM node_alive_users WHERE updated_at_ts >= {oldest}) \
+         SELECT user_id, CASE WHEN {by_address} \
+             THEN COUNT(DISTINCT substr(ip.value, 1, instr(ip.value || '_', '_') - 1)) \
+             ELSE SUM(alive_count) END AS devices \
+         FROM recent LEFT JOIN json_each(CASE WHEN {by_address} THEN ips_json ELSE '[]' END) AS ip \
+         WHERE last > {held} AND updated_at_ts >= last - {counts} GROUP BY user_id"
     )
     .select_as::<Online>()
     .await
@@ -92,10 +84,11 @@ async fn online() -> laravel::Result<Vec<Online>> {
 
 /// The devices online of each account the nodes hold to a number of them.
 pub async fn counts() -> laravel::Result<BTreeMap<String, i64>> {
+    let limited = super::users::with_device_limit().await?;
     Ok(online()
         .await?
         .into_iter()
-        .filter(|account| account.limited)
+        .filter(|account| limited.contains(&account.user_id))
         .map(|account| (account.user_id.to_string(), account.devices))
         .collect())
 }
