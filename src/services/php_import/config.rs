@@ -80,6 +80,7 @@ pub async fn bring(dump: &Dump, now: i64, report: &mut Report) -> laravel::Resul
     for (name, key) in [
         ("GOOGLE_ID", "google_client_id"),
         ("GOOGLE_SECRET", "google_client_secret"),
+        ("GOOGLE_REDIRECT_URI", "google_redirect_uri"),
         ("MIRROR_SYNC_SECRET", "mirror_secret"),
         ("EXCHANGE_RELAY_URL", exchange::RELAY_URL),
     ] {

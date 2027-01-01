@@ -1241,7 +1241,8 @@ async fn settings_mean_here_what_they_meant(app: Application) -> laravel::Result
                 "telegram_bot_token": "1:x", "subscribe_path": "/my/links", "stop_register": null},
             "env": {"APP_KEY": APP_KEY, "MAIL_HOST": "mail.example.org", "MAIL_PORT": "465", "MAIL_USERNAME": "me",
                 "MAIL_PASSWORD": "pw", "MAIL_ENCRYPTION": "ssl", "MAIL_FROM_ADDRESS": "me@example.org",
-                "MAIL_FROM_NAME": "null", "GOOGLE_ID": "gid", "GOOGLE_SECRET": "gs", "MIRROR_SYNC_SECRET": "m"},
+                "MAIL_FROM_NAME": "null", "GOOGLE_ID": "gid", "GOOGLE_SECRET": "gs",
+                "GOOGLE_REDIRECT_URI": "https://example.org/back", "MIRROR_SYNC_SECRET": "m"},
             "themes": {"v2board": {"custom_html": "<b>x</b>"}}
         }),
         &json!({
@@ -1268,6 +1269,7 @@ async fn settings_mean_here_what_they_meant(app: Application) -> laravel::Result
         ("email_from_address", "me@example.org"),
         ("google_client_id", "gid"),
         ("google_client_secret", "gs"),
+        ("google_redirect_uri", "https://example.org/back"),
         ("mirror_secret", "m"),
         ("test_volume", "750"),
         ("custom_plan_pricing", packages),
