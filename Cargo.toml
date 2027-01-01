@@ -31,6 +31,8 @@ serde_yaml_ng = { version = "0.10", default-features = false }
 hmac = "0.13"
 sha1 = "0.11"
 rmp-serde = "1.3"
+# Groups of a Clash template choose their nodes by patterns, and administrators' patterns look ahead: `/^(?!.*IR).*$/`.
+fancy-regex = "0.22"
 
 # Line tables keep panic and backtrace locations while making builds faster and binaries smaller.
 [profile.dev]
