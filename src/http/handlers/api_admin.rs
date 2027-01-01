@@ -5741,12 +5741,7 @@ pub async fn user_bulk_delete(headers: HeaderMap, axum::Json(body): axum::Json<V
         }
     }
 
-    let mut deleted = 0usize;
-    for uid in matched_ids {
-        if platform::drop_user(admin.user.id, uid).await.is_ok() {
-            deleted += 1;
-        }
-    }
+    let deleted = crate::services::user_removal::delete_users(admin.user.id, &matched_ids).await?;
     Ok(Json(json!({ "data": deleted })))
 }
 

@@ -12,7 +12,7 @@ use super::{
     receipts::{self, Receipt},
     text,
 };
-use crate::models::{CardPayment, Order, OrderExtra, Payment, Posting};
+use crate::models::{CardPayment, Order, OrderExtra, Payment, Posting, User};
 use crate::services::{access, commerce};
 use laravel::{
     db,
@@ -412,6 +412,12 @@ pub async fn verify_amount(admin_id: u64, id: u64, arrived: i64) -> laravel::Res
 async fn verify(admin_id: u64, id: u64, arrived: Option<i64>) -> laravel::Result<String> {
     let (card, decision) = Box::pin(db::transaction(async |_| {
         let mut card = undecided(id).await?;
+        if User::find(card.user_id).await?.is_none() {
+            return Err(laravel::abort_with(
+                404,
+                "حساب این کاربر حذف شده است؛ پرداخت را فقط می‌توان رد کرد.",
+            ));
+        }
         let order_id = card.order_id as u64;
         let arrived = arrived.unwrap_or(card.expected_amount);
         let over = arrived - card.expected_amount;

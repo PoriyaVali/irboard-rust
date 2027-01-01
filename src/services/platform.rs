@@ -9,7 +9,7 @@ use crate::services::{
     delivery::{self, Lasts},
     giftcards,
     payments::{self, bot},
-    protocols, settings,
+    protocols, settings, user_removal,
 };
 use base64::prelude::{BASE64_STANDARD, BASE64_URL_SAFE_NO_PAD, Engine as _};
 use laravel::{
@@ -22,6 +22,8 @@ use laravel::{
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use uuid::Uuid;
+
+pub use user_removal::delete_user as drop_user;
 
 // ── Telegram Bot, Force-Join, Trial, Interactive Store & SSO ───────────────
 
@@ -3839,138 +3841,6 @@ pub async fn run_scheduled_backup_if_due() -> laravel::Result<Value> {
     run_backup(None).await
 }
 
-/// Foreign-key safe deletion of a user and all dependent records (refuses self-delete or last admin).
-pub async fn drop_user(admin_id: u64, target_id: u64) -> laravel::Result<()> {
-    if admin_id == target_id {
-        return Err(laravel::abort_with(422, "نمی‌توانید حساب خودتان را حذف کنید."));
-    }
-    let _user = User::find_or_fail(target_id).await?;
-    if Administrator::check(target_id).await? {
-        let admin_count = Administrator::query().get().await?.len();
-        if admin_count <= 1 {
-            return Err(laravel::abort_with(422, "نمی‌توانید آخرین مدیر سیستم را حذف کنید."));
-        }
-    }
-    db::transaction(async |_| {
-        let order_ids: Vec<u64> = Order::query()
-            .filter(Order::user_id.eq(target_id))
-            .get()
-            .await?
-            .into_iter()
-            .map(|o| o.id)
-            .collect();
-        for oid in &order_ids {
-            let _ = db::query!("DELETE FROM order_extras WHERE order_id = {oid}")
-                .statement()
-                .await;
-            let _ = db::query!("DELETE FROM payment_tracks WHERE order_id = {oid}")
-                .statement()
-                .await;
-            let _ = db::query!("DELETE FROM card_payments WHERE order_id = {oid}")
-                .statement()
-                .await;
-            let _ = db::query!("DELETE FROM product_deliveries WHERE order_id = {oid}")
-                .statement()
-                .await;
-        }
-        let ticket_ids: Vec<u64> = Ticket::query()
-            .filter(Ticket::user_id.eq(target_id))
-            .get()
-            .await?
-            .into_iter()
-            .map(|t| t.id)
-            .collect();
-        for tid in &ticket_ids {
-            let _ = db::query!("DELETE FROM ticket_messages WHERE ticket_id = {tid}")
-                .statement()
-                .await;
-        }
-        let _ = db::query!("DELETE FROM ticket_messages WHERE user_id = {target_id}")
-            .statement()
-            .await;
-        let _ = db::query!("DELETE FROM tickets WHERE user_id = {target_id}")
-            .statement()
-            .await;
-        let _ = db::query!("DELETE FROM api_sessions WHERE user_id = {target_id}")
-            .statement()
-            .await;
-        let _ = db::query!("DELETE FROM quick_login_tokens WHERE user_id = {target_id}")
-            .statement()
-            .await;
-        let _ = db::query!("DELETE FROM access_keys WHERE user_id = {target_id}")
-            .statement()
-            .await;
-        let _ = db::query!("DELETE FROM subscriptions WHERE user_id = {target_id}")
-            .statement()
-            .await;
-        let _ = db::query!("DELETE FROM user_profiles WHERE user_id = {target_id}")
-            .statement()
-            .await;
-        let _ = db::query!("DELETE FROM user_groups WHERE user_id = {target_id}")
-            .statement()
-            .await;
-        let _ = db::query!("DELETE FROM user_group_usages WHERE user_id = {target_id}")
-            .statement()
-            .await;
-        let _ = db::query!("DELETE FROM user_networks WHERE user_id = {target_id}")
-            .statement()
-            .await;
-        let _ = db::query!("DELETE FROM invite_codes WHERE user_id = {target_id}")
-            .statement()
-            .await;
-        let _ = db::query!("DELETE FROM loyalty_logs WHERE user_id = {target_id}")
-            .statement()
-            .await;
-        let _ = db::query!("DELETE FROM reserved_plans WHERE user_id = {target_id}")
-            .statement()
-            .await;
-        let _ = db::query!("DELETE FROM coupon_usages WHERE user_id = {target_id}")
-            .statement()
-            .await;
-        let _ = db::query!("DELETE FROM giftcard_usages WHERE user_id = {target_id}")
-            .statement()
-            .await;
-        let _ = db::query!("DELETE FROM music_downloads WHERE user_id = {target_id}")
-            .statement()
-            .await;
-        let _ = db::query!("DELETE FROM music_likes WHERE user_id = {target_id}")
-            .statement()
-            .await;
-        let _ = db::query!("DELETE FROM product_deliveries WHERE user_id = {target_id}")
-            .statement()
-            .await;
-        let _ = db::query!("DELETE FROM card_payments WHERE user_id = {target_id}")
-            .statement()
-            .await;
-        let _ = db::query!("DELETE FROM orders WHERE user_id = {target_id}")
-            .statement()
-            .await;
-        let _ = db::query!("DELETE FROM postings WHERE user_id = {target_id}")
-            .statement()
-            .await;
-        let _ = db::query!("DELETE FROM traffic_logs WHERE user_id = {target_id}")
-            .statement()
-            .await;
-        let _ = db::query!("DELETE FROM node_alive_users WHERE user_id = {target_id}")
-            .statement()
-            .await;
-        let _ = db::query!("DELETE FROM administrators WHERE user_id = {target_id}")
-            .statement()
-            .await;
-        let _ = db::query!("DELETE FROM commission_logs WHERE user_id = {target_id} OR invite_user_id = {target_id}")
-            .statement()
-            .await;
-        let _ = db::query!("DELETE FROM reseller_logs WHERE staff_id = {target_id} OR user_id = {target_id}")
-            .statement()
-            .await;
-        User::query().filter(User::id.eq(target_id)).delete().await?;
-        Ok(())
-    })
-    .await?;
-    tracing::warn!(target: "irboard::security", admin_id, target_id, "user permanently deleted");
-    Ok(())
-}
-
 /// Find (and optionally delete when `apply` is true) non-admin users whose subscription expired
 /// more than `days` ago.
 pub async fn clear_inactive_users(days: i64, apply: bool) -> laravel::Result<Value> {
@@ -3993,14 +3863,11 @@ pub async fn clear_inactive_users(days: i64, apply: bool) -> laravel::Result<Val
         }
         eligible.push(s.user_id);
     }
-    let mut deleted = 0usize;
-    if apply {
-        for uid in &eligible {
-            if drop_user(0, *uid).await.is_ok() {
-                deleted += 1;
-            }
-        }
-    }
+    let deleted = if apply {
+        user_removal::delete_users(0, &eligible).await?
+    } else {
+        0
+    };
     Ok(json!({
         "days": window,
         "apply": apply,
