@@ -1,4 +1,5 @@
 pub mod admin_orders;
+pub mod admin_statistics;
 pub mod admin_users;
 pub mod api_admin;
 pub mod api_guest;

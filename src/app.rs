@@ -55,12 +55,12 @@ pub fn configure() -> ApplicationBuilder {
                 tracing::error!(target: "irboard::error", error = %err, "unhandled application error");
             });
         })
-        // The scheduler counts in UTC. An overlap lock always gets the time after which a run counts
-        // as dead: without one that is a day, and a restart in the middle of a run would stop the
-        // task until then.
+        // The scheduler counts in UTC, and the panel's day begins at 16:00 of it (`calendar`). An
+        // overlap lock always gets the time after which a run counts as dead: without one that is a
+        // day, and a restart in the middle of a run would stop the task until then.
         .with_schedule(|schedule, _| {
             schedule.command("schedule:heartbeat").every_minute();
-            for command in ["reserved:activate", "orders:expire"] {
+            for command in ["reserved:activate", "orders:expire", "ticket:check", "agent:run"] {
                 schedule
                     .command(command)
                     .every_minute()
@@ -107,6 +107,14 @@ pub fn configure() -> ApplicationBuilder {
                 .command("renewal:check")
                 .every_ten_minutes()
                 .without_overlapping_for(8.minutes());
+            schedule
+                .command("renewal:health")
+                .every_three_hours()
+                .without_overlapping_for(30.minutes());
+            schedule
+                .command("check:commission")
+                .every_fifteen_minutes()
+                .without_overlapping_for(14.minutes());
             // The market is asked every quarter of an hour; the runs in between find a young reading
             // and only look at the prices.
             schedule
@@ -121,15 +129,18 @@ pub fn configure() -> ApplicationBuilder {
                 .command("mirror:build")
                 .hourly()
                 .without_overlapping_for(30.minutes());
-            for command in ["check:commission", "remind:send", "ticket:check"] {
-                schedule.command(command).hourly().without_overlapping_for(55.minutes());
-            }
+            // Works once a day, with the first run after midnight: a panel that was off then has
+            // not lost its customers' new month.
+            schedule
+                .command("traffic:reset")
+                .hourly()
+                .without_overlapping_for(55.minutes());
             for (command, at) in [
-                ("traffic:reset", "00:05"),
-                ("stats:aggregate", "00:10"),
-                ("renewal:daily-report", "00:10"),
-                ("music:clean", "03:00"),
-                ("log:prune", "03:30"),
+                ("stats:aggregate", "16:10"),
+                ("log:prune", "16:30"),
+                ("music:clean", "20:20"),
+                ("renewal:daily-report", "02:00"),
+                ("remind:send", "03:30"),
             ] {
                 schedule
                     .command(command)

@@ -742,7 +742,8 @@ async fn umi_admin_and_user_wire_compatibility_endpoints(app: Application) -> la
     tut.assert_ok();
     assert!(tut.json()["data"]["tutorials"].is_array());
 
-    // Stat order series returns type/date/value rows
+    // Stat order series returns type/date/value rows, as soon as a day has been counted
+    app::services::statistics::count_days().await?;
     let st_ord = app
         .get("/api/v1/admin/stat/getOrder")
         .header("Authorization", &admin_jwt)

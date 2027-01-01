@@ -1,7 +1,7 @@
 use crate::http::handlers::web_pages;
 use crate::http::middleware::secure_path;
 use crate::models::{Administrator, User};
-use crate::services::settings;
+use crate::services::{settings, themes};
 use axum::extract::Query as UrlQuery;
 use axum::http::HeaderMap;
 use laravel::auth::Auth;
@@ -51,21 +51,6 @@ fn html_escape(raw: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-fn sanitize_theme_name(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if !trimmed.is_empty()
-        && trimmed.len() <= 40
-        && trimmed
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-        && public_path(&format!("theme/{trimmed}/assets/umi.js")).is_file()
-    {
-        trimmed.to_owned()
-    } else {
-        "default".to_owned()
-    }
-}
-
 fn theme_meta_color(color: &str) -> &'static str {
     match color {
         "darkblue" => "#3b5998",
@@ -98,8 +83,8 @@ fn extract_host(raw: &str) -> Option<String> {
 /// `X-Inertia` is present or `frontend_theme = "irboard"`).
 #[laravel::auth::page(login)]
 pub async fn user_entry(headers: HeaderMap) -> laravel::Result<Response> {
-    let theme_setting = settings::get_or("frontend_theme", "default").await?;
-    if headers.get("x-inertia").is_some() || theme_setting.eq_ignore_ascii_case("irboard") {
+    let theme = themes::active().await?;
+    if headers.get("x-inertia").is_some() || theme == themes::REACT {
         let page = inertia::render("Welcome", props! { registering => false });
         return Ok(page.into_response());
     }
@@ -118,37 +103,15 @@ pub async fn user_entry(headers: HeaderMap) -> laravel::Result<Response> {
         }
     }
 
-    let theme = sanitize_theme_name(&theme_setting);
     let title = settings::get_or("app_name", &laravel::config().app.name).await?;
     let description = settings::get_or("app_description", "Irboard").await?;
     let logo = settings::get_or("logo", "").await?;
-    let raw_cfg = settings::get_or(&format!("theme_config:{theme}"), "{}").await?;
-    let cfg: Value = serde_json::from_str(&raw_cfg).unwrap_or_else(|_| json!({}));
-
-    let theme_sidebar = cfg
-        .get("theme_sidebar")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .unwrap_or(settings::get_or("frontend_theme_sidebar", "light").await?);
-    let theme_header = cfg
-        .get("theme_header")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .unwrap_or(settings::get_or("frontend_theme_header", "dark").await?);
-    let theme_color = cfg
-        .get("theme_color")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .unwrap_or(settings::get_or("frontend_theme_color", "default").await?);
-    let background_url = cfg
-        .get("background_url")
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned)
-        .unwrap_or(settings::get_or("frontend_background_url", "").await?);
-    let custom_html = cfg.get("custom_html").and_then(Value::as_str).unwrap_or("").to_owned();
+    let values = themes::values(&theme).await?.unwrap_or_default();
+    let value = |name: &str| values.get(name).and_then(Value::as_str).unwrap_or("").to_owned();
+    let (theme_sidebar, theme_header) = (value("theme_sidebar"), value("theme_header"));
+    let theme_color = value("theme_color");
+    let background_url = value("background_url");
+    let custom_html = value("custom_html");
 
     let version = bundle_version(&format!("theme/{theme}/assets/umi.js"));
     let meta_color = theme_meta_color(&theme_color);
@@ -232,8 +195,7 @@ pub async fn admin_entry(
         return Err(laravel::abort(403));
     }
 
-    let theme_setting = settings::get_or("frontend_theme", "default").await?;
-    if headers.get("x-inertia").is_some() || theme_setting.eq_ignore_ascii_case("irboard") {
+    if headers.get("x-inertia").is_some() || themes::active().await? == themes::REACT {
         let Some(u) = web_user else {
             return Ok(Redirect::to("/panel").into_response());
         };

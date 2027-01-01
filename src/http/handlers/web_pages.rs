@@ -11,13 +11,15 @@ use crate::services::payments::{
     recovery::{self, Recovery},
 };
 use crate::services::{
-    auth_api, billing, commerce, commissions, content,
+    auth_api, billing,
+    calendar::{self, DAY},
+    commerce, commissions, content,
     custom_plan_pricing::{self, Draft},
     custom_plans::{self, Purchase, Wish},
     delivery::{self, Lasts},
     device, exchange, giftcards, logging, loyalty, platform, protocols,
     refusal::Refusal,
-    settings,
+    settings, statistics,
 };
 use axum::extract::Query as UrlQuery;
 use axum::http::header;
@@ -438,7 +440,7 @@ pub async fn admin_show(
 pub async fn render_admin_page(user_id: u64, q: BTreeMap<String, String>) -> laravel::Result<Page> {
     require_web_admin(user_id).await?;
     let active_tab = q.get("tab").cloned().unwrap_or_else(|| "overview".to_owned());
-    let overview = platform::stat_overview().await?;
+    let overview = statistics::overview().await?;
     let system_status = logging::queue_and_system_metrics().await?;
     let balances = crate::services::billing::balances().await?;
     let admins: BTreeSet<u64> = Administrator::query()
@@ -664,12 +666,10 @@ pub async fn render_admin_page(user_id: u64, q: BTreeMap<String, String>) -> lar
             || !settings::get_or("payment_proxy_secret", "").await?.trim().is_empty(),
     });
     let stock_counts = content::product_stock_counts().await?;
-    let now = laravel::now().timestamp().as_second();
-    let today = now - now % 86400;
-    let yesterday = today - 86400;
-    let server_rank = platform::stat_server_rank(today).await?;
-    let server_last_rank = platform::stat_server_rank(yesterday).await?;
-    let user_rank = platform::stat_user_rank(today).await?;
+    let today = calendar::today();
+    let server_rank = statistics::nodes_by_traffic(today, today + DAY).await?;
+    let server_last_rank = statistics::nodes_by_traffic(today - DAY, today).await?;
+    let user_rank = statistics::users_by_traffic(today, today + DAY).await?;
     let active_secure_path = secure_path::active_secure_path().await;
 
     let order_extras: BTreeMap<u64, OrderExtra> = OrderExtra::query()

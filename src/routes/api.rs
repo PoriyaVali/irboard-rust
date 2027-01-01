@@ -1,4 +1,6 @@
-use crate::http::handlers::{admin_orders, admin_users, api_admin, api_guest, api_staff_mirror, api_user, node};
+use crate::http::handlers::{
+    admin_orders, admin_statistics, admin_users, api_admin, api_guest, api_staff_mirror, api_user, node,
+};
 use laravel::http::middleware::LimitBody;
 use laravel::prelude::*;
 use serde_json::json;
@@ -386,18 +388,18 @@ pub fn routes(route: &mut Router) {
     route.post("/v1/admin/theme/saveThemeConfig", api_admin::theme_save_config);
 
     // Admin Stats, Logs, Queues & System
-    route.get("/v1/admin/stat/getOverride", api_admin::stat_override);
-    route.get("/v1/admin/stat/getStat", api_admin::stat_override);
-    route.get("/v1/admin/stat/getOrder", api_admin::stat_order);
-    route.get("/v1/admin/stat/getServerTodayRank", api_admin::stat_server_today);
-    route.get("/v1/admin/stat/getServerLastRank", api_admin::stat_server_last);
-    route.get("/v1/admin/stat/getUserTodayRank", api_admin::stat_user_today);
-    route.get("/v1/admin/stat/getUserLastRank", api_admin::stat_user_last);
-    route.get("/v1/admin/stat/getStatUser", api_admin::stat_user_history);
-    route.get("/v1/admin/stat/getRanking", api_admin::stat_ranking);
-    route.get("/v1/admin/stat/getStatRecord", api_admin::stat_record);
-    route.get("/v1/admin/server-traffic/top15", api_admin::server_traffic_top15);
-    route.get("/v1/admin/server-traffic/top-users", api_admin::stat_user_today);
+    route.get("/v1/admin/stat/getOverride", admin_statistics::stat_override);
+    route.get("/v1/admin/stat/getStat", admin_statistics::stat_override);
+    route.get("/v1/admin/stat/getOrder", admin_statistics::stat_order);
+    route.get("/v1/admin/stat/getServerTodayRank", admin_statistics::stat_server_today);
+    route.get("/v1/admin/stat/getServerLastRank", admin_statistics::stat_server_last);
+    route.get("/v1/admin/stat/getUserTodayRank", admin_statistics::stat_user_today);
+    route.get("/v1/admin/stat/getUserLastRank", admin_statistics::stat_user_last);
+    route.get("/v1/admin/stat/getStatUser", admin_statistics::stat_user_history);
+    route.get("/v1/admin/stat/getRanking", admin_statistics::stat_ranking);
+    route.get("/v1/admin/stat/getStatRecord", admin_statistics::stat_record);
+    route.get("/v1/admin/server-traffic/top15", admin_statistics::server_traffic_top15);
+    route.get("/v1/admin/server-traffic/top-users", admin_statistics::stat_user_today);
     route.get("/v1/admin/system/getSystemStatus", api_admin::system_status);
     route.get("/v1/admin/system/getSystemLog", api_admin::system_logs);
     route.post("/v1/admin/system/clearSystemLog", api_admin::system_clear_logs);

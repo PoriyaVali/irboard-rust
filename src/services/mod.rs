@@ -31,6 +31,8 @@ pub mod refusal;
 pub mod renewals;
 pub mod settings;
 pub mod smtp;
+pub mod statistics;
 pub mod subscription_links;
+pub mod themes;
 pub mod user_removal;
 pub mod website_users;

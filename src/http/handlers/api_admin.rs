@@ -1,9 +1,8 @@
 use crate::models::{
     Administrator, AgentItem, AgentSource, AppBanner, AppCatalogItem, BotChannel, BotText, CardPayment, Coupon,
-    DailyStat, DeviceBan, Giftcard, KnowledgeArticle, MusicSection, MusicSectionTrack, MusicTrack, Node, NodeExtra,
-    Notice, Order, OrderExtra, Payment, Plan, PlanExtra, Product, ProductDelivery, ProductItem, ServerGroup,
-    ServerRoute, Subscription, Ticket, TicketMessage, TunnelMap, User, UserGroup, UserGroupUsage, UserNetwork,
-    UserProfile,
+    DeviceBan, Giftcard, KnowledgeArticle, MusicSection, MusicSectionTrack, MusicTrack, Node, NodeExtra, Notice, Order,
+    OrderExtra, Payment, Plan, PlanExtra, Product, ProductDelivery, ProductItem, ServerGroup, ServerRoute,
+    Subscription, Ticket, TicketMessage, TunnelMap, User, UserGroup, UserGroupUsage, UserNetwork, UserProfile,
 };
 use crate::services::payments::{
     self, cards, methods, receipts,
@@ -12,7 +11,7 @@ use crate::services::payments::{
 use crate::services::{
     auth_api, billing, commerce, content,
     custom_plan_pricing::{self, Draft},
-    device, exchange, logging, loyalty, media_meta, platform, protocols, settings,
+    device, exchange, logging, loyalty, media_meta, platform, protocols, settings, themes,
 };
 use axum::{
     extract::{Path as UrlPath, Query as UrlQuery},
@@ -3674,110 +3673,6 @@ pub async fn ticket_close(headers: HeaderMap, axum::Json(body): axum::Json<Value
     Ok(Json(json!({ "data": true })))
 }
 
-pub async fn stat_override(
-    headers: HeaderMap,
-    UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
-) -> laravel::Result<Json<Value>> {
-    let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
-    Ok(Json(json!({ "data": platform::stat_overview().await? })))
-}
-
-pub async fn stat_order(
-    headers: HeaderMap,
-    UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
-) -> laravel::Result<Json<Value>> {
-    let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
-    Ok(Json(json!({ "data": platform::stat_order_series().await? })))
-}
-
-pub async fn stat_server_today(
-    headers: HeaderMap,
-    UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
-) -> laravel::Result<Json<Value>> {
-    let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
-    let now = laravel::now().timestamp().as_second();
-    let today = now - now % 86400;
-    Ok(Json(json!({ "data": platform::stat_server_rank(today).await? })))
-}
-
-pub async fn server_traffic_top15(
-    headers: HeaderMap,
-    UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
-) -> laravel::Result<Json<Value>> {
-    let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
-    let days = q
-        .get("days")
-        .and_then(|s| s.parse::<i64>().ok())
-        .unwrap_or(1)
-        .clamp(1, 90);
-    let now = laravel::now().timestamp().as_second();
-    let since = (now - now % 86400) - (days - 1) * 86400;
-    Ok(Json(json!({ "data": platform::stat_server_rank_since(since).await? })))
-}
-
-pub async fn stat_server_last(
-    headers: HeaderMap,
-    UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
-) -> laravel::Result<Json<Value>> {
-    let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
-    let now = laravel::now().timestamp().as_second();
-    let yesterday = (now - now % 86400) - 86400;
-    Ok(Json(json!({ "data": platform::stat_server_rank(yesterday).await? })))
-}
-
-pub async fn stat_user_today(
-    headers: HeaderMap,
-    UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
-) -> laravel::Result<Json<Value>> {
-    let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
-    let days = q
-        .get("days")
-        .and_then(|s| s.parse::<i64>().ok())
-        .unwrap_or(1)
-        .clamp(1, 90);
-    let now = laravel::now().timestamp().as_second();
-    let since = (now - now % 86400) - (days - 1) * 86400;
-    Ok(Json(json!({ "data": platform::stat_user_rank(since).await? })))
-}
-
-pub async fn stat_user_last(
-    headers: HeaderMap,
-    UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
-) -> laravel::Result<Json<Value>> {
-    let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
-    let now = laravel::now().timestamp().as_second();
-    let yesterday = (now - now % 86400) - 86400;
-    Ok(Json(json!({ "data": platform::stat_user_rank(yesterday).await? })))
-}
-
-pub async fn stat_user_history(
-    headers: HeaderMap,
-    UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
-) -> laravel::Result<Json<Value>> {
-    let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
-    let uid = q.get("user_id").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-    let rows = crate::models::TrafficLog::query()
-        .filter(crate::models::TrafficLog::user_id.eq(uid))
-        .order_by(crate::models::TrafficLog::day.desc())
-        .limit(90)
-        .get()
-        .await?;
-    let total = rows.len();
-    let data: Vec<Value> = rows
-        .into_iter()
-        .map(|r| {
-            json!({
-                "record_at": r.day,
-                "u": r.uploaded,
-                "d": r.downloaded,
-                "server_rate": "1.00",
-                "node_id": r.node_id,
-            })
-        })
-        .collect();
-    Ok(Json(json!({ "data": data, "total": total })))
-}
-
 pub async fn system_status(
     headers: HeaderMap,
     UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
@@ -4410,184 +4305,24 @@ pub async fn music_track_change(
     Ok(Json(json!({ "data": { "updated": updated } })))
 }
 
-pub async fn stat_ranking(
-    headers: HeaderMap,
-    UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
-) -> laravel::Result<Json<Value>> {
-    let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
-    let now = laravel::now().timestamp().as_second();
-    let today = now - now % 86400;
-    let start_at = q
-        .get("start_at")
-        .and_then(|s| s.parse::<i64>().ok())
-        .map(|ts| ts - ts.rem_euclid(86400))
-        .unwrap_or(today);
-    let kind = q.get("type").map(|s| s.trim().to_ascii_lowercase()).unwrap_or_default();
-    let data = match kind.as_str() {
-        "user" | "users" | "user_today" | "user_last" => platform::stat_user_rank(start_at).await?,
-        _ => platform::stat_server_rank_since(start_at).await?,
-    };
-    Ok(Json(json!({ "data": data })))
-}
-
-pub async fn stat_record(
-    headers: HeaderMap,
-    UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
-) -> laravel::Result<Json<Value>> {
-    let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
-    let now = laravel::now().timestamp().as_second();
-    let today = now - now % 86400;
-    let start_at = q
-        .get("start_at")
-        .and_then(|s| s.parse::<i64>().ok())
-        .unwrap_or(today - 29 * 86400);
-    let end_at = q.get("end_at").and_then(|s| s.parse::<i64>().ok()).unwrap_or(now);
-    let kind = q.get("type").map(|s| s.trim().to_ascii_lowercase()).unwrap_or_default();
-    let rows = DailyStat::query()
-        .filter(DailyStat::day.ge(start_at) & DailyStat::day.le(end_at))
-        .order_by(DailyStat::day.asc())
-        .get()
-        .await?;
-    let mut out = Vec::new();
-    for r in rows {
-        match kind.as_str() {
-            "paid_total" => out.push(json!({ "type": "مبلغ پرداختی", "date": r.day, "value": r.paid_total })),
-            "paid_count" => out.push(json!({ "type": "تعداد پرداخت", "date": r.day, "value": r.paid_count })),
-            "order_total" => out.push(json!({ "type": "مبلغ سفارش", "date": r.day, "value": r.order_total })),
-            "order_count" => out.push(json!({ "type": "تعداد سفارش", "date": r.day, "value": r.order_count })),
-            "commission_total" => {
-                out.push(json!({ "type": "مبلغ کمیسیون", "date": r.day, "value": r.commission_total }))
-            }
-            "commission_count" => {
-                out.push(json!({ "type": "تعداد کمیسیون", "date": r.day, "value": r.commission_count }))
-            }
-            "register_count" => out.push(json!({ "type": "ثبت‌نام", "date": r.day, "value": r.register_count })),
-            "invite_count" => out.push(json!({ "type": "دعوت", "date": r.day, "value": r.invite_count })),
-            "transfer_used_total" => {
-                out.push(json!({ "type": "ترافیک مصرفی", "date": r.day, "value": r.transfer_used_total }))
-            }
-            _ => out.push(json!({
-                "id": r.id,
-                "day": r.day,
-                "order_count": r.order_count,
-                "order_total": r.order_total,
-                "commission_count": r.commission_count,
-                "commission_total": r.commission_total,
-                "paid_count": r.paid_count,
-                "paid_total": r.paid_total,
-                "register_count": r.register_count,
-                "invite_count": r.invite_count,
-                "transfer_used_total": r.transfer_used_total,
-            })),
-        }
-    }
-    Ok(Json(json!({ "data": out })))
-}
-
-fn load_default_theme_config() -> Value {
-    if let Ok(raw) = std::fs::read_to_string("public/theme/default/config.json")
-        && let Ok(val) = serde_json::from_str::<Value>(&raw)
-        && val.get("configs").and_then(Value::as_array).is_some()
-    {
-        return val;
-    }
-    json!({
-        "name": "default",
-        "description": "پوسته پیش‌فرض Umi آیاربرد",
-        "version": "1.7.5",
-        "configs": [
-            { "field_name": "theme_color", "field_type": "select", "label": "رنگ قالب", "default_value": "default" },
-            { "field_name": "background_url", "field_type": "input", "label": "نشانی پس‌زمینه", "default_value": "" },
-            { "field_name": "theme_sidebar", "field_type": "select", "label": "حالت منو", "default_value": "light" },
-            { "field_name": "theme_header", "field_type": "select", "label": "حالت هدر", "default_value": "dark" },
-            { "field_name": "custom_html", "field_type": "textarea", "label": "HTML سفارشی", "default_value": "" }
-        ]
-    })
-}
-
-fn known_themes() -> BTreeMap<&'static str, Value> {
-    let mut map = BTreeMap::new();
-    map.insert("default", load_default_theme_config());
-    map.insert(
-        "irboard",
-        json!({
-            "name": "Irboard React",
-            "description": "پوسته اصلی مدرن و راست‌چین آیاربرد",
-            "version": "2.0.0",
-            "configs": [
-                { "field_name": "theme_sidebar", "field_type": "select", "label": "حالت منو", "default_value": "light" },
-                { "field_name": "theme_header", "field_type": "select", "label": "حالت هدر", "default_value": "light" },
-                { "field_name": "theme_color", "field_type": "select", "label": "رنگ قالب", "default_value": "default" },
-                { "field_name": "background_url", "field_type": "input", "label": "نشانی پس‌زمینه", "default_value": "" },
-                { "field_name": "custom_html", "field_type": "textarea", "label": "HTML سفارشی", "default_value": "" }
-            ]
-        }),
-    );
-    map.insert(
-        "v2board",
-        json!({
-            "name": "V2Board Classic",
-            "description": "پوسته سازگار با تنظیمات کلاسیک V2Board",
-            "version": "1.7.4",
-            "configs": [
-                { "field_name": "theme_sidebar", "field_type": "select", "label": "حالت منو", "default_value": "light" },
-                { "field_name": "theme_header", "field_type": "select", "label": "حالت هدر", "default_value": "light" },
-                { "field_name": "theme_color", "field_type": "select", "label": "رنگ قالب", "default_value": "default" },
-                { "field_name": "background_url", "field_type": "input", "label": "نشانی پس‌زمینه", "default_value": "" }
-            ]
-        }),
-    );
-    map
-}
-
-fn validate_theme_name(name: &str) -> laravel::Result<&'static str> {
-    match name.trim() {
-        "default" => Ok("default"),
-        "irboard" => Ok("irboard"),
-        "v2board" => Ok("v2board"),
-        _ => Err(laravel::abort_with(422, "نام قالب معتبر نیست.")),
-    }
-}
-
 pub async fn theme_get_themes(
     headers: HeaderMap,
     UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
 ) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, q_auth(&q)).await?;
-    let active = settings::get_or("frontend_theme", "default").await?;
-    let themes = known_themes();
-    Ok(Json(json!({
-        "data": {
-            "themes": themes,
-            "active": active,
-        }
-    })))
+    let active = themes::active().await?;
+    Ok(Json(json!({ "data": { "themes": themes::all(), "active": active } })))
+}
+
+fn no_such_theme() -> laravel::Error {
+    laravel::abort_with(422, "نام قالب معتبر نیست.")
 }
 
 pub async fn theme_get_config(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
-    let name = validate_theme_name(body.get("name").and_then(Value::as_str).unwrap_or(""))?;
-    let raw = settings::get_or(&format!("theme_config:{name}"), "{}").await?;
-    let mut merged = serde_json::Map::new();
-    if let Some(schema) = known_themes().get(name)
-        && let Some(fields) = schema.get("configs").and_then(Value::as_array)
-    {
-        for field in fields {
-            if let Some(fname) = field.get("field_name").and_then(Value::as_str) {
-                let def = field
-                    .get("default_value")
-                    .cloned()
-                    .unwrap_or_else(|| Value::String(String::new()));
-                merged.insert(fname.to_owned(), def);
-            }
-        }
-    }
-    if let Ok(Value::Object(saved)) = serde_json::from_str::<Value>(&raw) {
-        for (k, v) in saved {
-            merged.insert(k, v);
-        }
-    }
-    Ok(Json(json!({ "data": Value::Object(merged) })))
+    let name = body.get("name").and_then(Value::as_str).unwrap_or("");
+    let values = themes::values(name).await?.ok_or_else(no_such_theme)?;
+    Ok(Json(json!({ "data": values })))
 }
 
 pub async fn theme_save_config(
@@ -4595,25 +4330,19 @@ pub async fn theme_save_config(
     axum::Json(body): axum::Json<Value>,
 ) -> laravel::Result<Json<Value>> {
     let _admin = auth_api::require_admin(&headers, b_auth(&body)).await?;
-    let name = validate_theme_name(body.get("name").and_then(Value::as_str).unwrap_or(""))?;
-    let cfg_val = match body.get("config") {
-        Some(Value::Object(obj)) => Value::Object(obj.clone()),
-        Some(Value::String(s)) => {
-            let decoded = BASE64_STANDARD
-                .decode(s.trim())
-                .map_err(|_| laravel::abort_with(422, "پیکربندی base64 قالب نامعتبر است."))?;
-            let val: Value = serde_json::from_slice(&decoded)
-                .map_err(|_| laravel::abort_with(422, "ساختار JSON قالب نامعتبر است."))?;
-            if !val.is_object() {
-                return Err(laravel::abort_with(422, "پیکربندی قالب باید یک آبجکت باشد."));
-            }
-            val
-        }
-        _ => return Err(laravel::abort_with(422, "پیکربندی قالب الزامی است.")),
+    let name = body.get("name").and_then(Value::as_str).unwrap_or("");
+    // The page sends the values as base64 of their JSON.
+    let values = match body.get("config") {
+        Some(Value::Object(values)) => Some(values.clone()),
+        Some(Value::String(encoded)) => BASE64_STANDARD
+            .decode(encoded.trim())
+            .ok()
+            .and_then(|text| serde_json::from_slice(&text).ok()),
+        _ => None,
     };
-    let serialized = serde_json::to_string(&cfg_val).unwrap_or_else(|_| "{}".to_owned());
-    settings::set(&format!("theme_config:{name}"), serialized).await?;
-    Ok(Json(json!({ "data": cfg_val })))
+    let values = values.ok_or_else(|| laravel::abort_with(422, "پیکربندی قالب نامعتبر است."))?;
+    let kept = themes::save(name, &values).await?.ok_or_else(no_such_theme)?;
+    Ok(Json(json!({ "data": kept })))
 }
 
 pub async fn user_set_invite(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {

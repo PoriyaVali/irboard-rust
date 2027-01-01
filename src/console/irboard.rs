@@ -5,7 +5,7 @@ use crate::services::payments::{
 };
 use crate::services::{
     access, commerce, commissions, content, delivery, exchange, loyalty, loyalty_history, payments, platform, renewals,
-    settings,
+    settings, statistics,
 };
 use laravel::console::{Console, command};
 use laravel::model::update;
@@ -86,12 +86,10 @@ async fn sync_plan_prices(
     Ok(())
 }
 
-/// Aggregate daily platform statistics for today (UTC).
+/// Count yesterday for the dashboard's chart, and the days before it that nobody has counted.
 #[command("stats:aggregate")]
 async fn aggregate_stats(console: &mut Console) -> laravel::Result<()> {
-    let now = laravel::now().timestamp().as_second();
-    let day = now - now % 86400;
-    let stat = platform::aggregate_daily_stats(day).await?;
+    let stat = statistics::count_days().await?;
     console.success(format!(
         "Aggregated day {}: orders={}, paid={}, users={}",
         stat.day, stat.order_count, stat.paid_count, stat.register_count
@@ -99,16 +97,20 @@ async fn aggregate_stats(console: &mut Console) -> laravel::Result<()> {
     Ok(())
 }
 
-/// Run all enabled music and app AI agent sources.
+/// Look at the sources of songs and apps whose time has come.
 #[command("agent:run")]
 async fn run_agents(console: &mut Console) -> laravel::Result<()> {
+    let now = laravel::now().timestamp().as_second();
     let sources = crate::models::AgentSource::query()
         .filter(crate::models::AgentSource::enabled.eq(true))
         .get()
         .await?;
     let mut total = 0usize;
-    for s in sources {
-        total += content::agent_run_source(s.id).await.unwrap_or(0);
+    for source in sources {
+        let next = source.last_run_at.map_or(0, |at| at + i64::from(source.every) * 60);
+        if next <= now {
+            total += content::agent_run_source(source.id).await.unwrap_or(0);
+        }
     }
     console.success(format!("Agents added {total} new candidate item(s)."));
     Ok(())
@@ -170,16 +172,16 @@ async fn import_legacy(path: String, #[arg(long)] dry_run: bool, console: &mut C
 /// Print a summary of plans, users, and nodes in the local SQLite database.
 #[command("irboard:status")]
 async fn status(console: &mut Console) -> laravel::Result<()> {
-    let users = User::query().get().await?.len();
-    let plans = Plan::query().get().await?.len();
-    let nodes = Node::query().get().await?.len();
-    let keys = AccessKey::query().get().await?.len();
-    let overview = platform::stat_overview().await?;
+    let plans = Plan::query().count().await?;
+    let nodes = Node::query().count().await?;
+    let keys = AccessKey::query().count().await?;
+    let overview = statistics::overview().await?;
     let cfg = laravel::config();
     console.line(format!(
-        "users={users} plans={plans} nodes={nodes} access_keys={keys} active_subs={} open_tickets={} db={} cache={} session={:?} queue={}",
-        overview["active_subscriptions"],
-        overview["open_tickets"],
+        "users={} plans={plans} nodes={nodes} access_keys={keys} active_subs={} open_tickets={} db={} cache={} session={:?} queue={}",
+        overview.total_users,
+        overview.active_subscriptions,
+        overview.open_tickets,
         cfg.database.default,
         cfg.cache.default,
         cfg.session.driver,

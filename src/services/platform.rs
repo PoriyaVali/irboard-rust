@@ -1,15 +1,15 @@
 use crate::models::{
-    AccessKey, Administrator, AppBanner, AppCatalogItem, BotChannel, BotText, CardPayment, Coupon, DailyStat, Giftcard,
+    AccessKey, Administrator, AppBanner, AppCatalogItem, BotChannel, BotText, CardPayment, Coupon, Giftcard,
     InviteCode, KnowledgeArticle, MirrorExport, MusicSection, MusicTrack, MusicUpload, Node, Notice, Order, OrderExtra,
-    Payment, Plan, PlanExtra, Posting, Product, ResellerLog, ServerGroup, ServerRoute, StatServer, Subscription,
-    TelegramBotState, TelegramLinkCode, Ticket, TicketMessage, TrafficLog, User, UserProfile,
+    Payment, Plan, PlanExtra, Posting, Product, ResellerLog, ServerGroup, ServerRoute, Subscription, TelegramBotState,
+    TelegramLinkCode, Ticket, TicketMessage, User, UserProfile,
 };
 use crate::services::{
     access, auth_api, billing, commerce,
     delivery::{self, Lasts},
     giftcards,
     payments::{self, bot},
-    protocols, settings, user_removal,
+    protocols, settings, statistics, user_removal,
 };
 use base64::prelude::{BASE64_STANDARD, BASE64_URL_SAFE_NO_PAD, Engine as _};
 use laravel::{
@@ -2013,10 +2013,10 @@ async fn tg_cmd_admin(admin_user_id: u64, rest: &str) -> laravel::Result<String>
             "دستورات /admin:\nstats | users | admins | search <q> | profile <user>\nban <user> | unban <user> | delete <user>\nmakeadmin <user> | removeadmin <user>\ntelegram <user> | uuid <user> | resetuuid <user> | token <user> | resettoken <user>\nهمچنین: /edit | /search | /backup".into(),
         ),
         "stats" => {
-            let stats = stat_overview().await?;
+            let stats = statistics::overview().await?;
             Ok(format!(
                 "پنل مدیریت\nکل کاربران: {}\nسفارش‌های پرداخت‌شده: {}\nتیکت‌های باز: {}",
-                stats["total_users"], stats["paid_orders"], stats["open_tickets"]
+                stats.total_users, stats.paid_orders, stats.open_tickets
             ))
         }
         "users" => {
@@ -2713,255 +2713,6 @@ pub async fn mirror_app_files() -> laravel::Result<Value> {
     Ok(json!({ "files": files }))
 }
 
-// ── Admin Analytics & Stats ────────────────────────────────────────────────
-
-pub async fn stat_overview() -> laravel::Result<Value> {
-    let now = laravel::now().timestamp().as_second();
-    let today_start = now - now % 86400;
-    let month_start = now - 30 * 86400;
-    let last_month_start = now - 60 * 86400;
-    let users = User::query().get().await?;
-    let orders = Order::query().get().await?;
-    let profiles = UserProfile::query().get().await?;
-    let open_tickets = Ticket::query().filter(Ticket::closed.eq(false)).get().await?.len();
-    let pending_cards = CardPayment::query()
-        .filter(CardPayment::status.eq("claimed"))
-        .get()
-        .await?
-        .len();
-    let active_subs = Subscription::query()
-        .filter(Subscription::expires.gt(now) | Subscription::expires.eq(0_i64))
-        .get()
-        .await?
-        .into_iter()
-        .filter(|s| s.used_bytes < s.quota_bytes)
-        .count();
-    let online_count: i64 = match db::default_connection() {
-        Ok(conn) => conn
-            .query("SELECT COUNT(DISTINCT user_id) FROM node_alive_users WHERE updated_at >= datetime('now', '-5 minutes')")
-            .scalar::<i64>()
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or(0),
-        Err(_) => 0,
-    };
-
-    let mut paid_orders = 0i64;
-    let mut month_income = 0i64;
-    let mut last_month_income = 0i64;
-    let mut day_income = 0i64;
-    for o in &orders {
-        if o.status == "paid" {
-            paid_orders += 1;
-            let ts = o.updated_at.as_second();
-            if ts >= month_start {
-                month_income += o.amount;
-            } else if ts >= last_month_start {
-                last_month_income += o.amount;
-            }
-            if ts >= today_start {
-                day_income += o.amount;
-            }
-        }
-    }
-    let month_new_users = users.iter().filter(|u| u.created_at.as_second() >= month_start).count();
-    let day_new_users = users.iter().filter(|u| u.created_at.as_second() >= today_start).count();
-    let commission_pending_total: i64 = profiles.iter().map(|p| p.commission_balance).sum();
-    Ok(json!({
-        "total_users": users.len(),
-        "active_subscriptions": active_subs,
-        "online_user": online_count,
-        "day_register_total": day_new_users,
-        "month_register_total": month_new_users,
-        "month_income": month_income,
-        "last_month_income": last_month_income,
-        "day_income": day_income,
-        "commission_pending_total": commission_pending_total,
-        "commission_month_payout": 0,
-        "commission_last_month_payout": 0,
-        "paid_orders": paid_orders,
-        "ticket_pending_total": open_tickets,
-        "open_tickets": open_tickets,
-        "pending_card_payments": pending_cards,
-    }))
-}
-
-pub async fn stat_server_rank(day: i64) -> laravel::Result<Vec<Value>> {
-    stat_server_rank_since(day).await
-}
-
-pub async fn stat_server_rank_since(since_day: i64) -> laravel::Result<Vec<Value>> {
-    let rows = StatServer::query().filter(StatServer::day.ge(since_day)).get().await?;
-    let nodes: BTreeMap<u64, Node> = Node::query().get().await?.into_iter().map(|n| (n.id, n)).collect();
-    let mut agg: BTreeMap<u64, (String, i64, i64)> = BTreeMap::new();
-    for r in rows {
-        let entry = agg.entry(r.node_id).or_insert_with(|| (r.protocol.clone(), 0, 0));
-        entry.1 += r.uploaded;
-        entry.2 += r.downloaded;
-    }
-    let mut list: Vec<Value> = agg
-        .into_iter()
-        .map(|(nid, (proto, u, d))| {
-            let name = nodes.get(&nid).map(|n| n.name.clone()).unwrap_or_default();
-            let total = u + d;
-            let total_gb = ((total as f64) / 1_073_741_824.0 * 100.0).round() / 100.0;
-            json!({
-                "server_id": nid,
-                "server_name": name,
-                "name": name,
-                "server_type": proto,
-                "u": u,
-                "d": d,
-                "total": total_gb,
-                "total_bytes": total,
-                "total_gb": total_gb,
-            })
-        })
-        .collect();
-    list.sort_by(|a, b| b["total_bytes"].as_i64().cmp(&a["total_bytes"].as_i64()));
-    list.truncate(15);
-    Ok(list)
-}
-
-/// 31-day order & revenue series compatible with PHP `StatController::getOrder`.
-pub async fn stat_order_series() -> laravel::Result<Vec<Value>> {
-    let now = laravel::now().timestamp().as_second();
-    let today = now - now % 86400;
-    let start = today - 30 * 86400;
-    let orders = Order::query().get().await?;
-    let mut buckets: BTreeMap<i64, (i64, i64, i64)> = BTreeMap::new();
-    for i in 0..=30 {
-        buckets.insert(start + i * 86400, (0, 0, 0));
-    }
-    for o in orders {
-        let ts = o.created_at.as_second();
-        if ts >= start {
-            let day = ts - ts % 86400;
-            let entry = buckets.entry(day).or_insert((0, 0, 0));
-            entry.0 += 1;
-            if o.status == "paid" {
-                entry.1 += 1;
-                entry.2 += o.amount;
-            }
-        }
-    }
-    let mut out = Vec::new();
-    for (day, (_orders, paid, income)) in buckets {
-        let z = day.div_euclid(86_400) + 719_468;
-        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-        let doe = (z - era * 146_097) as u64;
-        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-        let mp = (5 * doy + 2) / 153;
-        let d = doy - (153 * mp + 2) / 5 + 1;
-        let m = if mp < 10 { mp + 3 } else { mp - 9 };
-        let mm_dd = format!("{m:02}-{d:02}");
-        out.push(json!({ "type": "收款金额", "date": mm_dd, "value": income, "day": day }));
-        out.push(json!({ "type": "收款笔数", "date": mm_dd, "value": paid, "day": day }));
-    }
-    Ok(out)
-}
-
-pub async fn stat_user_rank(since_day: i64) -> laravel::Result<Vec<Value>> {
-    let rows = TrafficLog::query().filter(TrafficLog::day.ge(since_day)).get().await?;
-    let mut totals: BTreeMap<u64, (i64, i64)> = BTreeMap::new();
-    for r in rows {
-        let entry = totals.entry(r.user_id).or_insert((0, 0));
-        entry.0 += r.uploaded;
-        entry.1 += r.downloaded;
-    }
-    let users: BTreeMap<u64, String> = User::query()
-        .get()
-        .await?
-        .into_iter()
-        .map(|u| (u.id, u.email))
-        .collect();
-    let mut list: Vec<Value> = totals
-        .into_iter()
-        .map(|(uid, (u, d))| {
-            let email = users.get(&uid).cloned().unwrap_or_default();
-            let total = u + d;
-            let total_gb = ((total as f64) / 1_073_741_824.0 * 100.0).round() / 100.0;
-            json!({
-                "user_id": uid,
-                "email": email,
-                "name": email,
-                "u": u,
-                "d": d,
-                "total": total_gb,
-                "total_bytes": total,
-                "total_gb": total_gb,
-            })
-        })
-        .collect();
-    list.sort_by(|a, b| b["total_bytes"].as_i64().cmp(&a["total_bytes"].as_i64()));
-    list.truncate(15);
-    Ok(list)
-}
-
-pub async fn aggregate_daily_stats(day: i64) -> laravel::Result<DailyStat> {
-    let next_day = day + 86400;
-    let orders = Order::query().get().await?;
-    let mut order_count = 0i64;
-    let mut order_total = 0i64;
-    let mut paid_count = 0i64;
-    let mut paid_total = 0i64;
-    for o in orders {
-        let ts = o.created_at.as_second();
-        if ts >= day && ts < next_day {
-            order_count += 1;
-            order_total += o.amount;
-            if o.status == "paid" {
-                paid_count += 1;
-                paid_total += o.amount;
-            }
-        }
-    }
-    let register_count = User::query()
-        .get()
-        .await?
-        .into_iter()
-        .filter(|u| {
-            let ts = u.created_at.as_second();
-            ts >= day && ts < next_day
-        })
-        .count() as i64;
-    let transfer_used_total: i64 = TrafficLog::query()
-        .filter(TrafficLog::day.eq(day))
-        .get()
-        .await?
-        .into_iter()
-        .map(|t| t.uploaded + t.downloaded)
-        .sum();
-    if let Some(mut existing) = DailyStat::first_where(DailyStat::day.eq(day)).await? {
-        update!(existing {
-            order_count,
-            order_total,
-            paid_count,
-            paid_total,
-            register_count,
-            transfer_used_total,
-        })
-        .await?;
-        Ok(existing)
-    } else {
-        create!(DailyStat {
-            day,
-            order_count,
-            order_total,
-            commission_count: 0_i64,
-            commission_total: 0_i64,
-            paid_count,
-            paid_total,
-            register_count,
-            invite_count: 0_i64,
-            transfer_used_total,
-        })
-        .await
-    }
-}
-
 // ── MariaDB Legacy Export -> SQLite Atomic Importer ────────────────────────
 
 fn remap_legacy_id(old: u64, ids: &BTreeMap<u64, u64>) -> laravel::Result<u64> {
@@ -3579,29 +3330,23 @@ pub async fn check_servers_health() -> laravel::Result<Value> {
     }))
 }
 
-/// Automatically close open support tickets inactive for more than `ticket_auto_close_hours` (default 72h).
-pub async fn auto_close_stale_tickets() -> laravel::Result<usize> {
-    let hours = settings::get_i64("ticket_auto_close_hours", 72).await?;
+/// Close the tickets whose last word is ours and has stood for `ticket_auto_close_hours`, a day as in
+/// PHP. Whoever still waits for an answer keeps the ticket open.
+pub async fn auto_close_stale_tickets() -> laravel::Result<u64> {
+    let hours = settings::get_i64("ticket_auto_close_hours", 24).await?;
     if hours <= 0 {
         return Ok(0);
     }
-    let cutoff = laravel::now().timestamp().as_second() - hours * 3600;
-    let open_tickets = Ticket::query().filter(Ticket::closed.eq(false)).get().await?;
-    let mut closed = 0usize;
-    for mut t in open_tickets {
-        let last_msg = TicketMessage::query()
-            .filter(TicketMessage::ticket_id.eq(t.id))
-            .order_by(TicketMessage::id.desc())
-            .first()
-            .await?;
-        let last_ts = last_msg
-            .map(|m| m.created_at.as_second())
-            .unwrap_or_else(|| t.updated_at.as_second());
-        if last_ts < cutoff {
-            update!(t { closed: true }).await?;
-            closed += 1;
-        }
-    }
+    let now = laravel::now().timestamp();
+    let answered_before = now.saturating_sub(hours.hours())?;
+    let closed = db::query!(
+        "UPDATE tickets SET closed = 1, updated_at = {now} WHERE closed = 0 AND EXISTS ( \
+             SELECT 1 FROM ticket_messages AS answer WHERE answer.user_id <> tickets.user_id \
+             AND answer.created_at <= {answered_before} \
+             AND answer.id = (SELECT max(id) FROM ticket_messages WHERE ticket_id = tickets.id))"
+    )
+    .update()
+    .await?;
     Ok(closed)
 }
 

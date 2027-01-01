@@ -26,6 +26,13 @@ pub fn date(at: i64) -> Option<Date> {
     Some(Timestamp::from_second(at).ok()?.in_tz(ZONE).ok()?.date())
 }
 
+/// When the month of `at` began.
+pub fn month_start(at: i64) -> i64 {
+    date(at)
+        .and_then(|day| day.first_of_month().in_tz(ZONE).ok())
+        .map_or(0, |first| first.timestamp().as_second())
+}
+
 /// `1405/10/10`, the day it is in Iran.
 pub fn jalali(at: i64) -> String {
     Timestamp::from_second(at)
@@ -78,6 +85,11 @@ mod tests {
         assert_eq!(zulu(last_second).as_deref(), Some("2026-12-31T15:59:59.000000Z"));
         assert_eq!(day_start(last_second), last_second + 1 - DAY);
         assert_eq!(day_start(last_second + 1), last_second + 1);
+        assert_eq!(
+            iso8601(month_start(last_second)).as_deref(),
+            Some("2026-12-01T00:00:00+08:00")
+        );
+        assert_eq!(month_start(last_second + 1), last_second + 1);
         for at in [0, 1_000_000_007, last_second, 2_147_483_647] {
             let start = date(at).unwrap().in_tz(ZONE).unwrap().timestamp().as_second();
             assert_eq!(day_start(at), start);

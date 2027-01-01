@@ -1,7 +1,6 @@
 use crate::models::{
     CardPayment, Coupon, CouponUsage, Giftcard, GiftcardUsage, InviteCode, Order, OrderExtra, Plan, PlanExtra, Posting,
-    Product, ProductDelivery, ProductItem, ReservedPlan, ServerGroup, Subscription, User, UserGroup, UserGroupUsage,
-    UserProfile,
+    Product, ProductDelivery, ProductItem, ReservedPlan, ServerGroup, Subscription, UserGroup, UserGroupUsage,
 };
 use crate::services::{
     access, auth_api, billing, calendar, commissions,
@@ -14,7 +13,7 @@ use crate::services::{
 };
 use icu_calendar::{Date, cal::Persian};
 use laravel::{
-    db,
+    cache, db,
     model::{create, update},
     time::{Timestamp, ToSpan},
 };
@@ -1310,96 +1309,107 @@ fn should_reset(now: i64, expires: i64, method: i32) -> bool {
         }
 }
 
+/// Start the traffic of every account anew whose day it is by its plan's rule or the panel's: once a
+/// day, with the first run of the day, and for all of them or for none.
 pub async fn reset_monthly_traffic() -> laravel::Result<usize> {
+    const DONE: &str = "traffic_reset_day";
     let now = laravel::now().timestamp().as_second();
-    let day_key = calendar::date(now).ok_or_else(|| laravel::abort(500))?;
-    let default_method = settings::get_i64("reset_traffic_method", 0).await? as i32;
-    let plan_methods: BTreeMap<u64, Option<i32>> = PlanExtra::query()
-        .get()
-        .await?
-        .into_iter()
-        .map(|pe| (pe.plan_id, pe.reset_traffic_method))
-        .collect();
-    let subs = Subscription::query()
-        .filter(Subscription::expires.gt(now))
-        .get()
-        .await?;
-
-    let mut reset_count = 0usize;
-    for mut sub in subs {
-        if sub.used_bytes == 0 && sub.uploaded == 0 {
-            continue;
-        }
-        let method = plan_methods
-            .get(&sub.plan_id)
-            .copied()
-            .flatten()
-            .unwrap_or(default_method);
-        if !should_reset(now, sub.expires, method) {
-            continue;
-        }
-        let dedupe = format!("traffic_reset:{}:{day_key}", sub.user_id);
-        if laravel::cache::get::<i32>(&dedupe).await.ok().flatten().is_some() {
-            continue;
-        }
-        update!(sub {
-            used_bytes: 0_i64,
-            uploaded: 0_i64,
-        })
-        .await?;
-        let _ = laravel::cache::put(&dedupe, &1_i32, 36.hours()).await;
-        reset_count += 1;
+    let today = calendar::day_start(now);
+    if settings::get_i64(DONE, 0).await? >= today {
+        return Ok(0);
     }
-    Ok(reset_count)
+    let of_the_panel = settings::get_i64("reset_traffic_method", 0).await? as i32;
+    let used: Vec<(u64, i64, Option<i32>)> = db::query!(
+        "SELECT subscriptions.id, expires, reset_traffic_method \
+         FROM subscriptions LEFT JOIN plan_extras ON plan_extras.plan_id = subscriptions.plan_id \
+         WHERE expires > {now} AND (used_bytes <> 0 OR uploaded <> 0)"
+    )
+    .select_as()
+    .await?;
+    let due: Vec<u64> = used
+        .into_iter()
+        .filter(|(_, expires, method)| should_reset(now, *expires, method.unwrap_or(of_the_panel)))
+        .map(|(id, ..)| id)
+        .collect();
+    let started = due.len();
+    db::transaction(async |_| {
+        for some in due.chunks(500) {
+            update!(Subscription::query().filter(Subscription::id.is_in(some.iter().copied())) {
+                used_bytes: 0_i64,
+                uploaded: 0_i64,
+            })
+            .await?;
+        }
+        settings::set(DONE, today.to_string()).await
+    })
+    .await?;
+    Ok(started)
 }
 
-/// Send expiry (<48h) and low-traffic (>=80% used) reminders to opted-in users via email and Telegram.
+#[derive(db::FromRow)]
+struct Reminded {
+    id: u64,
+    email: String,
+    telegram_id: Option<i64>,
+    expires: i64,
+    used: i64,
+    quota: i64,
+    ends: bool,
+}
+
+/// Remind the customers who want to hear it that their subscription ends within a day, or that 95 %
+/// of its traffic is used. Each of the two once a day, by e-mail and on Telegram.
 pub async fn send_remind_notifications() -> laravel::Result<Value> {
     let now = laravel::now().timestamp().as_second();
-    let profiles = UserProfile::query().filter(UserProfile::banned.eq(false)).get().await?;
-    let mut expire_sent = 0usize;
-    let mut traffic_sent = 0usize;
-    for prof in profiles {
-        if !prof.remind_expire && !prof.remind_traffic {
-            continue;
-        }
-        let Some(sub) = Subscription::first_where(Subscription::user_id.eq(prof.user_id)).await? else {
-            continue;
-        };
-        if sub.expires <= now {
-            continue;
-        }
-        let Some(user) = User::find(prof.user_id).await? else {
-            continue;
-        };
-        if prof.remind_expire && sub.expires - now <= 48 * 3600 {
-            let key = format!("remind_expire:{}:{}", user.id, sub.expires / 86400);
-            if laravel::cache::get::<i32>(&key).await.ok().flatten().is_none() {
-                let hours = ((sub.expires - now) / 3600).max(1);
-                let msg = format!(
+    let tomorrow = now + calendar::DAY;
+    let due: Vec<Reminded> = db::query!(
+        "WITH accounts AS ( \
+             SELECT users.id, email, telegram_id, expires, used_bytes AS used, quota_bytes AS quota, \
+                 remind_expire, remind_traffic \
+             FROM user_profiles JOIN users ON users.id = user_profiles.user_id \
+             JOIN subscriptions ON subscriptions.user_id = users.id \
+             WHERE banned = 0 AND (expires = 0 OR expires > {now})) \
+         SELECT id, email, telegram_id, expires, used, quota, 1 AS ends FROM accounts \
+             WHERE remind_expire = 1 AND expires > 0 AND expires < {tomorrow} \
+         UNION ALL SELECT id, email, telegram_id, expires, used, quota, 0 AS ends FROM accounts \
+             WHERE remind_traffic = 1 AND used < quota AND used >= quota * 0.95 \
+         ORDER BY id"
+    )
+    .select_as()
+    .await?;
+    let (mut expire_sent, mut traffic_sent) = (0, 0);
+    for account in due {
+        let (kind, subject, text) = if account.ends {
+            let hours = ((account.expires - now) / 3600).max(1);
+            (
+                "remind_expire",
+                "یادآوری انقضای اشتراک",
+                format!(
                     "اشتراک شما تا حدود {hours} ساعت دیگر منقضی می‌شود. برای جلوگیری از قطعی، نسبت به تمدید اقدام کنید."
-                );
-                let _ = auth_api::send_plain_mail(&user.email, "یادآوری انقضای اشتراک", &msg, "remind_expire").await;
-                if let Some(tg_id) = prof.telegram_id {
-                    let _ = crate::services::platform::send_telegram_text(tg_id, &msg).await;
-                }
-                let _ = laravel::cache::put(&key, &1_i32, 24.hours()).await;
-                expire_sent += 1;
-            }
+                ),
+            )
+        } else {
+            let percent = (account.used as f64 / account.quota as f64 * 100.0) as i64;
+            (
+                "remind_traffic",
+                "یادآوری مصرف حجم اشتراک",
+                format!("بیش از {percent}٪ از حجم اشتراک شما مصرف شده است. می‌توانید بستهٔ حجمی یا تمدید تهیه کنید."),
+            )
+        };
+        // An hour less than a day: the next run must not find this one's mark.
+        if !cache::add(&format!("{kind}:{}", account.id), &true, 23.hours()).await? {
+            continue;
         }
-        if prof.remind_traffic && sub.quota_bytes > 0 && (sub.used_bytes * 100 / sub.quota_bytes) >= 80 {
-            let key = format!("remind_traffic:{}:{}", user.id, sub.expires / 86400);
-            if laravel::cache::get::<i32>(&key).await.ok().flatten().is_none() {
-                let pct = (sub.used_bytes * 100 / sub.quota_bytes).min(100);
-                let msg =
-                    format!("بیش از {pct}٪ از حجم اشتراک شما مصرف شده است. می‌توانید بستهٔ حجمی یا تمدید تهیه کنید.");
-                let _ = auth_api::send_plain_mail(&user.email, "یادآوری مصرف حجم اشتراک", &msg, "remind_traffic").await;
-                if let Some(tg_id) = prof.telegram_id {
-                    let _ = crate::services::platform::send_telegram_text(tg_id, &msg).await;
-                }
-                let _ = laravel::cache::put(&key, &1_i32, 24.hours()).await;
-                traffic_sent += 1;
-            }
+        if let Err(error) = auth_api::queue_plain_mail(&account.email, subject, &text, kind).await {
+            tracing::warn!(%error, user = account.id, "A reminder was not sent");
+        }
+        if let Some(chat) = account.telegram_id {
+            let _ = crate::services::platform::send_telegram_text(chat, &text).await;
+        }
+        if account.ends {
+            expire_sent += 1;
+        } else {
+            traffic_sent += 1;
         }
     }
     Ok(json!({ "expire_sent": expire_sent, "traffic_sent": traffic_sent }))

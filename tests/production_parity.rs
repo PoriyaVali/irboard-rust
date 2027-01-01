@@ -356,14 +356,14 @@ async fn payment_proxy_and_all_maintenance_cron_jobs(app: Application) -> larave
     health.assert_ok();
     assert_eq!(health.json()["data"]["healthy"], true);
 
-    // 3. Reminders (expiry + 80% traffic) create MailLog + dedupe on 2nd run
+    // 3. Reminders (ends within a day, 95% of the traffic) create MailLog + dedupe on 2nd run
     let mut sub = Subscription::first_where(Subscription::user_id.eq(user.id))
         .await?
         .unwrap();
     let now = laravel::now().timestamp().as_second();
     update!(sub {
         expires: now + 3600,
-        used_bytes: (sub.quota_bytes * 9) / 10,
+        used_bytes: (sub.quota_bytes * 96) / 100,
     })
     .await?;
     let r1 = commerce::send_remind_notifications().await?;

@@ -154,33 +154,33 @@ async fn remaining_ten_admin_api_routes_work(app: Application) -> laravel::Resul
         .await;
     themes.assert_ok();
     assert!(themes.json()["data"]["themes"]["irboard"].is_object());
-    assert!(themes.json()["data"]["themes"]["v2board"].is_object());
+    assert!(themes.json()["data"]["themes"]["default"].is_object());
 
     let save_obj = app
         .post("/api/v1/admin/theme/saveThemeConfig")
         .header("Authorization", &admin_jwt)
-        .json(json!({ "name": "irboard", "config": { "theme_color": "blue" } }))
+        .json(json!({ "name": "default", "config": { "theme_color": "black" } }))
         .await;
     save_obj.assert_ok();
     let got_cfg = app
         .post("/api/v1/admin/theme/getThemeConfig")
         .header("Authorization", &admin_jwt)
-        .json(json!({ "name": "irboard" }))
+        .json(json!({ "name": "default" }))
         .await;
     got_cfg.assert_ok();
-    assert_eq!(got_cfg.json()["data"]["theme_color"].as_str(), Some("blue"));
+    assert_eq!(got_cfg.json()["data"]["theme_color"].as_str(), Some("black"));
 
     let b64 = BASE64_STANDARD.encode(r#"{"theme_sidebar":"dark"}"#);
     let save_b64 = app
         .post("/api/v1/admin/theme/saveThemeConfig")
         .header("Authorization", &admin_jwt)
-        .json(json!({ "name": "v2board", "config": b64 }))
+        .json(json!({ "name": "default", "config": b64 }))
         .await;
     save_b64.assert_ok();
     let got_b64 = app
         .post("/api/v1/admin/theme/getThemeConfig")
         .header("Authorization", &admin_jwt)
-        .json(json!({ "name": "v2board" }))
+        .json(json!({ "name": "default" }))
         .await;
     got_b64.assert_ok();
     assert_eq!(got_b64.json()["data"]["theme_sidebar"].as_str(), Some("dark"));
