@@ -3,7 +3,10 @@ use app::{
     services::{access, auth_api, billing, settings},
 };
 use axum::http::HeaderMap;
-use laravel::{model::create, testing::prelude::*};
+use laravel::{
+    model::{create, update},
+    testing::prelude::*,
+};
 
 #[laravel::test]
 async fn twenty_five_protocols_feeds_addons_and_hedioum_tunnels(app: Application) -> laravel::Result<()> {
@@ -154,7 +157,10 @@ async fn twenty_five_protocols_feeds_addons_and_hedioum_tunnels(app: Application
         "token=global-node-secret-token&node_type=wireguard&node_id={}",
         wg_node.id
     );
-    app.get(format!("/api/v1/server/UniProxy/config?{q}")).await.assert_ok();
+    // V2bX does not serve WireGuard itself
+    app.get(format!("/api/v1/server/UniProxy/config?{q}"))
+        .await
+        .assert_status(501);
     let ulist = app.get(format!("/api/v1/server/UniProxy/user?{q}")).await;
     ulist.assert_ok();
     assert_eq!(ulist.json()["users"][0]["id"], user.id);
@@ -166,7 +172,9 @@ async fn twenty_five_protocols_feeds_addons_and_hedioum_tunnels(app: Application
         .assert_ok();
     assert_eq!(billing::balance(user.id).await?, 40_000);
 
-    // Push server status & alive devices
+    // Push server status & alive devices: nodes ask for those of accounts with a device limit
+    let mut profile = auth_api::ensure_profile(user.id).await?;
+    update!(profile { device_limit: 3_i32 }).await?;
     app.post(format!("/api/v1/server/UniProxy/status?{q}"))
         .json(json!({ "cpu": 12.5, "mem": { "total": 1000, "used": 400 } }))
         .await

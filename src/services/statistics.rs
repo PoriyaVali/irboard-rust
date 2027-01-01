@@ -249,29 +249,29 @@ pub async fn nodes_by_traffic(from: i64, until: i64) -> laravel::Result<Vec<Valu
         .collect())
 }
 
-/// The accounts with the most traffic on the days that began in `from..until`.
+/// The accounts with the most traffic on the days that began in `from..until`. `u` and `d` are the
+/// bytes that went through the nodes, the totals what they counted for.
 pub async fn users_by_traffic(from: i64, until: i64) -> laravel::Result<Vec<Value>> {
-    let ranked: Vec<Ranked> = db::query!(
-        "SELECT user_id AS id, (SELECT email FROM users WHERE users.id = user_id) AS name, '' AS kind, \
-             sum(uploaded) AS uploaded, sum(downloaded) AS downloaded \
+    let ranked: Vec<(i64, Option<String>, i64, i64, f64)> = db::query!(
+        "SELECT user_id, (SELECT email FROM users WHERE users.id = user_id), sum(uploaded), sum(downloaded), \
+             sum((uploaded + downloaded) * CAST(rate AS REAL)) AS counted \
          FROM traffic_logs WHERE day >= {from} AND day < {until} \
-         GROUP BY user_id ORDER BY sum(uploaded + downloaded) DESC, user_id LIMIT {RANKED}"
+         GROUP BY user_id ORDER BY counted DESC, user_id LIMIT {RANKED}"
     )
     .select_as()
     .await?;
     Ok(ranked
         .into_iter()
-        .map(|user| {
-            let total = user.uploaded + user.downloaded;
+        .map(|(user, email, uploaded, downloaded, counted)| {
             json!({
-                "user_id": user.id,
-                "email": user.name,
-                "name": user.name,
-                "u": user.uploaded,
-                "d": user.downloaded,
-                "total": total as f64 / GIGABYTE,
-                "total_bytes": total,
-                "total_gb": gigabytes(total),
+                "user_id": user,
+                "email": email,
+                "name": email,
+                "u": uploaded,
+                "d": downloaded,
+                "total": counted / GIGABYTE,
+                "total_bytes": counted as i64,
+                "total_gb": gigabytes(counted as i64),
             })
         })
         .collect())
@@ -281,41 +281,56 @@ fn gigabytes(bytes: i64) -> f64 {
     (bytes as f64 / GIGABYTE * 100.0).round() / 100.0
 }
 
-/// What an account used, day by day, the last day first: one page, and how many days there are. The
-/// bytes are as they were charged, so the rate PHP shows beside them is 1.
+/// What an account used, the last day first: one page, and how many rows there are. A day has a row for
+/// every rate the account was charged at on it, as in PHP Irboard.
 pub async fn days_of_user(user_id: u64, page: u64, size: u64) -> laravel::Result<(Vec<Value>, i64)> {
-    let total = db::query!("SELECT count(DISTINCT day) FROM traffic_logs WHERE user_id = {user_id}")
-        .scalar::<i64>()
-        .await?
-        .unwrap_or(0);
+    let total = db::query!(
+        "SELECT count(*) FROM (SELECT 1 FROM traffic_logs WHERE user_id = {user_id} GROUP BY day, CAST(rate AS REAL))"
+    )
+    .scalar::<i64>()
+    .await?
+    .unwrap_or(0);
     let (size, skipped) = (size as i64, page.saturating_sub(1).saturating_mul(size) as i64);
-    let days: Vec<(i64, i64, i64)> = db::query!(
-        "SELECT day, sum(uploaded), sum(downloaded) FROM traffic_logs WHERE user_id = {user_id} \
-         GROUP BY day ORDER BY day DESC LIMIT {size} OFFSET {skipped}"
+    let days: Vec<Used> = db::query!(
+        "SELECT day, CAST(rate AS REAL) AS rate, sum(uploaded) AS uploaded, sum(downloaded) AS downloaded \
+         FROM traffic_logs WHERE user_id = {user_id} GROUP BY day, CAST(rate AS REAL) \
+         ORDER BY day DESC, CAST(rate AS REAL) LIMIT {size} OFFSET {skipped}"
     )
     .select_as()
     .await?;
-    Ok((days.into_iter().map(|day| used(user_id, day)).collect(), total))
+    Ok((days.iter().map(|day| day.row(user_id)).collect(), total))
 }
 
 /// The same since the day that began at `since`.
 pub async fn days_since(user_id: u64, since: i64) -> laravel::Result<Vec<Value>> {
-    let days: Vec<(i64, i64, i64)> = db::query!(
-        "SELECT day, sum(uploaded), sum(downloaded) FROM traffic_logs \
-         WHERE user_id = {user_id} AND day >= {since} GROUP BY day ORDER BY day DESC"
+    let days: Vec<Used> = db::query!(
+        "SELECT day, CAST(rate AS REAL) AS rate, sum(uploaded) AS uploaded, sum(downloaded) AS downloaded \
+         FROM traffic_logs WHERE user_id = {user_id} AND day >= {since} GROUP BY day, CAST(rate AS REAL) \
+         ORDER BY day DESC, CAST(rate AS REAL)"
     )
     .select_as()
     .await?;
-    Ok(days.into_iter().map(|day| used(user_id, day)).collect())
+    Ok(days.iter().map(|day| day.row(user_id)).collect())
 }
 
-fn used(user_id: u64, (day, uploaded, downloaded): (i64, i64, i64)) -> Value {
-    json!({
-        "user_id": user_id,
-        "server_rate": "1.00",
-        "u": uploaded,
-        "d": downloaded,
-        "record_type": "d",
-        "record_at": day,
-    })
+/// The bytes an account used on a day at one rate.
+#[derive(db::FromRow)]
+struct Used {
+    day: i64,
+    rate: f64,
+    uploaded: i64,
+    downloaded: i64,
+}
+
+impl Used {
+    fn row(&self, user_id: u64) -> Value {
+        json!({
+            "user_id": user_id,
+            "server_rate": format!("{:.2}", self.rate),
+            "u": self.uploaded,
+            "d": self.downloaded,
+            "record_type": "d",
+            "record_at": self.day,
+        })
+    }
 }

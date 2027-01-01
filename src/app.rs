@@ -100,6 +100,10 @@ pub fn configure() -> ApplicationBuilder {
             }
 
             schedule
+                .command("device:sample")
+                .every_five_minutes()
+                .without_overlapping_for(10.minutes());
+            schedule
                 .command("server:check")
                 .every_five_minutes()
                 .without_overlapping_for(10.minutes());

@@ -1,35 +1,130 @@
 use crate::{
-    models::Node,
-    services::{auth_api, protocols, settings},
+    http::middleware::audit_log::Agreed,
+    services::{
+        auth_api,
+        nodes::{
+            config, devices,
+            identity::{self, Unknown},
+            traffic, users,
+        },
+        protocols::{self, FullNode},
+        settings,
+    },
 };
 use axum::{
     body::Bytes,
     extract::Query as UrlQuery,
     http::{HeaderMap, Uri},
 };
-use laravel::{model::update, prelude::*};
+use laravel::{db, http::IntoResponse, prelude::*};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-#[derive(Deserialize)]
-pub struct NodeQuery {
-    #[serde(default)]
-    node_id: u64,
-    local_port: Option<u16>,
-    node_type: Option<String>,
-    token: Option<String>,
+/// What keeps a node from its answer.
+pub enum NodeError {
+    /// Words and a status the programs on the nodes know from PHP Irboard.
+    Told(u16, Value),
+    Failed(laravel::Error),
 }
 
-async fn authorize(q: NodeQuery, headers: &HeaderMap) -> laravel::Result<protocols::FullNode> {
-    let token = headers
-        .get("authorization")
-        .and_then(|h| h.to_str().ok())
-        .and_then(|h| h.strip_prefix("Bearer ").or(Some(h)))
-        .or(q.token.as_deref())
-        .ok_or_else(|| laravel::abort(403))?;
-    let node_type = q.node_type.as_deref().unwrap_or("v2node");
-    protocols::authorize_node(q.node_id, node_type, token).await
+type Answer = Result<Response, NodeError>;
+
+fn told(status: u16, message: &str) -> NodeError {
+    NodeError::Told(status, json!({"message": message}))
+}
+
+impl From<traffic::Invalid> for NodeError {
+    fn from((field, words): traffic::Invalid) -> Self {
+        Self::Told(
+            422,
+            json!({"message": "The given data was invalid.", "errors": {(field): [words]}}),
+        )
+    }
+}
+
+impl From<laravel::Error> for NodeError {
+    fn from(error: laravel::Error) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl From<Unknown> for NodeError {
+    fn from(unknown: Unknown) -> Self {
+        told(500, unknown.text())
+    }
+}
+
+impl IntoResponse for NodeError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Failed(error) => error.into_response(),
+            Self::Told(status, words) => {
+                let mut response = Response::new(Json(words)).with_status(status);
+                response.extensions_mut().insert(Agreed);
+                response
+            }
+        }
+    }
+}
+
+/// What a request says about the node that sends it: its number, its kind and the token.
+#[derive(Deserialize)]
+#[serde(transparent)]
+pub struct Asked(BTreeMap<String, String>);
+
+impl Asked {
+    /// A body of fields may say so too, and goes before the query.
+    fn with(mut self, body: &[u8]) -> Self {
+        if let Ok(Value::Object(fields)) = serde_json::from_slice(body) {
+            self.0
+                .extend(fields.into_iter().filter_map(|(name, value)| match value {
+                    Value::String(text) => Some((name, text)),
+                    Value::Number(number) => Some((name, number.to_string())),
+                    _ => None,
+                }));
+        }
+        self
+    }
+
+    fn text(&self, name: &str) -> &str {
+        self.0.get(name).map(String::as_str).unwrap_or_default()
+    }
+
+    /// 0 for everything that is no number.
+    fn number(&self, name: &str) -> u64 {
+        self.text(name).trim().parse().unwrap_or(0)
+    }
+
+    async fn node(&self, headers: &HeaderMap) -> Result<FullNode, NodeError> {
+        let token = headers
+            .get("authorization")
+            .and_then(|value| value.to_str().ok())
+            .map(|value| value.strip_prefix("Bearer ").unwrap_or(value))
+            .unwrap_or_else(|| self.text("token"));
+        Ok(identity::asking(self.text("node_type"), self.number("node_id"), token).await??)
+    }
+}
+
+fn done() -> Response {
+    Response::new(Json(json!({"data": true})))
+}
+
+/// Note when a node last asked for its users, and from where.
+async fn heard(full: &FullNode, headers: &HeaderMap) -> laravel::Result<()> {
+    let (node, now) = (full.node.id, laravel::now().timestamp().as_second());
+    if full.node.seen + 30 < now {
+        db::query!("UPDATE nodes SET seen = {now} WHERE id = {node}")
+            .update()
+            .await?;
+    }
+    let ip = auth_api::client_ip(headers);
+    if !ip.is_empty() && full.extra.as_ref().is_some_and(|extra| extra.reporter_ip != ip) {
+        db::query!("UPDATE node_extras SET reporter_ip = {ip} WHERE node_id = {node}")
+            .update()
+            .await?;
+    }
+    Ok(())
 }
 
 fn cached_bytes(body: Vec<u8>, mime: &str, digest: &[u8], headers: &HeaderMap) -> Response {
@@ -56,141 +151,85 @@ fn cached(data: Value, headers: &HeaderMap) -> Response {
     cached_bytes(data.to_string().into_bytes(), "application/json", &[], headers)
 }
 
-impl NodeQuery {
-    fn merge(&mut self, body: &[u8]) -> laravel::Result<()> {
-        if body.is_empty() {
-            return Ok(());
-        }
-        let input: Value = serde_json::from_slice(body).map_err(|_| laravel::abort(400))?;
-        if let Some(id) = input.get("node_id") {
-            self.node_id = protocols::val_to_u64(id).unwrap_or(0);
-        }
-        if let Some(port) = input.get("local_port") {
-            self.local_port = protocols::val_to_u64(port).and_then(|v| v.try_into().ok());
-        }
-        if let Some(token) = input.get("token") {
-            self.token = token.as_str().map(str::to_owned);
-        }
-        if let Some(kind) = input.get("node_type") {
-            self.node_type = kind.as_str().map(str::to_owned);
-        }
-        Ok(())
-    }
-
-    async fn token_error(&self) -> laravel::Result<Option<&'static str>> {
-        let token = self.token.as_deref().unwrap_or_default();
-        if token.is_empty() || token == "0" {
-            return Ok(Some("token is null"));
-        }
-        let stored = settings::get("server_token").await?.unwrap_or_default();
-        Ok((!auth_api::constant_time_eq(stored.as_bytes(), token.as_bytes())).then_some("token is error"))
-    }
-
-    async fn find_node(&self, protocol: &str) -> laravel::Result<Option<protocols::FullNode>> {
-        let Some(node) = Node::find(self.node_id).await? else {
-            return Ok(None);
-        };
-        if protocols::normalize_protocol(&node.protocol) != protocol {
-            return Ok(None);
-        }
-        use crate::models::NodeExtra;
-        let extra = NodeExtra::first_where(NodeExtra::node_id.eq(node.id)).await?;
-        Ok(Some(protocols::FullNode { node, extra }))
+pub async fn v2_config(UrlQuery(asked): UrlQuery<Asked>, headers: HeaderMap, body: Bytes) -> Answer {
+    let asked = asked.with(&body);
+    match identity::asking("v2node", asked.number("node_id"), asked.text("token")).await? {
+        Ok(full) => Ok(cached(config::v2node(&full).await?, &headers)),
+        Err(unknown) => Ok(Response::new(Json(
+            json!({"status": "fail", "message": unknown.text()}),
+        ))),
     }
 }
 
-pub async fn v2_config(
-    UrlQuery(mut q): UrlQuery<NodeQuery>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> laravel::Result<Response> {
-    q.merge(&body)?;
-    let fail = |message: &str| Response::new(Json(json!({"status":"fail","message":message})));
-    if let Some(error) = q.token_error().await? {
-        return Ok(fail(error));
-    }
-    let Some(full) = q.find_node("v2node").await? else {
-        return Ok(fail("server is not exist"));
-    };
-    Ok(cached(protocols::build_v2node_config(&full).await?, &headers))
-}
-
-pub async fn legacy(
-    uri: Uri,
-    UrlQuery(mut q): UrlQuery<NodeQuery>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> laravel::Result<Response> {
+pub async fn legacy(uri: Uri, UrlQuery(asked): UrlQuery<Asked>, headers: HeaderMap, body: Bytes) -> Answer {
     let mut parts = uri.path().rsplit('/');
     let action = parts.next().unwrap_or_default();
     let proto = match parts.next() {
         Some("Deepbwork" | "deepbwork") => "vmess",
         Some("TrojanTidalab" | "trojanTidalab") => "trojan",
         Some("ShadowsocksTidalab" | "shadowsocksTidalab") => "shadowsocks",
-        _ => return Err(laravel::abort(404)),
+        _ => return Err(laravel::abort(404).into()),
     };
-    if action != "submit" {
-        q.merge(&body)?;
-    }
-    if let Some(error) = q.token_error().await? {
-        return Err(laravel::abort_with(500, error));
-    }
-    let Some(full) = q.find_node(proto).await? else {
-        if action == "submit" {
-            return Ok(Response::new(Json(json!({"ret":0,"msg":"server is not found"}))));
+    let asked = asked.with(&body);
+    let number = asked.number("node_id");
+    let local_port = u16::try_from(asked.number("local_port")).unwrap_or(0);
+    let full = match identity::asking(proto, number, asked.text("token")).await? {
+        Ok(_) | Err(Unknown::NoNode) if action == "config" && (number == 0 || local_port == 0) => {
+            return Err(told(500, "پارامتر نادرست است"));
         }
-        return Err(laravel::abort_with(500, "fail"));
+        Ok(full) => full,
+        Err(Unknown::NoNode) => {
+            return match action {
+                "submit" => Ok(Response::new(Json(json!({"ret": 0, "msg": "server is not found"})))),
+                "config" => Err(told(500, "节点 یافت نشد")),
+                _ => Err(told(500, "fail")),
+            };
+        }
+        Err(unknown) => return Err(unknown.into()),
     };
     match action {
-        "config" => {
-            let port = q
-                .local_port
-                .filter(|p| *p != 0)
-                .ok_or_else(|| laravel::abort_with(500, "پارامتر نادرست است"))?;
-            Ok(Response::new(Json(protocols::legacy_config(&full, port).await?)))
-        }
+        "config" => Ok(Response::new(Json(protocols::legacy_config(&full, local_port).await?))),
         "submit" => {
             let items: Value = serde_json::from_slice(&body).map_err(|_| laravel::abort(400))?;
-            let mut data = BTreeMap::new();
             let rows: Vec<_> = match items {
                 Value::Array(rows) => rows,
                 Value::Object(map) => map.into_values().collect(),
-                _ => return Err(laravel::abort(422)),
+                _ => return Err(laravel::abort(422).into()),
             };
-            for row in rows {
-                let integer = |key: &str| {
-                    match &row[key] {
-                        Value::String(s) => s.parse::<i64>().ok(),
-                        v => v.as_i64(),
-                    }
-                    .ok_or_else(|| laravel::abort(422))
-                };
-                let uid = u64::try_from(integer("user_id")?).map_err(|_| laravel::abort(422))?;
-                data.insert(uid, [integer("u")?, integer("d")?]);
-            }
-            protocols::record_node_push(&full, None, &data).await?;
+            let integer = |value: &Value| match value {
+                Value::String(text) => text.parse().ok().map(|number: i64| json!(number)),
+                other => Some(other.clone()),
+            };
+            let report: serde_json::Map<_, _> = rows
+                .iter()
+                .map(|row| {
+                    let id = integer(&row["user_id"]).unwrap_or_default().to_string();
+                    (id, json!([integer(&row["u"]), integer(&row["d"])]))
+                })
+                .collect();
+            traffic::record(&full, None, &traffic::read(&report.into(), full.rate())?).await?;
             Ok(Response::new(Json(json!({"ret":1,"msg":"ok"}))))
         }
         "user" => {
-            let mut list = protocols::eligible_users_for_node(&full).await?;
-            for user in &mut list {
-                let uuid = user["uuid"].take();
-                user.as_object_mut().unwrap().remove("uuid");
-                match proto {
-                    "vmess" => {
-                        user["v2ray_user"] = json!({"uuid":uuid,"email":format!("{}@v2board.user",uuid.as_str().unwrap_or_default()),"alter_id":0,"level":0})
+            heard(&full, &headers).await?;
+            let list: Vec<Value> = users::of(&full)
+                .await?
+                .accounts
+                .iter()
+                .map(|account| {
+                    let (id, uuid) = (account.id, &account.uuid);
+                    match proto {
+                        "vmess" => json!({"id": id, "v2ray_user": {
+                            "uuid": uuid, "email": format!("{uuid}@v2board.user"), "alter_id": 0, "level": 0,
+                        }}),
+                        "trojan" => json!({"id": id, "trojan_user": {"password": uuid}}),
+                        _ => json!({
+                            "id": id, "port": full.effective_server_port(), "secret": uuid,
+                            "cipher": full.extra.as_ref().map(|extra| &extra.cipher),
+                        }),
                     }
-                    "trojan" => user["trojan_user"] = json!({"password":uuid}),
-                    _ => {
-                        *user = json!({"id":user["id"],"port":full.effective_server_port(),"cipher":full.extra.as_ref().map(|e| &e.cipher),"secret":uuid})
-                    }
-                }
-            }
-            let now = laravel::now().timestamp().as_second();
-            let mut node = full.node;
-            if node.seen + 30 < now {
-                update!(node { seen: now }).await?;
-            }
+                })
+                .collect();
             let mut payload = json!({"data":list});
             if proto != "shadowsocks" {
                 payload["msg"] = json!("ok");
@@ -202,131 +241,103 @@ pub async fn legacy(
                 &headers,
             ))
         }
-        _ => Err(laravel::abort(404)),
+        _ => Err(laravel::abort(404).into()),
     }
 }
 
-pub async fn config(
-    UrlQuery(mut q): UrlQuery<NodeQuery>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> laravel::Result<Response> {
-    q.merge(&body)?;
-    let full = authorize(q, &headers).await?;
-    if protocols::MIHOMO_PROTOCOLS.contains(&protocols::normalize_protocol(&full.node.protocol).as_str()) {
-        if full.extra.as_ref().and_then(|e| e.parent_id).is_some_and(|id| id > 0) {
-            return Ok(Response::new(Json(
-                json!({"code":"node_has_parent","message":"برای نود دارای والد، V2bX را به شناسهٔ نود اصلی متصل کنید."}),
-            ))
-            .with_status(409));
-        }
-        if !full
-            .protocol_settings()
-            .get("managed")
-            .and_then(protocols::val_to_bool)
-            .unwrap_or(false)
-        {
-            return Ok(Response::new(Json(json!({"code":"node_unmanaged","message":"این نود در حالت سرویس خارجی است یا هنوز ورودی سرور چندکاربره ندارد."}))).with_status(501));
-        }
+pub async fn config(UrlQuery(asked): UrlQuery<Asked>, headers: HeaderMap, body: Bytes) -> Answer {
+    let full = asked.with(&body).node(&headers).await?;
+    match config::of(&full).await? {
+        Ok(config) => Ok(cached(config, &headers)),
+        Err(declined) => Err(NodeError::Told(declined.status, declined.words)),
     }
-    let payload = protocols::build_uniproxy_config(&full).await?;
-    Ok(cached(payload, &headers))
 }
 
-pub async fn users(UrlQuery(mut q): UrlQuery<NodeQuery>, headers: HeaderMap, body: Bytes) -> laravel::Result<Response> {
-    q.merge(&body)?;
-    let full = authorize(q, &headers).await?;
-    let now = laravel::now().timestamp().as_second();
-    let list = protocols::eligible_users_for_node(&full).await?;
-    if full.node.seen + 30 < now
-        && let Some(mut node) = Node::find(full.node.id).await?
-    {
-        update!(node { seen: now }).await?;
-    }
-    let ip = auth_api::client_ip(&headers);
-    if !ip.is_empty()
-        && full.extra.as_ref().is_none_or(|e| e.reporter_ip != ip)
-        && let Some(mut ex) =
-            crate::models::NodeExtra::first_where(crate::models::NodeExtra::node_id.eq(full.node.id)).await?
-    {
-        update!(ex { reporter_ip: &ip }).await?;
-    }
-    let payload = json!({ "users": list });
-    if headers
-        .get("x-response-format")
-        .and_then(|h| h.to_str().ok())
-        .is_some_and(|s| s.contains("msgpack"))
-    {
-        let bytes = rmp_serde::to_vec_named(&payload).map_err(|_| laravel::abort(500))?;
-        return Ok(cached_bytes(bytes, "application/x-msgpack", &[], &headers));
-    }
-    Ok(cached(payload, &headers))
-}
-
-pub async fn push(UrlQuery(q): UrlQuery<NodeQuery>, headers: HeaderMap, body: Bytes) -> laravel::Result<Json<Value>> {
-    let full = authorize(q, &headers).await?;
-    let data: BTreeMap<u64, [i64; 2]> =
-        match serde_json::from_slice::<Value>(&body).map_err(|_| laravel::abort_with(400, "Invalid traffic JSON"))? {
-            Value::Array(rows) if rows.is_empty() => BTreeMap::new(),
-            input => serde_json::from_value(input).map_err(|_| laravel::abort(422))?,
+/// The accounts that may use the node, all of them or only what changed since the list it has.
+pub async fn users(UrlQuery(asked): UrlQuery<Asked>, headers: HeaderMap, body: Bytes) -> Answer {
+    let full = asked.with(&body).node(&headers).await?;
+    heard(&full, &headers).await?;
+    let list = users::of(&full).await?;
+    let header = |name: &str| {
+        let value = headers.get(name).and_then(|value| value.to_str().ok());
+        value.unwrap_or_default()
+    };
+    let known = header("if-none-match");
+    let response = if known.contains(&list.hash) {
+        Response::new("").with_status(304)
+    } else if !header("x-response-format").contains("msgpack") {
+        Response::new(list.json()).with_header("Content-Type", "application/json")
+    } else {
+        let base = known.trim_start_matches("W/").trim_matches('"');
+        let changes = match header("x-user-delta") {
+            "1" => list.changes_since(base),
+            _ => None,
         };
-    let rid = headers.get("x-report-id").and_then(|v| v.to_str().ok()).filter(|id| {
+        match changes {
+            Some(changes) => Response::new(changes).with_header("X-User-Delta", "1"),
+            None => Response::new(list.msgpack()),
+        }
+        .with_header("Content-Type", "application/x-msgpack")
+    };
+    Ok(response
+        .with_header("ETag", format!("\"{}\"", list.hash))
+        .with_header("Cache-Control", "private, no-cache"))
+}
+
+pub async fn push(UrlQuery(asked): UrlQuery<Asked>, headers: HeaderMap, body: Bytes) -> Answer {
+    let full = asked.node(&headers).await?;
+    let sent = serde_json::from_slice(&body).map_err(|_| told(400, "Invalid traffic JSON"))?;
+    let report = traffic::read(&sent, full.rate())?;
+    // What a report is called, if the node gives it a name that will do.
+    let name = headers.get("x-report-id").and_then(|v| v.to_str().ok()).filter(|id| {
         (8..=64).contains(&id.len())
             && id
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
     });
-    protocols::record_node_push(&full, rid, &data).await?;
-    Ok(Json(json!({ "data": true })))
+    traffic::record(&full, name, &report).await?;
+    Ok(done())
 }
 
-pub async fn status(
-    UrlQuery(q): UrlQuery<NodeQuery>,
-    headers: HeaderMap,
-    axum::Json(payload): axum::Json<Value>,
-) -> laravel::Result<Json<Value>> {
-    let full = authorize(q, &headers).await?;
+pub async fn status(UrlQuery(asked): UrlQuery<Asked>, headers: HeaderMap, body: Bytes) -> Answer {
+    let full = asked.node(&headers).await?;
+    let load = serde_json::from_slice(&body).unwrap_or_default();
     let ua = headers.get("user-agent").and_then(|v| v.to_str().ok());
     let ip = auth_api::client_ip(&headers);
-    protocols::record_node_status(full.node.id, &payload, ua, &ip).await?;
-    Ok(Json(json!({ "data": true })))
+    protocols::record_node_status(full.node.id, &load, ua, &ip).await?;
+    Ok(done())
 }
 
-pub async fn alive(
-    UrlQuery(q): UrlQuery<NodeQuery>,
-    headers: HeaderMap,
-    axum::Json(payload): axum::Json<Value>,
-) -> laravel::Result<Json<Value>> {
-    let full = authorize(q, &headers).await?;
-    let entries = match payload {
-        Value::Object(map) => map,
-        Value::Array(rows) => rows
-            .into_iter()
-            .enumerate()
-            .map(|(i, row)| (i.to_string(), row))
-            .collect(),
-        _ => return Err(laravel::abort_with(400, "Invalid online data format")),
+/// The accounts of a report with the addresses of each. What is not one is left out.
+fn device_report(body: &[u8]) -> BTreeMap<u64, Vec<String>> {
+    let Ok(Value::Object(report)) = serde_json::from_slice(body) else {
+        return BTreeMap::new();
     };
-    let data = entries
+    let text = |address: Value| match address {
+        Value::String(address) => address,
+        other => other.to_string(),
+    };
+    report
         .into_iter()
-        .filter_map(|(key, value)| {
-            let uid = key.parse::<u64>().ok().filter(|id| *id > 0)?;
-            Some((uid, serde_json::from_value::<Vec<String>>(value).ok()?))
+        .filter_map(|(id, addresses)| {
+            let id = id.parse::<u64>().ok().filter(|id| *id > 0)?;
+            let Value::Array(addresses) = addresses else {
+                return None;
+            };
+            Some((id, addresses.into_iter().map(text).collect()))
         })
-        .collect();
-    protocols::record_node_alive(full.node.id, &data).await?;
-    Ok(Json(json!({ "data": true })))
+        .collect()
 }
 
-pub async fn alivelist(
-    UrlQuery(mut q): UrlQuery<NodeQuery>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> laravel::Result<Json<Value>> {
-    q.merge(&body)?;
-    let _full = authorize(q, &headers).await?;
-    let map = protocols::alive_list().await?;
-    Ok(Json(json!({ "alive": map })))
+pub async fn alive(UrlQuery(asked): UrlQuery<Asked>, headers: HeaderMap, body: Bytes) -> Answer {
+    let full = asked.node(&headers).await?;
+    devices::record(full.node.id, &device_report(&body)).await?;
+    Ok(done())
+}
+
+pub async fn alivelist(UrlQuery(asked): UrlQuery<Asked>, headers: HeaderMap, body: Bytes) -> Answer {
+    asked.with(&body).node(&headers).await?;
+    Ok(Response::new(Json(json!({"alive": devices::counts().await?}))))
 }
 
 #[derive(Deserialize)]

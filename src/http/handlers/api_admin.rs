@@ -9,7 +9,7 @@ use crate::services::payments::{
     recovery::{self, Recovery},
 };
 use crate::services::{
-    auth_api, billing, commerce, content,
+    auth_api, billing, calendar, commerce, content,
     custom_plan_pricing::{self, Draft},
     device, exchange, logging, loyalty, media_meta, platform, protocols, settings, themes,
 };
@@ -1321,7 +1321,7 @@ pub async fn group_pricing_fetch(
     let usages = UserGroupUsage::query().get().await?;
     let extras = NodeExtra::query().filter(NodeExtra::show.eq(true)).get().await?;
     let now = laravel::now().timestamp().as_second();
-    let now_day = (now - now % 86400) - 30 * 86400;
+    let now_day = calendar::today() - 30 * 86400;
     let rows: Vec<Value> = groups
         .into_iter()
         .map(|g| {

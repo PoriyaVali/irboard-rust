@@ -1,10 +1,11 @@
 use app::{
     models::{Administrator, KnowledgeArticle, Node, Plan, Subscription, TunnelMap, User, UserProfile},
-    services::{auth_api, mail_templates, platform, protocols, renewals, settings, smtp},
+    services::{auth_api, mail_templates, nodes::devices, platform, protocols, renewals, settings, smtp},
 };
 use axum::http::HeaderMap;
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use laravel::{hash, model::create, testing::prelude::*};
+use std::collections::BTreeMap;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
@@ -490,9 +491,12 @@ async fn new_cli_platform_helpers_work(_app: Application) -> laravel::Result<()>
     let health = renewals::health().await?;
     assert!(health["opted_in"].as_u64().unwrap_or(0) >= 1);
 
-    // 4. sample_user_devices
-    let sampled = platform::sample_user_devices().await?;
-    assert!(sampled["sampled_users"].as_u64().unwrap_or(0) >= 1);
+    // 4. What the nodes see of the accounts is noted for the day, not how many apps are registered.
+    assert_eq!(devices::sample().await?, 0);
+    let node = protocols::save_node("vless", &json!({"name": "V", "host": "v.example.org", "port": 443})).await?;
+    let seen = BTreeMap::from([(active.id, vec!["192.0.2.1_v".to_owned()])]);
+    devices::record(node.node.id, &seen).await?;
+    assert_eq!(devices::sample().await?, 1);
 
     Ok(())
 }

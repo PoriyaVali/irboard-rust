@@ -478,6 +478,11 @@ pub async fn prune_old_logs(log_days: i64, stat_days: i64) -> laravel::Result<Va
         .statement()
         .await?
         .rows_affected();
+    // A node repeats a report for minutes, not for days.
+    let day_ago = laravel::time::Timestamp::from_second(now_sec - 86_400)?;
+    db::query!("DELETE FROM traffic_reports WHERE created_at < {day_ago}")
+        .delete()
+        .await?;
 
     Ok(json!({
         "audit_logs_deleted": audit_deleted,

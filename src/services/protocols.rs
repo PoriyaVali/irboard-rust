@@ -1,11 +1,13 @@
 use crate::models::{
-    AccessKey, Node, NodeAliveUser, NodeExtra, PlanExtra, ServerGroup, ServerRoute, StatServer, StatUserDevice,
-    Subscription, TrafficLog, TrafficReport, TunnelMap, UserGroup, UserGroupUsage, UserProfile,
+    AccessKey, Node, NodeExtra, PlanExtra, ServerGroup, Subscription, TunnelMap, UserGroup, UserProfile,
 };
-use crate::services::{access, node_crypto, profiles, settings};
+pub use crate::services::nodes::{
+    devices::{of_user as user_alive_ips, record as record_node_alive},
+    traffic::record as record_node_push,
+};
+use crate::services::{access, node_crypto, nodes, profiles, settings};
 use base64::prelude::{BASE64_STANDARD, BASE64_URL_SAFE_NO_PAD, Engine as _};
 use laravel::{
-    db,
     model::{create, update},
     prelude::*,
 };
@@ -134,7 +136,7 @@ fn format_host_bracket(host: &str) -> String {
     }
 }
 
-fn parse_string_list(v: &Value) -> Vec<String> {
+pub(crate) fn parse_string_list(v: &Value) -> Vec<String> {
     match v {
         Value::Array(arr) => arr
             .iter()
@@ -163,49 +165,6 @@ fn parse_string_list(v: &Value) -> Vec<String> {
         }
         _ => Vec::new(),
     }
-}
-
-fn normalize_xhttp_settings(val: &Value, for_node: bool) -> Value {
-    let Some(obj) = val.as_object() else {
-        return val.clone();
-    };
-    let mut out = Map::new();
-    for (k, v) in obj {
-        if let Value::String(s) = v {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if for_node
-                && matches!(
-                    k.as_str(),
-                    "scMaxEachPostBytes" | "scMinPostsIntervalMs" | "scMaxBufferedPosts" | "scStreamUpServerSecs"
-                )
-                && let Ok(n) = trimmed.parse::<i64>()
-            {
-                out.insert(k.clone(), json!(n));
-                continue;
-            }
-            if for_node && matches!(k.as_str(), "noGRPCHeader" | "noSSEHeader" | "keepAlivePeriod") {
-                if trimmed.eq_ignore_ascii_case("true") || trimmed == "1" {
-                    out.insert(k.clone(), json!(true));
-                    continue;
-                } else if trimmed.eq_ignore_ascii_case("false") || trimmed == "0" {
-                    out.insert(k.clone(), json!(false));
-                    continue;
-                }
-            }
-        }
-        if v.is_object() {
-            let nested = normalize_xhttp_settings(v, for_node);
-            if nested.as_object().is_some_and(|m| !m.is_empty()) {
-                out.insert(k.clone(), nested);
-            }
-            continue;
-        }
-        out.insert(k.clone(), v.clone());
-    }
-    Value::Object(out)
 }
 
 fn encryption_defaults(settings: &mut Value) {
@@ -237,21 +196,6 @@ fn encryption_defaults(settings: &mut Value) {
     {
         obj.insert("ticket".into(), json!("600s"));
     }
-}
-
-fn coerce_tls_settings_for_node(tls_s: &Value) -> Value {
-    let mut out = tls_s.clone();
-    if let Some(obj) = out.as_object_mut() {
-        for k in ["xver", "server_port"] {
-            if let Some(v) = obj.get(k)
-                && !v.is_string()
-                && !v.is_null()
-            {
-                obj.insert(k.into(), Value::String(v.to_string()));
-            }
-        }
-    }
-    out
 }
 
 #[derive(Debug, Clone)]
@@ -729,46 +673,6 @@ pub async fn available_nodes_for_user(user_id: u64, sub: &Subscription) -> larav
     Ok(result)
 }
 
-pub async fn authorize_node(node_id: u64, node_type: &str, token: &str) -> laravel::Result<FullNode> {
-    let proto = normalize_protocol(node_type);
-    // Do NOT require `enabled == true` here: hidden nodes (show = 0) must still connect to
-    // V2bX so admins can verify online status before publishing them to subscribers.
-    let node = Node::find(node_id).await?.ok_or_else(|| laravel::abort(403))?;
-    let node_proto = normalize_protocol(&node.protocol);
-    let proto_ok = node_proto == proto || node_proto == "v2node" || proto == "v2node";
-    if !proto_ok {
-        return Err(laravel::abort(403));
-    }
-    let digest = access::hash(token);
-    let per_node_match = crate::services::auth_api::constant_time_eq(node.secret_hash.as_bytes(), digest.as_bytes());
-    let global_match = settings::get("server_token")
-        .await?
-        .filter(|s| !s.is_empty())
-        .is_some_and(|s| crate::services::auth_api::constant_time_eq(s.as_bytes(), token.as_bytes()));
-    if !per_node_match && !global_match {
-        return Err(laravel::abort(403));
-    }
-    let extra = NodeExtra::first_where(NodeExtra::node_id.eq(node.id)).await?;
-    Ok(FullNode { node, extra })
-}
-
-async fn load_routes_for_node(full: &FullNode) -> laravel::Result<Vec<Value>> {
-    let route_ids = full.route_ids();
-    let mut routes = Vec::new();
-    for rid in route_ids {
-        if let Some(r) = ServerRoute::find(rid).await? {
-            let match_list: Value = serde_json::from_str(&r.match_rules).unwrap_or_else(|_| json!([]));
-            routes.push(json!({
-                "id": r.id,
-                "match": match_list,
-                "action": r.action,
-                "action_value": r.action_value,
-            }));
-        }
-    }
-    Ok(routes)
-}
-
 pub async fn legacy_config(full: &FullNode, api_port: u16) -> laravel::Result<Value> {
     let port = full.effective_server_port();
     let ps = full.protocol_settings();
@@ -864,620 +768,6 @@ pub async fn legacy_config(full: &FullNode, api_port: u16) -> laravel::Result<Va
     }))
 }
 
-async fn node_interval(key: &str, minimum: i64) -> laravel::Result<i64> {
-    let seconds = settings::get_i64(key, 60).await?;
-    Ok(if seconds <= 0 { 60 } else { seconds.max(minimum) })
-}
-
-pub async fn build_uniproxy_config(full: &FullNode) -> laravel::Result<Value> {
-    let proto = normalize_protocol(&full.node.protocol);
-    if proto == "v2node" {
-        return build_v2node_config(full).await;
-    }
-
-    let pull = node_interval("server_pull_interval", 5).await?;
-    let push = node_interval("server_push_interval", 10).await?;
-    let min_report = settings::get_i64("server_node_report_min_traffic", 0).await?;
-    let min_online = settings::get_i64("server_device_online_min_traffic", 0).await?;
-    let server_port = full.effective_server_port();
-    let net = full.network();
-    let mut net_s = full.network_settings();
-    if net == "xhttp" && matches!(proto.as_str(), "vmess" | "vless") {
-        net_s = normalize_xhttp_settings(&net_s, true);
-    }
-    let ps = full.protocol_settings();
-    let created_ts = full.node.created_at.as_second();
-
-    let mut payload = json!({
-        "server_port": server_port,
-        "base_config": {
-            "push_interval": push,
-            "pull_interval": pull,
-            "node_report_min_traffic": min_report,
-            "device_online_min_traffic": min_online,
-        }
-    });
-
-    if matches!(
-        proto.as_str(),
-        "vmess" | "vless" | "trojan" | "tuic" | "hysteria" | "anytls"
-    ) {
-        payload["host"] = json!(full.node.host);
-    }
-    if matches!(proto.as_str(), "vmess" | "vless" | "trojan") {
-        payload["network"] = json!(net);
-        payload["networkSettings"] = net_s;
-    }
-    if matches!(proto.as_str(), "trojan" | "tuic" | "hysteria" | "anytls") {
-        let tls = full.tls_settings();
-        payload["server_name"] = ps
-            .get("server_name")
-            .or_else(|| tls.get("server_name"))
-            .cloned()
-            .unwrap_or(Value::Null);
-    }
-
-    match proto.as_str() {
-        "trojan" => {}
-        "vless" => {
-            payload["tls"] = json!(full.tls());
-            payload["tls_settings"] = coerce_tls_settings_for_node(&full.tls_settings());
-            let enc = full
-                .extra
-                .as_ref()
-                .map(|e| e.encryption.clone())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "none".into());
-            payload["encryption"] = json!(enc);
-            payload["encryption_settings"] = full.encryption_settings();
-            payload["flow"] = json!(full.extra.as_ref().map(|e| e.flow.clone()).unwrap_or_default());
-        }
-        "shadowsocks" => {
-            let cipher = full
-                .extra
-                .as_ref()
-                .map(|e| e.cipher.clone())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "aes-256-gcm".into());
-            payload["cipher"] = json!(cipher);
-            if matches!(cipher.as_str(), "2022-blake3-aes-128-gcm" | "2022-blake3-aes-256-gcm") {
-                let key_len = if cipher == "2022-blake3-aes-128-gcm" { 16 } else { 32 };
-                payload["server_key"] = json!(node_crypto::server_key(created_ts, key_len));
-            }
-            payload["obfs"] = ps.get("obfs").cloned().unwrap_or(Value::Null);
-            payload["obfs_settings"] = ps.get("obfs_settings").cloned().unwrap_or_else(|| json!({}));
-        }
-        "hysteria" => {
-            let version = ps.get("version").and_then(val_to_i64).unwrap_or(2);
-            let up_mbps = ps.get("up_mbps").and_then(val_to_i64).unwrap_or(0);
-            let down_mbps = ps.get("down_mbps").and_then(val_to_i64).unwrap_or(0);
-            let obfs = ps.get("obfs").and_then(Value::as_str).unwrap_or("").to_owned();
-            let obfs_pw = ps
-                .get("obfs_password")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| {
-                    if !obfs.is_empty() {
-                        node_crypto::server_key(created_ts, 16)
-                    } else {
-                        String::new()
-                    }
-                });
-            payload["version"] = json!(version);
-            payload["up_mbps"] = json!(up_mbps);
-            payload["down_mbps"] = json!(down_mbps);
-            if version == 1 {
-                payload["obfs"] = if obfs_pw.is_empty() {
-                    Value::Null
-                } else {
-                    json!(obfs_pw)
-                };
-            } else {
-                payload["obfs"] = if obfs.is_empty() { Value::Null } else { json!(obfs) };
-                payload["ignore_client_bandwidth"] = json!(up_mbps == 0 && down_mbps == 0);
-                payload["obfs-password"] = json!((!obfs_pw.is_empty()).then_some(obfs_pw));
-            }
-        }
-        "tuic" => {
-            payload["congestion_control"] = ps
-                .get("congestion_control")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(|s| json!(s))
-                .unwrap_or_else(|| json!("cubic"));
-            payload["zero_rtt_handshake"] = json!(ps.get("zero_rtt_handshake").and_then(val_to_bool).unwrap_or(false));
-        }
-        "anytls" => {
-            payload["tls"] = json!(full.tls());
-            payload["tls_settings"] = coerce_tls_settings_for_node(&full.tls_settings());
-            let pad = ps
-                .get("padding_scheme")
-                .map(|v| {
-                    if v.is_array() {
-                        v.clone()
-                    } else if let Some(s) = v.as_str() {
-                        serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!([]))
-                    } else {
-                        json!([])
-                    }
-                })
-                .unwrap_or_else(|| json!([]));
-            payload["padding_scheme"] = pad;
-        }
-        "mdns" => {
-            let domain = ps.get("domain").map(parse_string_list).unwrap_or_default();
-            payload["domain"] = json!(domain);
-            payload["encryption_method"] = json!(ps.get("encryption_method").and_then(val_to_i64).unwrap_or(0));
-            payload["encryption_key"] = ps
-                .get("encryption_key")
-                .and_then(Value::as_str)
-                .map(|s| json!(s))
-                .unwrap_or_else(|| json!(""));
-            payload["node_secret"] = json!(node_crypto::server_key(created_ts, 32));
-        }
-        "trusttunnel" => {
-            payload["hostname"] = json!(
-                ps.get("hostname")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(&full.node.host)
-            );
-            payload["cert_type"] = json!(
-                ps.get("cert_type")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("self-signed")
-            );
-            for k in ["acme_email", "cert_chain_path", "cert_key_path", "upstream_protocol"] {
-                payload[k] = ps[k].clone();
-            }
-            payload["has_ipv6"] = json!(ps.get("has_ipv6").and_then(val_to_bool).unwrap_or(false));
-        }
-        // The key of a Sudoku service outside is what every customer has; only a master key is ours to serve with.
-        "sudoku"
-            if !ps
-                .as_object()
-                .is_some_and(|ps| profiles::outbound::is_managed("sudoku", ps)) =>
-        {
-            return Err(laravel::abort_with(
-                501,
-                "این نود در حالت سرویس خارجی است یا هنوز ورودی سرور چندکاربره ندارد.",
-            ));
-        }
-        other if MIHOMO_PROTOCOLS.contains(&other) => {
-            payload["protocol"] = json!(other);
-            payload["tls"] = json!(full.tls());
-            if let Some(obj) = ps.as_object() {
-                for (k, v) in obj {
-                    if matches!(k.as_str(), "port_raw" | "managed") {
-                        continue;
-                    }
-                    payload[k] = v.clone();
-                }
-            }
-            payload["options"] = ps;
-        }
-        _ => {
-            payload["tls"] = json!(full.tls());
-        }
-    }
-
-    let routes = load_routes_for_node(full).await?;
-    if !routes.is_empty() {
-        payload["routes"] = json!(routes);
-    }
-    Ok(payload)
-}
-
-/// Configuration requested by V2 nodes.
-pub async fn build_v2node_config(full: &FullNode) -> laravel::Result<Value> {
-    let pull = node_interval("server_pull_interval", 5).await?;
-    let push = node_interval("server_push_interval", 10).await?;
-    let min_report = settings::get_i64("server_node_report_min_traffic", 0).await?;
-    let min_online = settings::get_i64("server_device_online_min_traffic", 0).await?;
-    let ps = full.protocol_settings();
-    let inner = ps
-        .get("protocol")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("vless")
-        .to_ascii_lowercase();
-    let net = full.network();
-    let net_s = full.network_settings();
-    let created_ts = full.node.created_at.as_second();
-    let cipher = full
-        .extra
-        .as_ref()
-        .map(|e| e.cipher.clone())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_default();
-    let up_mbps = ps.get("up_mbps").and_then(val_to_i64).unwrap_or(0);
-    let down_mbps = ps.get("down_mbps").and_then(val_to_i64).unwrap_or(0);
-    let enc = full
-        .extra
-        .as_ref()
-        .map(|e| e.encryption.clone())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_default();
-    let es = full.encryption_settings();
-    let pad = ps
-        .get("padding_scheme")
-        .map(|v| {
-            if v.is_array() {
-                v.clone()
-            } else if let Some(s) = v.as_str() {
-                serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!([]))
-            } else {
-                json!([])
-            }
-        })
-        .unwrap_or_else(|| json!([]));
-
-    let mut payload = json!({
-        "protocol": inner,
-        "listen_ip": ps.get("listen_ip").and_then(Value::as_str).unwrap_or("0.0.0.0"),
-        "server_port": full.effective_server_port(),
-        "network": net,
-        "network_settings": net_s,
-        "tls": full.tls(),
-        "tls_settings": full.tls_settings(),
-        "flow": full.extra.as_ref().map(|e| e.flow.clone()).unwrap_or_default(),
-        "encryption": enc,
-        "encryption_settings": es,
-        "cipher": cipher,
-        "up_mbps": up_mbps,
-        "down_mbps": down_mbps,
-        "ignore_client_bandwidth": up_mbps == 0 && down_mbps == 0,
-        "obfs": ps.get("obfs").cloned().unwrap_or(Value::Null),
-        "obfs_password": ps.get("obfs_password").cloned().unwrap_or(Value::Null),
-        "zero_rtt_handshake": ps.get("zero_rtt_handshake").and_then(val_to_bool).unwrap_or(false),
-        "congestion_control": ps.get("congestion_control").and_then(Value::as_str).unwrap_or("cubic"),
-        "padding_scheme": pad,
-        "base_config": {
-            "push_interval": push,
-            "pull_interval": pull,
-            "node_report_min_traffic": min_report,
-            "device_online_min_traffic": min_online,
-        },
-    });
-    if !full.route_ids().is_empty() {
-        payload["routes"] = json!(load_routes_for_node(full).await?);
-    }
-    if matches!(cipher.as_str(), "2022-blake3-aes-128-gcm" | "2022-blake3-aes-256-gcm") {
-        let key_len = if cipher == "2022-blake3-aes-128-gcm" { 16 } else { 32 };
-        payload["server_key"] = json!(node_crypto::server_key(created_ts, key_len));
-    }
-    Ok(payload)
-}
-
-pub async fn eligible_users_for_node(full: &FullNode) -> laravel::Result<Vec<Value>> {
-    let now = laravel::now().timestamp().as_second();
-    // Collect groups from this node AND any child relay nodes pointing to it.
-    let mut node_groups: BTreeSet<u64> = full.group_ids().into_iter().collect();
-    let child_extras = NodeExtra::query()
-        .filter(NodeExtra::parent_id.eq(Some(full.node.id as i64)))
-        .get()
-        .await?;
-    for ch in child_extras {
-        if let Ok(arr) = serde_json::from_str::<Vec<Value>>(&ch.group_ids) {
-            node_groups.extend(arr.into_iter().filter_map(|v| val_to_u64(&v)));
-        }
-    }
-
-    let subs = Subscription::query()
-        .filter(Subscription::expires.gt(now) | Subscription::expires.eq(0_i64))
-        .order_by(Subscription::user_id.asc())
-        .get()
-        .await?;
-    let mut keys: BTreeMap<u64, String> = AccessKey::query()
-        .get()
-        .await?
-        .into_iter()
-        .map(|k| (k.user_id, k.uuid))
-        .collect();
-    let profiles: BTreeMap<u64, UserProfile> = UserProfile::query()
-        .get()
-        .await?
-        .into_iter()
-        .map(|p| (p.user_id, p))
-        .collect();
-
-    // Hoist plan groups, sellable groups, and user group grants out of the per-user loop (no N+1).
-    let plan_groups: BTreeMap<u64, Option<i64>> = PlanExtra::query()
-        .get()
-        .await?
-        .into_iter()
-        .map(|p| (p.plan_id, p.group_id))
-        .collect();
-    let sellable: BTreeSet<u64> = ServerGroup::query()
-        .filter(ServerGroup::addon_enabled.eq(true) & ServerGroup::price_per_gb.gt(0_i64))
-        .get()
-        .await?
-        .into_iter()
-        .map(|g| g.id)
-        .collect();
-    let mut grants_by_user: BTreeMap<u64, Vec<UserGroup>> = BTreeMap::new();
-    for g in UserGroup::query().get().await? {
-        if let Some(exp) = g.expired_at
-            && exp <= now
-        {
-            continue;
-        }
-        grants_by_user.entry(g.user_id).or_default().push(g);
-    }
-
-    let mut out = Vec::new();
-    for sub in subs {
-        if sub.used_bytes >= sub.quota_bytes {
-            continue;
-        }
-        let Some(uuid) = keys.remove(&sub.user_id) else {
-            continue;
-        };
-        let profile = profiles.get(&sub.user_id);
-        if profile.is_some_and(|p| p.banned) {
-            continue;
-        }
-        let allowed = if node_groups.is_empty() {
-            sub.plan_id == full.node.plan_id
-        } else {
-            let group = profile
-                .and_then(|p| p.group_id)
-                .or_else(|| plan_groups.get(&sub.plan_id).copied().flatten());
-            let mut match_found = group.is_some_and(|id| id > 0 && node_groups.contains(&(id as u64)));
-            if !match_found && let Some(grants) = grants_by_user.get(&sub.user_id) {
-                let mut cached_bal: Option<i64> = None;
-                for g in grants {
-                    if !node_groups.contains(&g.group_id) {
-                        continue;
-                    }
-                    if !sellable.contains(&g.group_id) || !g.is_paid {
-                        match_found = true;
-                        break;
-                    }
-                    let bal = match cached_bal {
-                        Some(b) => b,
-                        None => {
-                            let b = crate::services::billing::balance(sub.user_id).await.unwrap_or(0);
-                            cached_bal = Some(b);
-                            b
-                        }
-                    };
-                    if bal > 0 {
-                        match_found = true;
-                        break;
-                    }
-                }
-            }
-            match_found
-        };
-        if !allowed {
-            continue;
-        }
-        let mut entry = json!({ "id": sub.user_id, "uuid": uuid });
-        if let Some(p) = profile {
-            if p.speed_limit > 0 {
-                entry["speed_limit"] = json!(p.speed_limit);
-            }
-            if p.device_limit > 0 {
-                entry["device_limit"] = json!(p.device_limit);
-            }
-        }
-        out.push(entry);
-    }
-    Ok(out)
-}
-
-pub async fn record_node_push(
-    full: &FullNode,
-    rid: Option<&str>,
-    data: &BTreeMap<u64, [i64; 2]>,
-) -> laravel::Result<()> {
-    let now = laravel::now().timestamp().as_second();
-    let day = now - now % 86400;
-    let node_id = full.node.id;
-    let rate = full.rate();
-    let max_bytes = i64::MAX / (rate.ceil() as i64).max(1);
-    let node_groups = full.group_ids();
-    let sellable: BTreeMap<u64, ServerGroup> = ServerGroup::query()
-        .filter(ServerGroup::addon_enabled.eq(true) & ServerGroup::price_per_gb.gt(0_i64))
-        .get()
-        .await?
-        .into_iter()
-        .map(|g| (g.id, g))
-        .collect();
-
-    db::transaction(async |_| {
-        if let Some(key) = rid {
-            laravel::abort_unless(
-                (8..=64).contains(&key.len())
-                    && key
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')),
-                422,
-            )?;
-            let receipt = format!("{node_id}:{key}");
-            let digest = access::hash(&json!(data).to_string());
-            if let Some(old) = TrafficReport::first_where(TrafficReport::receipt.eq(&receipt)).await? {
-                laravel::abort_unless(digest == old.digest, 409)?;
-                return Ok(());
-            }
-            create!(TrafficReport {
-                node_id,
-                receipt: &receipt,
-                digest: &digest,
-            })
-            .await?;
-        }
-
-        let mut total_up: i64 = 0;
-        let mut total_down: i64 = 0;
-        for (&uid, &[up, down]) in data {
-            laravel::abort_if(uid == 0 || up < 0 || down < 0, 422)?;
-            let raw_bytes = up.checked_add(down).ok_or_else(|| laravel::abort(422))?;
-            laravel::abort_if(raw_bytes > max_bytes, 422)?;
-            if raw_bytes == 0 {
-                continue;
-            }
-            let Some(mut sub) = Subscription::first_where(Subscription::user_id.eq(uid)).await? else {
-                continue;
-            };
-            if !access::active(&sub) {
-                continue;
-            }
-            let (base_groups, paid_groups) = user_reachable_groups(uid, &sub).await?;
-            let allowed_plan = node_groups.is_empty() && sub.plan_id == full.node.plan_id;
-            let allowed_base = node_groups.iter().any(|g| base_groups.contains(g));
-            let chargeable_group = if allowed_plan || allowed_base {
-                None
-            } else {
-                node_groups
-                    .iter()
-                    .copied()
-                    .find(|g| paid_groups.contains(g) && sellable.contains_key(g))
-            };
-            if !allowed_plan && !allowed_base && chargeable_group.is_none() {
-                continue;
-            }
-
-            let billed_up = ((up as f64) * rate).round() as i64;
-            let billed_down = ((down as f64) * rate).round() as i64;
-            let billed_bytes = billed_up.checked_add(billed_down).ok_or_else(|| laravel::abort(422))?;
-
-            if let Some(gid) = chargeable_group {
-                let price_per_gb = sellable.get(&gid).map(|g| g.price_per_gb).unwrap_or(0);
-                if let Some(mut grant) = UserGroup::query()
-                    .filter(UserGroup::user_id.eq(uid) & UserGroup::group_id.eq(gid))
-                    .first()
-                    .await?
-                {
-                    let pool = grant.unbilled_bytes.saturating_add(billed_bytes);
-                    let cost = ((pool as i128) * (price_per_gb as i128) / (BYTES_PER_GB as i128)) as i64;
-                    let consumed = if price_per_gb > 0 && cost > 0 {
-                        ((cost as i128) * (BYTES_PER_GB as i128) / (price_per_gb as i128)) as i64
-                    } else {
-                        0
-                    };
-                    let remainder = (pool - consumed).max(0);
-                    let current_bal = crate::services::billing::balance(uid).await?;
-                    let actual_charge = cost.min(current_bal.max(0));
-                    if actual_charge > 0 {
-                        let ref_id = format!("addon:{gid}:{node_id}:{}", uuid::Uuid::new_v4().simple());
-                        create!(crate::models::Posting {
-                            user_id: uid,
-                            amount: -actual_charge,
-                            reference: &ref_id,
-                        })
-                        .await?;
-                    }
-                    update!(grant {
-                        unbilled_bytes: remainder,
-                    })
-                    .await?;
-                    if let Some(mut usage) = UserGroupUsage::query()
-                        .filter(
-                            UserGroupUsage::user_id.eq(uid)
-                                & UserGroupUsage::group_id.eq(gid)
-                                & UserGroupUsage::day.eq(day),
-                        )
-                        .first()
-                        .await?
-                    {
-                        let nb = usage.bytes.saturating_add(billed_bytes);
-                        let nc = usage.charged.saturating_add(actual_charge);
-                        update!(usage { bytes: nb, charged: nc }).await?;
-                    } else {
-                        create!(UserGroupUsage {
-                            user_id: uid,
-                            group_id: gid,
-                            day,
-                            bytes: billed_bytes,
-                            charged: actual_charge,
-                        })
-                        .await?;
-                    }
-                }
-            } else {
-                let used = sub
-                    .used_bytes
-                    .checked_add(billed_bytes)
-                    .ok_or_else(|| laravel::abort(422))?;
-                let uploaded = sub.uploaded.saturating_add(billed_up);
-                update!(sub {
-                    used_bytes: used,
-                    uploaded: uploaded,
-                })
-                .await?;
-            }
-
-            total_up = total_up.saturating_add(billed_up);
-            total_down = total_down.saturating_add(billed_down);
-
-            if let Some(mut row) = TrafficLog::query()
-                .filter(TrafficLog::node_id.eq(node_id) & TrafficLog::user_id.eq(uid) & TrafficLog::day.eq(day))
-                .first()
-                .await?
-            {
-                let u = row.uploaded.checked_add(billed_up).ok_or_else(|| laravel::abort(422))?;
-                let d = row
-                    .downloaded
-                    .checked_add(billed_down)
-                    .ok_or_else(|| laravel::abort(422))?;
-                update!(row {
-                    uploaded: u,
-                    downloaded: d,
-                })
-                .await?;
-            } else {
-                create!(TrafficLog {
-                    user_id: uid,
-                    node_id,
-                    day,
-                    uploaded: billed_up,
-                    downloaded: billed_down,
-                })
-                .await?;
-            }
-        }
-
-        if total_up > 0 || total_down > 0 {
-            if let Some(mut srv) = StatServer::query()
-                .filter(StatServer::node_id.eq(node_id) & StatServer::day.eq(day))
-                .first()
-                .await?
-            {
-                let u = srv.uploaded.saturating_add(total_up);
-                let d = srv.downloaded.saturating_add(total_down);
-                update!(srv {
-                    uploaded: u,
-                    downloaded: d,
-                })
-                .await?;
-            } else {
-                create!(StatServer {
-                    node_id,
-                    protocol: &full.node.protocol,
-                    day,
-                    uploaded: total_up,
-                    downloaded: total_down,
-                })
-                .await?;
-            }
-        }
-
-        if let Some(mut extra) = NodeExtra::first_where(NodeExtra::node_id.eq(node_id)).await? {
-            update!(extra {
-                online_count: data.len() as i32,
-                last_push_at: now,
-            })
-            .await?;
-        }
-        Ok(())
-    })
-    .await
-}
-
 fn node_load(payload: &Value, ua: Option<&str>, now: i64) -> Option<Value> {
     let cpu = payload.get("cpu").filter(|v| !v.is_null())?;
     let cpu = cpu.as_f64().or_else(|| cpu.as_str()?.parse::<f64>().ok()).unwrap_or(0.);
@@ -1544,140 +834,6 @@ pub async fn record_node_status(
         }
     }
     Ok(())
-}
-
-pub async fn record_node_alive(node_id: u64, data: &BTreeMap<u64, Vec<String>>) -> laravel::Result<()> {
-    let now = laravel::now().timestamp().as_second();
-    let day = now - now % 86400;
-    // Nodes can still report devices for accounts deleted since their last pull.
-    use crate::models::User;
-    let mut existing = BTreeSet::new();
-    let ids: Vec<_> = data
-        .keys()
-        .copied()
-        .filter(|&id| id > 0 && id <= i64::MAX as u64)
-        .collect();
-    for batch in ids.chunks(500) {
-        let users = User::query().filter(User::id.is_in(batch.to_vec())).get().await?;
-        existing.extend(users.into_iter().map(|user| user.id));
-    }
-    for (&uid, ips) in data {
-        if !existing.contains(&uid) {
-            continue;
-        }
-        let clean: Vec<String> = ips
-            .iter()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty() && s.len() <= 64)
-            .take(64)
-            .collect();
-        let count = clean.len() as i32;
-        let ips_json = serde_json::to_string(&clean).unwrap_or_else(|_| "[]".into());
-        if let Some(mut row) = NodeAliveUser::query()
-            .filter(NodeAliveUser::node_id.eq(node_id) & NodeAliveUser::user_id.eq(uid))
-            .first()
-            .await?
-        {
-            update!(row {
-                ips_json: &ips_json,
-                alive_count: count,
-                updated_at_ts: now,
-            })
-            .await?;
-        } else {
-            create!(NodeAliveUser {
-                node_id,
-                user_id: uid,
-                ips_json: &ips_json,
-                alive_count: count,
-                updated_at_ts: now,
-            })
-            .await?;
-        }
-
-        if let Some(mut stat) = StatUserDevice::query()
-            .filter(StatUserDevice::user_id.eq(uid) & StatUserDevice::day.eq(day))
-            .first()
-            .await?
-        {
-            let peak = stat.peak.max(count);
-            let samples = stat.samples + 1;
-            let total = stat.total_count + i64::from(count);
-            update!(stat {
-                peak: peak,
-                samples: samples,
-                total_count: total,
-            })
-            .await?;
-        } else {
-            create!(StatUserDevice {
-                user_id: uid,
-                day,
-                peak: count,
-                samples: 1_i32,
-                total_count: i64::from(count),
-            })
-            .await?;
-        }
-    }
-    Ok(())
-}
-
-pub async fn alive_list() -> laravel::Result<BTreeMap<String, i32>> {
-    let push_interval = node_interval("server_push_interval", 10).await?;
-    let window = push_interval.saturating_add(40).max(100);
-    let cutoff = laravel::now()
-        .timestamp()
-        .as_second()
-        .saturating_sub(window)
-        .saturating_sub(1);
-    let rows = NodeAliveUser::query()
-        .filter(NodeAliveUser::updated_at_ts.gt(cutoff))
-        .get()
-        .await?;
-    let unique_mode = settings::get_i64("device_limit_mode", 0).await? == 1;
-    let mut by_user_ips: BTreeMap<u64, BTreeSet<String>> = BTreeMap::new();
-    let mut by_user_sum: BTreeMap<u64, i32> = BTreeMap::new();
-    for r in rows {
-        let ips: Vec<String> = serde_json::from_str(&r.ips_json).unwrap_or_default();
-        if unique_mode {
-            let entry = by_user_ips.entry(r.user_id).or_default();
-            for raw_ip in ips {
-                let ip = raw_ip.split('_').next().unwrap_or(&raw_ip).trim();
-                if !ip.is_empty() {
-                    entry.insert(ip.to_owned());
-                }
-            }
-        } else {
-            *by_user_sum.entry(r.user_id).or_insert(0) += r.alive_count;
-        }
-    }
-    let mut out = BTreeMap::new();
-    if unique_mode {
-        for (uid, set) in by_user_ips {
-            out.insert(uid.to_string(), set.len() as i32);
-        }
-    } else {
-        for (uid, sum) in by_user_sum {
-            out.insert(uid.to_string(), sum);
-        }
-    }
-    Ok(out)
-}
-
-pub async fn user_alive_ips(user_id: u64) -> laravel::Result<(i32, Vec<String>)> {
-    let cutoff = laravel::now().timestamp().as_second() - 300;
-    let rows = NodeAliveUser::query()
-        .filter(NodeAliveUser::user_id.eq(user_id) & NodeAliveUser::updated_at_ts.gt(cutoff))
-        .get()
-        .await?;
-    let mut set = BTreeSet::new();
-    for r in rows {
-        let ips: Vec<String> = serde_json::from_str(&r.ips_json).unwrap_or_default();
-        set.extend(ips);
-    }
-    let list: Vec<String> = set.into_iter().collect();
-    Ok((list.len() as i32, list))
 }
 
 fn jalali_date(ts: i64) -> String {
@@ -3403,11 +2559,17 @@ pub async fn save_node(proto: &str, payload: &Value) -> laravel::Result<FullNode
     if !allow_empty_host && !has_port_range {
         laravel::abort_unless((1..=65535).contains(&port), 422)?;
     }
-    let server_port = payload
-        .get("server_port")
-        .and_then(val_to_i64)
-        .filter(|&p| (1..=65535).contains(&p))
-        .unwrap_or(i64::from(port.clamp(1, 65535))) as i32;
+    // A port of V2bX's own stays when an edit does not speak of it; otherwise it listens on the node's port.
+    let listener = match payload.get("server_port") {
+        Some(port) => val_to_i64(port),
+        None => existing_node
+            .as_ref()
+            .zip(existing_extra.as_ref())
+            .filter(|(node, extra)| extra.server_port != node.port)
+            .map(|(_, extra)| extra.server_port.into()),
+    }
+    .filter(|port| (1..=65535).contains(port));
+    let server_port = listener.unwrap_or(i64::from(port.clamp(1, 65535))) as i32;
 
     let plan_id = payload.get("plan_id").and_then(val_to_u64).unwrap_or(1);
     let enabled = payload
@@ -3481,7 +2643,7 @@ pub async fn save_node(proto: &str, payload: &Value) -> laravel::Result<FullNode
             .unwrap_or_else(|| json!({}))
     };
     if network == "xhttp" {
-        network_settings = normalize_xhttp_settings(&network_settings, false);
+        network_settings = nodes::xhttp::normalize(&network_settings);
     }
 
     let default_tls = match protocol.as_str() {
@@ -4024,6 +3186,30 @@ pub async fn save_node(proto: &str, payload: &Value) -> laravel::Result<FullNode
     };
     profiles::outbound::prepare(&protocol, &mut ps_map, &ps_before, parent_id.is_some())
         .map_err(|problem| laravel::abort_with(422, problem))?;
+    // A node V2bX could not serve is refused here, where the administrator reads why.
+    let is_gateway = profiles::outbound::has_gateway(&protocol, &ps_map);
+    if is_gateway && parent_id.is_some() {
+        return Err(laravel::abort_with(422, "درگاه باید نود مستقل و بدون والد باشد."));
+    }
+    if is_gateway || (parent_id.is_none() && profiles::outbound::is_managed(&protocol, &ps_map)) {
+        let routes: Vec<Value> = serde_json::from_str(&route_ids_str).unwrap_or_default();
+        let routes: Vec<u64> = routes.iter().filter_map(val_to_u64).collect();
+        let settings = if is_gateway {
+            nodes::gateway::check(profiles::outbound::Source {
+                kind: &protocol,
+                name,
+                host,
+                port: port.into(),
+                server_port: listener.unwrap_or(0),
+                settings: &ps_map,
+            })
+        } else {
+            nodes::managed::check(&protocol, &ps_map)
+        };
+        settings
+            .and(nodes::managed::check_routes(&routes).await?)
+            .map_err(|(_, text)| laravel::abort_with(422, text))?;
+    }
     let protocol_settings_str = serde_json::to_string(&Value::Object(ps_map)).unwrap_or_else(|_| "{}".into());
     let sort = payload
         .get("sort")

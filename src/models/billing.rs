@@ -43,6 +43,9 @@ pub struct Subscription {
     pub quota_bytes: i64,
     pub used_bytes: i64,
     pub uploaded: i64,
+    /// When a node last reported traffic of the account, 0 for never.
+    #[default]
+    pub online_at: i64,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 }
