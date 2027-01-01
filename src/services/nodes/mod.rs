@@ -1,8 +1,11 @@
 //! What the panel does for the nodes: V2bX asks with its token for a node's settings and users, and
 //! reports traffic, devices and its own health.
 
+pub mod config;
 pub mod devices;
 pub mod identity;
+pub mod managed;
+pub mod xhttp;
 
 use crate::services::settings;
 

@@ -1,6 +1,6 @@
 use crate::models::{
-    AccessKey, Node, NodeExtra, PlanExtra, ServerGroup, ServerRoute, StatServer, Subscription, TrafficLog,
-    TrafficReport, TunnelMap, UserGroup, UserGroupUsage, UserProfile,
+    AccessKey, Node, NodeExtra, PlanExtra, ServerGroup, StatServer, Subscription, TrafficLog, TrafficReport, TunnelMap,
+    UserGroup, UserGroupUsage, UserProfile,
 };
 pub use crate::services::nodes::devices::{of_user as user_alive_ips, record as record_node_alive};
 use crate::services::{access, calendar, node_crypto, nodes, profiles, settings};
@@ -135,7 +135,7 @@ fn format_host_bracket(host: &str) -> String {
     }
 }
 
-fn parse_string_list(v: &Value) -> Vec<String> {
+pub(crate) fn parse_string_list(v: &Value) -> Vec<String> {
     match v {
         Value::Array(arr) => arr
             .iter()
@@ -164,49 +164,6 @@ fn parse_string_list(v: &Value) -> Vec<String> {
         }
         _ => Vec::new(),
     }
-}
-
-fn normalize_xhttp_settings(val: &Value, for_node: bool) -> Value {
-    let Some(obj) = val.as_object() else {
-        return val.clone();
-    };
-    let mut out = Map::new();
-    for (k, v) in obj {
-        if let Value::String(s) = v {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if for_node
-                && matches!(
-                    k.as_str(),
-                    "scMaxEachPostBytes" | "scMinPostsIntervalMs" | "scMaxBufferedPosts" | "scStreamUpServerSecs"
-                )
-                && let Ok(n) = trimmed.parse::<i64>()
-            {
-                out.insert(k.clone(), json!(n));
-                continue;
-            }
-            if for_node && matches!(k.as_str(), "noGRPCHeader" | "noSSEHeader" | "keepAlivePeriod") {
-                if trimmed.eq_ignore_ascii_case("true") || trimmed == "1" {
-                    out.insert(k.clone(), json!(true));
-                    continue;
-                } else if trimmed.eq_ignore_ascii_case("false") || trimmed == "0" {
-                    out.insert(k.clone(), json!(false));
-                    continue;
-                }
-            }
-        }
-        if v.is_object() {
-            let nested = normalize_xhttp_settings(v, for_node);
-            if nested.as_object().is_some_and(|m| !m.is_empty()) {
-                out.insert(k.clone(), nested);
-            }
-            continue;
-        }
-        out.insert(k.clone(), v.clone());
-    }
-    Value::Object(out)
 }
 
 fn encryption_defaults(settings: &mut Value) {
@@ -238,21 +195,6 @@ fn encryption_defaults(settings: &mut Value) {
     {
         obj.insert("ticket".into(), json!("600s"));
     }
-}
-
-fn coerce_tls_settings_for_node(tls_s: &Value) -> Value {
-    let mut out = tls_s.clone();
-    if let Some(obj) = out.as_object_mut() {
-        for k in ["xver", "server_port"] {
-            if let Some(v) = obj.get(k)
-                && !v.is_string()
-                && !v.is_null()
-            {
-                obj.insert(k.into(), Value::String(v.to_string()));
-            }
-        }
-    }
-    out
 }
 
 #[derive(Debug, Clone)]
@@ -730,23 +672,6 @@ pub async fn available_nodes_for_user(user_id: u64, sub: &Subscription) -> larav
     Ok(result)
 }
 
-async fn load_routes_for_node(full: &FullNode) -> laravel::Result<Vec<Value>> {
-    let route_ids = full.route_ids();
-    let mut routes = Vec::new();
-    for rid in route_ids {
-        if let Some(r) = ServerRoute::find(rid).await? {
-            let match_list: Value = serde_json::from_str(&r.match_rules).unwrap_or_else(|_| json!([]));
-            routes.push(json!({
-                "id": r.id,
-                "match": match_list,
-                "action": r.action,
-                "action_value": r.action_value,
-            }));
-        }
-    }
-    Ok(routes)
-}
-
 pub async fn legacy_config(full: &FullNode, api_port: u16) -> laravel::Result<Value> {
     let port = full.effective_server_port();
     let ps = full.protocol_settings();
@@ -840,288 +765,6 @@ pub async fn legacy_config(full: &FullNode, api_port: u16) -> laravel::Result<Va
         "routing":{"rules":rules},
         "policy":{"levels":{"0":{"handshake":4,"connIdle":300,"uplinkOnly":5,"downlinkOnly":30,"statsUserUplink":true,"statsUserDownlink":true}}}
     }))
-}
-
-pub async fn build_uniproxy_config(full: &FullNode) -> laravel::Result<Value> {
-    let proto = normalize_protocol(&full.node.protocol);
-    if proto == "v2node" {
-        return build_v2node_config(full).await;
-    }
-
-    let pull = nodes::pull_interval().await?;
-    let push = nodes::push_interval().await?;
-    let min_report = settings::get_i64("server_node_report_min_traffic", 0).await?;
-    let min_online = settings::get_i64("server_device_online_min_traffic", 0).await?;
-    let server_port = full.effective_server_port();
-    let net = full.network();
-    let mut net_s = full.network_settings();
-    if net == "xhttp" && matches!(proto.as_str(), "vmess" | "vless") {
-        net_s = normalize_xhttp_settings(&net_s, true);
-    }
-    let ps = full.protocol_settings();
-    let created_ts = full.node.created_at.as_second();
-
-    let mut payload = json!({
-        "server_port": server_port,
-        "base_config": {
-            "push_interval": push,
-            "pull_interval": pull,
-            "node_report_min_traffic": min_report,
-            "device_online_min_traffic": min_online,
-        }
-    });
-
-    if matches!(
-        proto.as_str(),
-        "vmess" | "vless" | "trojan" | "tuic" | "hysteria" | "anytls"
-    ) {
-        payload["host"] = json!(full.node.host);
-    }
-    if matches!(proto.as_str(), "vmess" | "vless" | "trojan") {
-        payload["network"] = json!(net);
-        payload["networkSettings"] = net_s;
-    }
-    if matches!(proto.as_str(), "trojan" | "tuic" | "hysteria" | "anytls") {
-        let tls = full.tls_settings();
-        payload["server_name"] = ps
-            .get("server_name")
-            .or_else(|| tls.get("server_name"))
-            .cloned()
-            .unwrap_or(Value::Null);
-    }
-
-    match proto.as_str() {
-        "trojan" => {}
-        "vless" => {
-            payload["tls"] = json!(full.tls());
-            payload["tls_settings"] = coerce_tls_settings_for_node(&full.tls_settings());
-            let enc = full
-                .extra
-                .as_ref()
-                .map(|e| e.encryption.clone())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "none".into());
-            payload["encryption"] = json!(enc);
-            payload["encryption_settings"] = full.encryption_settings();
-            payload["flow"] = json!(full.extra.as_ref().map(|e| e.flow.clone()).unwrap_or_default());
-        }
-        "shadowsocks" => {
-            let cipher = full
-                .extra
-                .as_ref()
-                .map(|e| e.cipher.clone())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "aes-256-gcm".into());
-            payload["cipher"] = json!(cipher);
-            if matches!(cipher.as_str(), "2022-blake3-aes-128-gcm" | "2022-blake3-aes-256-gcm") {
-                let key_len = if cipher == "2022-blake3-aes-128-gcm" { 16 } else { 32 };
-                payload["server_key"] = json!(node_crypto::server_key(created_ts, key_len));
-            }
-            payload["obfs"] = ps.get("obfs").cloned().unwrap_or(Value::Null);
-            payload["obfs_settings"] = ps.get("obfs_settings").cloned().unwrap_or_else(|| json!({}));
-        }
-        "hysteria" => {
-            let version = ps.get("version").and_then(val_to_i64).unwrap_or(2);
-            let up_mbps = ps.get("up_mbps").and_then(val_to_i64).unwrap_or(0);
-            let down_mbps = ps.get("down_mbps").and_then(val_to_i64).unwrap_or(0);
-            let obfs = ps.get("obfs").and_then(Value::as_str).unwrap_or("").to_owned();
-            let obfs_pw = ps
-                .get("obfs_password")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| {
-                    if !obfs.is_empty() {
-                        node_crypto::server_key(created_ts, 16)
-                    } else {
-                        String::new()
-                    }
-                });
-            payload["version"] = json!(version);
-            payload["up_mbps"] = json!(up_mbps);
-            payload["down_mbps"] = json!(down_mbps);
-            if version == 1 {
-                payload["obfs"] = if obfs_pw.is_empty() {
-                    Value::Null
-                } else {
-                    json!(obfs_pw)
-                };
-            } else {
-                payload["obfs"] = if obfs.is_empty() { Value::Null } else { json!(obfs) };
-                payload["ignore_client_bandwidth"] = json!(up_mbps == 0 && down_mbps == 0);
-                payload["obfs-password"] = json!((!obfs_pw.is_empty()).then_some(obfs_pw));
-            }
-        }
-        "tuic" => {
-            payload["congestion_control"] = ps
-                .get("congestion_control")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(|s| json!(s))
-                .unwrap_or_else(|| json!("cubic"));
-            payload["zero_rtt_handshake"] = json!(ps.get("zero_rtt_handshake").and_then(val_to_bool).unwrap_or(false));
-        }
-        "anytls" => {
-            payload["tls"] = json!(full.tls());
-            payload["tls_settings"] = coerce_tls_settings_for_node(&full.tls_settings());
-            let pad = ps
-                .get("padding_scheme")
-                .map(|v| {
-                    if v.is_array() {
-                        v.clone()
-                    } else if let Some(s) = v.as_str() {
-                        serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!([]))
-                    } else {
-                        json!([])
-                    }
-                })
-                .unwrap_or_else(|| json!([]));
-            payload["padding_scheme"] = pad;
-        }
-        "mdns" => {
-            let domain = ps.get("domain").map(parse_string_list).unwrap_or_default();
-            payload["domain"] = json!(domain);
-            payload["encryption_method"] = json!(ps.get("encryption_method").and_then(val_to_i64).unwrap_or(0));
-            payload["encryption_key"] = ps
-                .get("encryption_key")
-                .and_then(Value::as_str)
-                .map(|s| json!(s))
-                .unwrap_or_else(|| json!(""));
-            payload["node_secret"] = json!(node_crypto::server_key(created_ts, 32));
-        }
-        "trusttunnel" => {
-            payload["hostname"] = json!(
-                ps.get("hostname")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(&full.node.host)
-            );
-            payload["cert_type"] = json!(
-                ps.get("cert_type")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("self-signed")
-            );
-            for k in ["acme_email", "cert_chain_path", "cert_key_path", "upstream_protocol"] {
-                payload[k] = ps[k].clone();
-            }
-            payload["has_ipv6"] = json!(ps.get("has_ipv6").and_then(val_to_bool).unwrap_or(false));
-        }
-        // The key of a Sudoku service outside is what every customer has; only a master key is ours to serve with.
-        "sudoku"
-            if !ps
-                .as_object()
-                .is_some_and(|ps| profiles::outbound::is_managed("sudoku", ps)) =>
-        {
-            return Err(laravel::abort_with(
-                501,
-                "این نود در حالت سرویس خارجی است یا هنوز ورودی سرور چندکاربره ندارد.",
-            ));
-        }
-        other if MIHOMO_PROTOCOLS.contains(&other) => {
-            payload["protocol"] = json!(other);
-            payload["tls"] = json!(full.tls());
-            if let Some(obj) = ps.as_object() {
-                for (k, v) in obj {
-                    if matches!(k.as_str(), "port_raw" | "managed") {
-                        continue;
-                    }
-                    payload[k] = v.clone();
-                }
-            }
-            payload["options"] = ps;
-        }
-        _ => {
-            payload["tls"] = json!(full.tls());
-        }
-    }
-
-    let routes = load_routes_for_node(full).await?;
-    if !routes.is_empty() {
-        payload["routes"] = json!(routes);
-    }
-    Ok(payload)
-}
-
-/// Configuration requested by V2 nodes.
-pub async fn build_v2node_config(full: &FullNode) -> laravel::Result<Value> {
-    let pull = nodes::pull_interval().await?;
-    let push = nodes::push_interval().await?;
-    let min_report = settings::get_i64("server_node_report_min_traffic", 0).await?;
-    let min_online = settings::get_i64("server_device_online_min_traffic", 0).await?;
-    let ps = full.protocol_settings();
-    let inner = ps
-        .get("protocol")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("vless")
-        .to_ascii_lowercase();
-    let net = full.network();
-    let net_s = full.network_settings();
-    let created_ts = full.node.created_at.as_second();
-    let cipher = full
-        .extra
-        .as_ref()
-        .map(|e| e.cipher.clone())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_default();
-    let up_mbps = ps.get("up_mbps").and_then(val_to_i64).unwrap_or(0);
-    let down_mbps = ps.get("down_mbps").and_then(val_to_i64).unwrap_or(0);
-    let enc = full
-        .extra
-        .as_ref()
-        .map(|e| e.encryption.clone())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_default();
-    let es = full.encryption_settings();
-    let pad = ps
-        .get("padding_scheme")
-        .map(|v| {
-            if v.is_array() {
-                v.clone()
-            } else if let Some(s) = v.as_str() {
-                serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!([]))
-            } else {
-                json!([])
-            }
-        })
-        .unwrap_or_else(|| json!([]));
-
-    let mut payload = json!({
-        "protocol": inner,
-        "listen_ip": ps.get("listen_ip").and_then(Value::as_str).unwrap_or("0.0.0.0"),
-        "server_port": full.effective_server_port(),
-        "network": net,
-        "network_settings": net_s,
-        "tls": full.tls(),
-        "tls_settings": full.tls_settings(),
-        "flow": full.extra.as_ref().map(|e| e.flow.clone()).unwrap_or_default(),
-        "encryption": enc,
-        "encryption_settings": es,
-        "cipher": cipher,
-        "up_mbps": up_mbps,
-        "down_mbps": down_mbps,
-        "ignore_client_bandwidth": up_mbps == 0 && down_mbps == 0,
-        "obfs": ps.get("obfs").cloned().unwrap_or(Value::Null),
-        "obfs_password": ps.get("obfs_password").cloned().unwrap_or(Value::Null),
-        "zero_rtt_handshake": ps.get("zero_rtt_handshake").and_then(val_to_bool).unwrap_or(false),
-        "congestion_control": ps.get("congestion_control").and_then(Value::as_str).unwrap_or("cubic"),
-        "padding_scheme": pad,
-        "base_config": {
-            "push_interval": push,
-            "pull_interval": pull,
-            "node_report_min_traffic": min_report,
-            "device_online_min_traffic": min_online,
-        },
-    });
-    if !full.route_ids().is_empty() {
-        payload["routes"] = json!(load_routes_for_node(full).await?);
-    }
-    if matches!(cipher.as_str(), "2022-blake3-aes-128-gcm" | "2022-blake3-aes-256-gcm") {
-        let key_len = if cipher == "2022-blake3-aes-128-gcm" { 16 } else { 32 };
-        payload["server_key"] = json!(node_crypto::server_key(created_ts, key_len));
-    }
-    Ok(payload)
 }
 
 pub async fn eligible_users_for_node(full: &FullNode) -> laravel::Result<Vec<Value>> {
@@ -3320,7 +2963,7 @@ pub async fn save_node(proto: &str, payload: &Value) -> laravel::Result<FullNode
             .unwrap_or_else(|| json!({}))
     };
     if network == "xhttp" {
-        network_settings = normalize_xhttp_settings(&network_settings, false);
+        network_settings = nodes::xhttp::normalize(&network_settings);
     }
 
     let default_tls = match protocol.as_str() {
@@ -3863,6 +3506,14 @@ pub async fn save_node(proto: &str, payload: &Value) -> laravel::Result<FullNode
     };
     profiles::outbound::prepare(&protocol, &mut ps_map, &ps_before, parent_id.is_some())
         .map_err(|problem| laravel::abort_with(422, problem))?;
+    // A node V2bX could not serve is refused here, where the administrator reads why.
+    if parent_id.is_none() && profiles::outbound::is_managed(&protocol, &ps_map) {
+        let routes: Vec<Value> = serde_json::from_str(&route_ids_str).unwrap_or_default();
+        let routes: Vec<u64> = routes.iter().filter_map(val_to_u64).collect();
+        nodes::managed::check(&protocol, &ps_map)
+            .and(nodes::managed::check_routes(&routes).await?)
+            .map_err(|(_, text)| laravel::abort_with(422, text))?;
+    }
     let protocol_settings_str = serde_json::to_string(&Value::Object(ps_map)).unwrap_or_else(|_| "{}".into());
     let sort = payload
         .get("sort")

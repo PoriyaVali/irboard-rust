@@ -4,7 +4,7 @@ use crate::{
     services::{
         auth_api,
         nodes::{
-            devices,
+            config, devices,
             identity::{self, Unknown},
         },
         protocols::{self, FullNode},
@@ -128,7 +128,7 @@ fn cached(data: Value, headers: &HeaderMap) -> Response {
 pub async fn v2_config(UrlQuery(asked): UrlQuery<Asked>, headers: HeaderMap, body: Bytes) -> Answer {
     let asked = asked.with(&body);
     match identity::asking("v2node", asked.number("node_id"), asked.text("token")).await? {
-        Ok(full) => Ok(cached(protocols::build_v2node_config(&full).await?, &headers)),
+        Ok(full) => Ok(cached(config::v2node(&full).await?, &headers)),
         Err(unknown) => Ok(Response::new(Json(
             json!({"status": "fail", "message": unknown.text()}),
         ))),
@@ -222,27 +222,10 @@ pub async fn legacy(uri: Uri, UrlQuery(asked): UrlQuery<Asked>, headers: HeaderM
 
 pub async fn config(UrlQuery(asked): UrlQuery<Asked>, headers: HeaderMap, body: Bytes) -> Answer {
     let full = asked.with(&body).node(&headers).await?;
-    if protocols::MIHOMO_PROTOCOLS.contains(&protocols::normalize_protocol(&full.node.protocol).as_str()) {
-        if full.extra.as_ref().and_then(|e| e.parent_id).is_some_and(|id| id > 0) {
-            return Err(NodeError::Told(
-                409,
-                json!({"code":"node_has_parent","message":"برای نود دارای والد، V2bX را به شناسهٔ نود اصلی متصل کنید."}),
-            ));
-        }
-        if !full
-            .protocol_settings()
-            .get("managed")
-            .and_then(protocols::val_to_bool)
-            .unwrap_or(false)
-        {
-            return Err(NodeError::Told(
-                501,
-                json!({"code":"node_unmanaged","message":"این نود در حالت سرویس خارجی است یا هنوز ورودی سرور چندکاربره ندارد."}),
-            ));
-        }
+    match config::of(&full).await? {
+        Ok(config) => Ok(cached(config, &headers)),
+        Err(declined) => Err(NodeError::Told(declined.status, declined.words)),
     }
-    let payload = protocols::build_uniproxy_config(&full).await?;
-    Ok(cached(payload, &headers))
 }
 
 pub async fn users(UrlQuery(asked): UrlQuery<Asked>, headers: HeaderMap, body: Bytes) -> Answer {

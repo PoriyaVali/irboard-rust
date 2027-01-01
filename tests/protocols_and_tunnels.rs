@@ -157,7 +157,10 @@ async fn twenty_five_protocols_feeds_addons_and_hedioum_tunnels(app: Application
         "token=global-node-secret-token&node_type=wireguard&node_id={}",
         wg_node.id
     );
-    app.get(format!("/api/v1/server/UniProxy/config?{q}")).await.assert_ok();
+    // V2bX does not serve WireGuard itself
+    app.get(format!("/api/v1/server/UniProxy/config?{q}"))
+        .await
+        .assert_status(501);
     let ulist = app.get(format!("/api/v1/server/UniProxy/user?{q}")).await;
     ulist.assert_ok();
     assert_eq!(ulist.json()["users"][0]["id"], user.id);

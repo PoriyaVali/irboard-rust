@@ -1,7 +1,7 @@
 //! The API V2bX talks to: who may ask, what a node is told, and what its reports leave behind.
 
 use app::{
-    models::{AuditLog, Plan, ServerGroup, StatUserDevice, Subscription, User, UserProfile},
+    models::{AuditLog, Plan, ServerGroup, ServerRoute, StatUserDevice, Subscription, User, UserProfile},
     services::{access, auth_api, calendar, nodes::devices, protocols, settings},
 };
 use laravel::{
@@ -292,5 +292,167 @@ async fn a_node_that_is_gone_is_told_so_in_the_words_v2bx_stops_at(app: Applicat
     }
     // These are answers and no failures of the panel: everybody could fill the log with them.
     assert_eq!(AuditLog::query().count().await?, 0);
+    Ok(())
+}
+
+async fn configuration(app: &Application, kind: &str, id: u64) -> (u16, Value) {
+    let answer = app.get(path("config", kind, id)).await;
+    (answer.status().as_u16(), answer.json())
+}
+
+/// The part of a configuration that is about the node and not the same for all.
+async fn of_node(app: &Application, kind: &str, settings: Value) -> laravel::Result<Value> {
+    let id = node(kind, &[], settings).await?;
+    let (status, mut config) = configuration(app, kind, id).await;
+    assert_eq!(status, 200, "{config}");
+    let shared = config.as_object_mut().unwrap().remove("base_config");
+    assert_eq!(
+        shared,
+        Some(json!({
+            "push_interval": 60, "pull_interval": 60, "node_report_min_traffic": 0, "device_online_min_traffic": 0,
+        }))
+    );
+    Ok(config)
+}
+
+#[laravel::test]
+async fn a_node_gets_the_configuration_php_sends(app: Application) -> laravel::Result<()> {
+    settings::set("server_token", TOKEN).await?;
+    let host = "node.example.org";
+    // What is not set is null. An empty mKCP seed would be a seed, and an encryption "none" an unknown one.
+    let kcp = json!({"network": "kcp", "networkSettings": {"header": {"type": "none"}, "seed": ""}, "server_port": 2443,
+        "encryption": "none"});
+    assert_eq!(
+        of_node(&app, "vless", kcp).await?,
+        json!({"server_port": 2443, "network": "kcp", "networkSettings": {"header": {"type": "none"}, "seed": null},
+            "tls": 0, "flow": null, "tls_settings": null, "encryption": null, "encryption_settings": null, "host": host})
+    );
+    let xhttp = json!({"network": "xhttp", "networkSettings": {"path": "/x", "host": "", "mode": "auto",
+        "noGRPCHeader": "true", "headers": []}});
+    assert_eq!(
+        of_node(&app, "vmess", xhttp).await?,
+        json!({"server_port": 443, "network": "xhttp", "tls": 0, "host": host,
+            "networkSettings": {"path": "/x", "host": null, "mode": "auto", "noGRPCHeader": true}})
+    );
+    let anytls = json!({"server_name": "tls.example.org", "insecure": 0, "padding_scheme": ""});
+    assert_eq!(
+        of_node(&app, "anytls", anytls).await?,
+        json!({"server_port": 443, "server_name": "tls.example.org", "padding_scheme": null, "tls": 1,
+            "tls_settings": null, "host": host})
+    );
+    let reality = json!({"tls": 2, "tls_settings": {"server_name": "cover.example.org", "public_key": "p",
+        "private_key": "k", "short_id": "ab", "server_port": 443}});
+    assert_eq!(
+        of_node(&app, "anytls", reality).await?,
+        json!({"server_port": 443, "server_name": null, "padding_scheme": null, "tls": 2, "host": host,
+            "tls_settings": {"server_name": "cover.example.org", "public_key": "p", "private_key": "k",
+                "short_id": "ab", "server_port": "443"}})
+    );
+    assert_eq!(
+        of_node(&app, "shadowsocks", json!({"cipher": "aes-128-gcm", "obfs": ""})).await?,
+        json!({"server_port": 443, "cipher": "aes-128-gcm", "obfs": null, "obfs_settings": null})
+    );
+
+    // TrustTunnel's endpoint is told every name its customers give, also through the nodes that lead to it.
+    let endpoint = node("trusttunnel", &[], json!({"custom_sni": "front.example.org"})).await?;
+    node(
+        "trusttunnel",
+        &[],
+        json!({"host": "relay.example.org", "parent_id": endpoint}),
+    )
+    .await?;
+    node(
+        "trusttunnel",
+        &[],
+        json!({"host": "other.example.org", "custom_sni": "NODE.example.org",
+        "parent_id": endpoint}),
+    )
+    .await?;
+    let (_, config) = configuration(&app, "trusttunnel", endpoint).await;
+    assert_eq!(config["allowed_sni"], json!(["front.example.org", "relay.example.org"]));
+    assert_eq!(
+        (&config["upstream_protocol"], &config["acme_email"]),
+        (&json!(""), &Value::Null)
+    );
+
+    // Mihomo's kinds: only what the listener needs, and V2bX puts each customer's UUID in the templates.
+    let http = json!({"managed": 1, "tls": 1, "certificate": "the customers'", "dialer_proxy": "", "password": ""});
+    assert_eq!(
+        of_node(&app, "http", http).await?,
+        json!({"server_port": 443, "host": host, "username": "{{uuid}}", "password": "{{uuid}}", "tls": true,
+            "server_name": host})
+    );
+    let mieru = json!({"managed": true, "transport": "UDP", "username": "u{{user_id}}", "traffic_pattern": ""});
+    assert_eq!(
+        of_node(&app, "mieru", mieru).await?,
+        json!({"server_port": 443, "host": host, "username": "u{{user_id}}", "password": "{{uuid}}",
+            "transport": "UDP"})
+    );
+    let snell = json!({"managed": true, "version": "4", "psk": "",
+        "obfs_opts": {"mode": "shadow-tls", "host": "cover.example.org", "version": "3"}});
+    assert_eq!(
+        of_node(&app, "snell", snell).await?,
+        json!({"server_port": 443, "host": host, "username": "{{uuid}}", "password": "{{uuid}}", "version": 4,
+            "obfs_opts": {"mode": "shadow-tls", "host": "cover.example.org", "version": 3}})
+    );
+    let key = "1a1786c2533e7d5b5b1015d717ea8ce09165858dec91327c66bb958dcbd0050a";
+    let sudoku = json!({"managed": true, "key": key, "padding_min": "2", "http_mask": false,
+        "httpmask": {"disable": false, "mode": "stream"}, "http_mask_host": "front.example.org"});
+    assert_eq!(
+        of_node(&app, "sudoku", sudoku).await?,
+        json!({"server_port": 443, "host": host, "username": "{{uuid}}", "password": "{{uuid}}", "key": key,
+            "padding_min": 2, "http_mask": true, "http_mask_mode": "stream"})
+    );
+
+    // A node in front of another one has no listener, and a service outside is not V2bX's.
+    let root = node("socks5", &[], json!({"managed": true})).await?;
+    let relay = node("socks5", &[], json!({"managed": true, "parent_id": root})).await?;
+    let outside = node("socks5", &[], json!({"username": "u", "password": "p"})).await?;
+    for (id, status, code) in [(relay, 409, "node_has_parent"), (outside, 501, "node_unmanaged")] {
+        let (got, words) = configuration(&app, "socks5", id).await;
+        assert_eq!((got, &words["code"]), (status, &json!(code)));
+    }
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_node_v2bx_could_not_serve_is_refused_when_it_is_saved(_app: Application) -> laravel::Result<()> {
+    let dns = create!(ServerRoute {
+        remarks: "Own DNS",
+        match_rules: "[]",
+        action: "dns",
+        action_value: Some("192.0.2.53"),
+    })
+    .await?;
+    for (kind, settings, reason) in [
+        (
+            "http",
+            json!({"username": "everybody", "password": ""}),
+            "باید برای هر کاربر یکتا باشند",
+        ),
+        (
+            "http",
+            json!({"username": "{{user_id}}", "password": "{{user_id}}"}),
+            "قابل حدس است",
+        ),
+        (
+            "mieru",
+            json!({"transport": "TCP", "password": "{{name}}"}),
+            "قالب مشخصات معتبر نیست",
+        ),
+        (
+            "mieru",
+            json!({"transport": "TCP", "port_range": "2000-3000"}),
+            "از یک پورت سرویس",
+        ),
+        ("snell", json!({"version": 4}), "ShadowTLS نسخهٔ ۳"),
+        ("sudoku", json!({"key": "short"}), "۶۴ رقم hex"),
+        ("http", json!({"route_id": [dns.id]}), "Own DNS"),
+    ] {
+        let mut settings = settings;
+        settings["managed"] = json!(true);
+        let refused = node(kind, &[], settings).await.expect_err(reason);
+        assert!(refused.to_string().contains(reason), "{kind}: {refused}");
+    }
     Ok(())
 }
