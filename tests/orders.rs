@@ -415,11 +415,14 @@ async fn whoever_has_used_everything_and_buys_again_gets_fresh_traffic(_app: App
         let user = customer(Some((&plan, end, 100))).await?;
         let (order, extra) = place(&user, &plan, "month_price").await?;
         assert_eq!((order.amount, extra.order_type), (100_000, 2));
+        let opened = now();
         commerce::open_order(order.id, Some("bank"), false).await?;
         let sub = sub_of(&user).await?;
         assert_eq!((sub.used_bytes, sub.quota_bytes), (0, 100 * BYTES_PER_GB));
-        let from = if carry_over { end } else { now() };
-        assert_eq!(sub.expires, commerce::add_persian_months(from, 1)?, "{carry_over}");
+        // Without the days that were left, the month begins when the order was opened.
+        let begun = if carry_over { end..=end } else { opened..=now() };
+        let ends = commerce::add_persian_months(*begun.start(), 1)?..=commerce::add_persian_months(*begun.end(), 1)?;
+        assert!(ends.contains(&sub.expires), "{carry_over}: {} in {ends:?}", sub.expires);
     }
     Ok(())
 }

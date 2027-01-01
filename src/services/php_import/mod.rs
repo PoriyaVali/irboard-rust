@@ -184,8 +184,12 @@ async fn bring(dump: &Dump, replace: bool) -> laravel::Result<Report> {
     Ok(report)
 }
 
+/// The count by which running panels notice that somebody's access has changed. It only ever grows.
+const CHANGES: &str = "access_changes";
+
 /// Tables a panel writes to before anybody uses it, besides the settings, which the file brings as well.
-const OWN: [&str; 16] = [
+const OWN: [&str; 17] = [
+    CHANGES,
     "api_sessions",
     "audit_logs",
     "cache",
@@ -251,10 +255,10 @@ async fn make_room(replace: bool, report: &mut Report) -> laravel::Result<()> {
     }
     if replace {
         db::query!("PRAGMA defer_foreign_keys = ON").statement().await?;
-        for (table,) in &tables {
+        for (table,) in tables.iter().filter(|(table,)| table != CHANGES) {
             db::table(table.as_str()).delete().await?;
         }
-        db::query!("DELETE FROM sqlite_sequence WHERE name <> 'migrations'")
+        db::query!("DELETE FROM sqlite_sequence WHERE name NOT IN ('migrations', {CHANGES})")
             .delete()
             .await?;
     } else {
