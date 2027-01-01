@@ -323,7 +323,7 @@ pub async fn account_show(user: Authenticated<User>) -> laravel::Result<Page> {
         .iter()
         .map(|article| reader.article(article))
         .collect();
-    let telegram_username = settings::get_or("telegram_bot_username", "").await?;
+    let telegram_username = platform::telegram_bot_username().await?;
     Ok(inertia::render(
         "Account",
         props! {

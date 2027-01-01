@@ -24,6 +24,7 @@ pub mod mail_templates;
 pub mod media_meta;
 pub mod music;
 pub mod node_crypto;
+pub mod node_list;
 pub mod node_numbers;
 pub mod nodes;
 pub mod old_passwords;

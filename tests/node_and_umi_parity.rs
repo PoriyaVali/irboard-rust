@@ -1,6 +1,6 @@
 use app::{
     models::{
-        AccessKey, Administrator, CardPayment, KnowledgeArticle, Node, ServerGroup, Subscription, Ticket,
+        AccessKey, Administrator, CardPayment, KnowledgeArticle, Node, Payment, ServerGroup, Subscription, Ticket,
         TicketMessage, User,
     },
     services::{auth_api, settings},
@@ -594,13 +594,32 @@ async fn all_node_protocols_uniproxy_v2node_subs_and_security(app: Application) 
 async fn umi_admin_and_user_wire_compatibility_endpoints(app: Application) -> laravel::Result<()> {
     let (admin, admin_jwt, _ak) = make_user("WireAdmin", "wire-admin@example.com", true).await?;
     let (user, user_jwt, _uk) = make_user("WireUser", "wire-user@example.com", false).await?;
-    settings::set("stripe_pk_live", "pk_live_parity_test").await?;
+    // The public key of the Stripe payment the app names, and of no other payment.
+    let stripe = create!(Payment {
+        uuid: "stripe-of-the-test",
+        payment: "StripeCredit",
+        name: "Stripe",
+        icon: None::<String>,
+        config_json: json!({ "stripe_pk_live": "pk_live_parity_test", "stripe_sk_live": "secret" }).to_string(),
+        notify_domain: None::<String>,
+        handling_fee_fixed: None::<i64>,
+        handling_fee_percent: None::<String>,
+        enable: true,
+        sort: 1_i32,
+    })
+    .await?;
 
     // Monitor stats & Stripe PK POST
     app.get("/monitor/api/stats").await.assert_ok();
+    app.post("/api/v1/user/comm/getStripePublicKey")
+        .header("Authorization", &user_jwt)
+        .json(json!({ "id": stripe.id + 1 }))
+        .await
+        .assert_not_found();
     let pk_post = app
         .post("/api/v1/user/comm/getStripePublicKey")
         .header("Authorization", &user_jwt)
+        .json(json!({ "id": stripe.id }))
         .await;
     pk_post.assert_ok();
     assert_eq!(pk_post.json()["data"].as_str(), Some("pk_live_parity_test"));
@@ -649,10 +668,17 @@ async fn umi_admin_and_user_wire_compatibility_endpoints(app: Application) -> la
         .post("/api/v1/admin/coupon/generate")
         .header("Authorization", &admin_jwt)
         .header("Content-Type", "application/x-www-form-urlencoded")
-        .body("name=FormCoupon&type=2&value=35")
+        .body("name=FormCoupon&type=2&value=35&started_at=1700000000&ended_at=1900000000")
         .await;
     coupon.assert_ok();
-    assert_eq!(coupon.json()["data"]["value"].as_i64(), Some(35));
+    assert_eq!(coupon.json()["data"], true);
+    let coupons = app
+        .get("/api/v1/admin/coupon/fetch?current=1&pageSize=10")
+        .header("Authorization", &admin_jwt)
+        .await;
+    coupons.assert_ok();
+    let coupon = &coupons.json()["data"][0];
+    assert_eq!((&coupon["name"], &coupon["value"]), (&json!("FormCoupon"), &json!(35)));
 
     // Server route fetch returns match array
     let route_save = app

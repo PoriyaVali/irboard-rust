@@ -13,7 +13,7 @@ use crate::services::{
 };
 use base64::prelude::{BASE64_STANDARD, BASE64_URL_SAFE_NO_PAD, Engine as _};
 use laravel::{
-    db, hash,
+    cache, db, hash,
     http::client,
     model::{create, update},
     storage,
@@ -370,6 +370,37 @@ pub async fn decline_chat_join_request(chat_id: i64, user_id: i64) -> laravel::R
     Ok(resp.ok().and_then(|r| telegram_resp_ok(&r)).is_some())
 }
 
+/// The bot's name. It belongs to the token, so it is asked for again when another one was saved.
+pub async fn telegram_bot_username() -> laravel::Result<String> {
+    let token = settings::get_or("telegram_bot_token", "").await?;
+    let token = token.trim();
+    let known = settings::get_or("telegram_bot_username", "").await?;
+    let is_of_token = settings::get_or("telegram_bot_username_of", "").await? == access::hash(token);
+    // A bot that cannot be reached is not asked for its name with every page.
+    if token.is_empty()
+        || (is_of_token && !known.is_empty())
+        || !cache::add("telegram_bot_username_asked", &true, 1.minutes()).await?
+    {
+        return Ok(known);
+    }
+    Ok(learn_bot_username(token).await?.unwrap_or(known))
+}
+
+async fn learn_bot_username(token: &str) -> laravel::Result<Option<String>> {
+    let url = format!("https://api.telegram.org/bot{token}/getMe");
+    let answer = client::get(&url).accept_json().await.ok();
+    let Some(username) = answer
+        .and_then(|answer| telegram_resp_ok(&answer))
+        .and_then(|answer| Some(answer.pointer("/result/username")?.as_str()?.trim().to_owned()))
+        .filter(|username| !username.is_empty())
+    else {
+        return Ok(None);
+    };
+    settings::set("telegram_bot_username", &username).await?;
+    settings::set("telegram_bot_username_of", &access::hash(token)).await?;
+    Ok(Some(username))
+}
+
 /// Call `getMe`, `setMyCommands`, and `setWebhook` on Telegram Bot API and persist bot username.
 pub async fn setup_telegram_webhook(token: &str) -> laravel::Result<Value> {
     let clean_token = token.trim();
@@ -378,19 +409,7 @@ pub async fn setup_telegram_webhook(token: &str) -> laravel::Result<Value> {
     }
     settings::set("telegram_bot_token", clean_token).await?;
 
-    let mut username = String::new();
-    let get_me_url = format!("https://api.telegram.org/bot{clean_token}/getMe");
-    if let Ok(resp) = client::get(&get_me_url).accept_json().await
-        && let Some(body) = telegram_resp_ok(&resp)
-        && let Some(uname) = body
-            .pointer("/result/username")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    {
-        username = uname.to_owned();
-        settings::set("telegram_bot_username", &username).await?;
-    }
+    let username = learn_bot_username(clean_token).await?.unwrap_or_default();
 
     let commands_url = format!("https://api.telegram.org/bot{clean_token}/setMyCommands");
     let commands = json!({
@@ -890,7 +909,7 @@ async fn telegram_invite_menu(from_id: i64) -> laravel::Result<(String, Option<V
         .get()
         .await?
         .len();
-    let bot_user = settings::get_or("telegram_bot_username", "").await?;
+    let bot_user = telegram_bot_username().await?;
     let mut lines = vec![
         "👥 دعوت دوستان".to_owned(),
         format!("تعداد زیرمجموعه‌ها: {invited}"),

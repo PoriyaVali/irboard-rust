@@ -191,8 +191,7 @@ pub async fn get_subscribe(headers: HeaderMap, UrlQuery(query): UrlQuery<Query>)
         None => settings::get_i64("reset_traffic_method", 0).await? as i32,
     };
     let now = laravel::now().timestamp().as_second();
-    let of_subscription =
-        |field: fn(&Subscription) -> i64| subscription.as_ref().map_or(0, |subscription| field(subscription));
+    let of_subscription = |field: fn(&Subscription) -> i64| subscription.as_ref().map_or(0, field);
     let mut data = json!({
         "plan_id": subscription.as_ref().map(|subscription| subscription.plan_id),
         "token": key.token,
@@ -463,7 +462,8 @@ pub async fn device_log(headers: HeaderMap, UrlQuery(query): UrlQuery<Query>) ->
 /// Whose subscription a token is, for an app that only has the address of the subscription.
 pub async fn email_by_token(axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
     let token = input::text(&body, "token");
-    if token.len() != 32 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    // An account of a PHP panel keeps its token of 32 digits; this panel's are twice as long.
+    if !matches!(token.len(), 32 | 64) || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(laravel::abort_with(400, "توکن معتبر نیست."));
     }
     let user = match AccessKey::first_where(AccessKey::token.eq(token.to_ascii_lowercase())).await? {

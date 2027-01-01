@@ -1,5 +1,5 @@
 use app::{
-    models::{Administrator, KnowledgeArticle, Node, Plan, Subscription, TunnelMap, User, UserProfile},
+    models::{Administrator, KnowledgeArticle, Node, Payment, Plan, Subscription, TunnelMap, User, UserProfile},
     services::{auth_api, mail_templates, nodes::devices, platform, protocols, renewals, settings, smtp},
 };
 use axum::http::HeaderMap;
@@ -231,9 +231,21 @@ async fn new_umi_backend_endpoints_work(app: Application) -> laravel::Result<()>
     assert!(tmap.contains_key("irboard"));
 
     // 3. user/comm/getStripePublicKey & user/tutorial/fetch
-    settings::set("stripe_pk_live", "pk_test_umi_123").await?;
+    let stripe = create!(Payment {
+        uuid: "stripe-of-the-test",
+        payment: "StripeCredit",
+        name: "Stripe",
+        icon: None::<String>,
+        config_json: r#"{"stripe_pk_live":"pk_test_umi_123"}"#,
+        notify_domain: None::<String>,
+        handling_fee_fixed: None::<i64>,
+        handling_fee_percent: None::<String>,
+        enable: true,
+        sort: 1_i32,
+    })
+    .await?;
     let pk = app
-        .get("/api/v1/user/comm/getStripePublicKey")
+        .get(format!("/api/v1/user/comm/getStripePublicKey?id={}", stripe.id))
         .header("Authorization", &user_jwt)
         .await;
     pk.assert_ok();

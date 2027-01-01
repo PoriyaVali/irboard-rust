@@ -1,7 +1,7 @@
-use crate::models::{Order, OrderExtra, Payment, Subscription};
+use crate::models::{Order, OrderExtra, Payment};
 use crate::services::payments::{self, Checkout, cards, receipts};
 use crate::services::{
-    access, auth_api, billing, commerce, content, custom_plans, loyalty, order_view, platform, protocols, settings,
+    auth_api, billing, commerce, content, custom_plans, loyalty, node_list, order_view, platform, protocols, settings,
 };
 use axum::{
     extract::Query as UrlQuery,
@@ -389,33 +389,35 @@ pub async fn appstore_list(
     Ok(Json(json!({ "data": content::appstore_catalog_json(false).await? })))
 }
 
+/// The nodes an account reaches. An app that still has the list, by its `ETag`, is told so.
 pub async fn server_fetch(
     headers: HeaderMap,
     UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
-) -> laravel::Result<Json<Value>> {
+) -> laravel::Result<Response> {
     let auth = auth_api::authenticate(&headers, q_auth(&q)).await?;
-    let Some(sub) = Subscription::first_where(Subscription::user_id.eq(auth.user.id)).await? else {
-        return Ok(Json(json!({ "data": [] })));
+    let key = auth_api::ensure_access_key(auth.user.id).await?;
+    let list = node_list::of(&key, &auth.profile).await?;
+    let has_it = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|tags| tags.to_str().ok())
+        .is_some_and(|tags| tags.contains(&list.tag));
+    let answer = if has_it {
+        Response::new("").with_status(304)
+    } else {
+        Response::new(json!({ "data": list.nodes }).to_string()).with_header("Content-Type", "application/json")
     };
-    if !access::active(&sub) {
-        return Ok(Json(json!({ "data": [] })));
-    }
-    let nodes = protocols::available_nodes_for_user(auth.user.id, &sub).await?;
-    let data: Vec<Value> = nodes.iter().map(protocols::FullNode::to_user_json).collect();
-    Ok(Json(json!({ "data": data })))
+    Ok(answer.with_header("ETag", format!("\"{}\"", list.tag)))
 }
 
 pub async fn telegram_bot_info(
     headers: HeaderMap,
     UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
 ) -> laravel::Result<Json<Value>> {
-    let _auth = auth_api::authenticate(&headers, q_auth(&q)).await?;
-    let username = settings::get_or("telegram_bot_username", "").await?;
-    let enabled = settings::get_bool("telegram_bot_enable", false).await?;
+    auth_api::authenticate(&headers, q_auth(&q)).await?;
     Ok(Json(json!({
         "data": {
-            "username": username,
-            "enabled": enabled,
+            "username": platform::telegram_bot_username().await?,
+            "enabled": settings::get_bool("telegram_bot_enable", false).await?,
         }
     })))
 }
@@ -423,7 +425,7 @@ pub async fn telegram_bot_info(
 pub async fn telegram_link(headers: HeaderMap) -> laravel::Result<Json<Value>> {
     let auth = auth_api::authenticate(&headers, None).await?;
     let code = platform::issue_telegram_link_code(auth.user.id).await?;
-    let username = settings::get_or("telegram_bot_username", "").await?;
+    let username = platform::telegram_bot_username().await?;
     let link = if username.is_empty() {
         None
     } else {
@@ -451,12 +453,11 @@ pub async fn comm_stripe_pk_post(
 }
 
 async fn resolve_stripe_pk(id: Option<u64>) -> laravel::Result<String> {
-    if let Some(pid) = id
-        && let Some(pay) = Payment::find(pid).await?
-        && let Ok(cfg) = serde_json::from_str::<Value>(&pay.config_json)
-        && let Some(s) = cfg.get("stripe_pk_live").and_then(Value::as_str)
-    {
-        return Ok(s.to_owned());
-    }
-    settings::get_or("stripe_pk_live", "").await
+    Payment::query()
+        .filter(Payment::id.eq(id.unwrap_or(0)) & Payment::payment.eq("StripeCredit"))
+        .first()
+        .await?
+        .and_then(|payment| serde_json::from_str::<Value>(&payment.config_json).ok())
+        .and_then(|config| Some(config.get("stripe_pk_live")?.as_str()?.to_owned()))
+        .ok_or_else(|| laravel::abort_with(404, "درگاه پرداخت یافت نشد."))
 }
