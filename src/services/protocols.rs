@@ -1,12 +1,13 @@
 use crate::models::{
-    AccessKey, Node, NodeExtra, PlanExtra, ServerGroup, StatServer, Subscription, TrafficLog, TrafficReport, TunnelMap,
-    UserGroup, UserGroupUsage, UserProfile,
+    AccessKey, Node, NodeExtra, PlanExtra, ServerGroup, Subscription, TunnelMap, UserGroup, UserProfile,
 };
-pub use crate::services::nodes::devices::{of_user as user_alive_ips, record as record_node_alive};
-use crate::services::{access, calendar, node_crypto, nodes, profiles, settings};
+pub use crate::services::nodes::{
+    devices::{of_user as user_alive_ips, record as record_node_alive},
+    traffic::record as record_node_push,
+};
+use crate::services::{access, node_crypto, nodes, profiles, settings};
 use base64::prelude::{BASE64_STANDARD, BASE64_URL_SAFE_NO_PAD, Engine as _};
 use laravel::{
-    db,
     model::{create, update},
     prelude::*,
 };
@@ -769,18 +770,7 @@ pub async fn legacy_config(full: &FullNode, api_port: u16) -> laravel::Result<Va
 
 pub async fn eligible_users_for_node(full: &FullNode) -> laravel::Result<Vec<Value>> {
     let now = laravel::now().timestamp().as_second();
-    // Collect groups from this node AND any child relay nodes pointing to it.
-    let mut node_groups: BTreeSet<u64> = full.group_ids().into_iter().collect();
-    let child_extras = NodeExtra::query()
-        .filter(NodeExtra::parent_id.eq(Some(full.node.id as i64)))
-        .get()
-        .await?;
-    for ch in child_extras {
-        if let Ok(arr) = serde_json::from_str::<Vec<Value>>(&ch.group_ids) {
-            node_groups.extend(arr.into_iter().filter_map(|v| val_to_u64(&v)));
-        }
-    }
-
+    let node_groups = nodes::users::served_groups(full).await?;
     let subs = Subscription::query()
         .filter(Subscription::expires.gt(now) | Subscription::expires.eq(0_i64))
         .order_by(Subscription::user_id.asc())
@@ -883,223 +873,6 @@ pub async fn eligible_users_for_node(full: &FullNode) -> laravel::Result<Vec<Val
         out.push(entry);
     }
     Ok(out)
-}
-
-pub async fn record_node_push(
-    full: &FullNode,
-    rid: Option<&str>,
-    data: &BTreeMap<u64, [i64; 2]>,
-) -> laravel::Result<()> {
-    let now = laravel::now().timestamp().as_second();
-    let day = calendar::day_start(now);
-    let node_id = full.node.id;
-    let rate = full.rate();
-    let max_bytes = i64::MAX / (rate.ceil() as i64).max(1);
-    let node_groups = full.group_ids();
-    let sellable: BTreeMap<u64, ServerGroup> = ServerGroup::query()
-        .filter(ServerGroup::addon_enabled.eq(true) & ServerGroup::price_per_gb.gt(0_i64))
-        .get()
-        .await?
-        .into_iter()
-        .map(|g| (g.id, g))
-        .collect();
-
-    db::transaction(async |_| {
-        if let Some(key) = rid {
-            laravel::abort_unless(
-                (8..=64).contains(&key.len())
-                    && key
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')),
-                422,
-            )?;
-            let receipt = format!("{node_id}:{key}");
-            let digest = access::hash(&json!(data).to_string());
-            if let Some(old) = TrafficReport::first_where(TrafficReport::receipt.eq(&receipt)).await? {
-                laravel::abort_unless(digest == old.digest, 409)?;
-                return Ok(());
-            }
-            create!(TrafficReport {
-                node_id,
-                receipt: &receipt,
-                digest: &digest,
-            })
-            .await?;
-        }
-
-        // Whoever had traffic is online, whether it counts against a plan or not.
-        let reported = json!(data.keys().collect::<Vec<_>>()).to_string();
-        db::query!(
-            "UPDATE subscriptions SET online_at = {now} WHERE user_id IN (SELECT value FROM json_each({reported}))"
-        )
-        .update()
-        .await?;
-
-        let mut total_up: i64 = 0;
-        let mut total_down: i64 = 0;
-        for (&uid, &[up, down]) in data {
-            laravel::abort_if(uid == 0 || up < 0 || down < 0, 422)?;
-            let raw_bytes = up.checked_add(down).ok_or_else(|| laravel::abort(422))?;
-            laravel::abort_if(raw_bytes > max_bytes, 422)?;
-            if raw_bytes == 0 {
-                continue;
-            }
-            let Some(mut sub) = Subscription::first_where(Subscription::user_id.eq(uid)).await? else {
-                continue;
-            };
-            if !access::active(&sub) {
-                continue;
-            }
-            let (base_groups, paid_groups) = user_reachable_groups(uid, &sub).await?;
-            let allowed_plan = node_groups.is_empty() && sub.plan_id == full.node.plan_id;
-            let allowed_base = node_groups.iter().any(|g| base_groups.contains(g));
-            let chargeable_group = if allowed_plan || allowed_base {
-                None
-            } else {
-                node_groups
-                    .iter()
-                    .copied()
-                    .find(|g| paid_groups.contains(g) && sellable.contains_key(g))
-            };
-            if !allowed_plan && !allowed_base && chargeable_group.is_none() {
-                continue;
-            }
-
-            let billed_up = ((up as f64) * rate).round() as i64;
-            let billed_down = ((down as f64) * rate).round() as i64;
-            let billed_bytes = billed_up.checked_add(billed_down).ok_or_else(|| laravel::abort(422))?;
-
-            if let Some(gid) = chargeable_group {
-                let price_per_gb = sellable.get(&gid).map(|g| g.price_per_gb).unwrap_or(0);
-                if let Some(mut grant) = UserGroup::query()
-                    .filter(UserGroup::user_id.eq(uid) & UserGroup::group_id.eq(gid))
-                    .first()
-                    .await?
-                {
-                    let pool = grant.unbilled_bytes.saturating_add(billed_bytes);
-                    let cost = ((pool as i128) * (price_per_gb as i128) / (BYTES_PER_GB as i128)) as i64;
-                    let consumed = if price_per_gb > 0 && cost > 0 {
-                        ((cost as i128) * (BYTES_PER_GB as i128) / (price_per_gb as i128)) as i64
-                    } else {
-                        0
-                    };
-                    let remainder = (pool - consumed).max(0);
-                    let current_bal = crate::services::billing::balance(uid).await?;
-                    let actual_charge = cost.min(current_bal.max(0));
-                    if actual_charge > 0 {
-                        let ref_id = format!("addon:{gid}:{node_id}:{}", uuid::Uuid::new_v4().simple());
-                        create!(crate::models::Posting {
-                            user_id: uid,
-                            amount: -actual_charge,
-                            reference: &ref_id,
-                        })
-                        .await?;
-                    }
-                    update!(grant {
-                        unbilled_bytes: remainder,
-                    })
-                    .await?;
-                    if let Some(mut usage) = UserGroupUsage::query()
-                        .filter(
-                            UserGroupUsage::user_id.eq(uid)
-                                & UserGroupUsage::group_id.eq(gid)
-                                & UserGroupUsage::day.eq(day),
-                        )
-                        .first()
-                        .await?
-                    {
-                        let nb = usage.bytes.saturating_add(billed_bytes);
-                        let nc = usage.charged.saturating_add(actual_charge);
-                        update!(usage { bytes: nb, charged: nc }).await?;
-                    } else {
-                        create!(UserGroupUsage {
-                            user_id: uid,
-                            group_id: gid,
-                            day,
-                            bytes: billed_bytes,
-                            charged: actual_charge,
-                        })
-                        .await?;
-                    }
-                }
-            } else {
-                let used = sub
-                    .used_bytes
-                    .checked_add(billed_bytes)
-                    .ok_or_else(|| laravel::abort(422))?;
-                let uploaded = sub.uploaded.saturating_add(billed_up);
-                update!(sub {
-                    used_bytes: used,
-                    uploaded: uploaded,
-                })
-                .await?;
-            }
-
-            total_up = total_up.saturating_add(billed_up);
-            total_down = total_down.saturating_add(billed_down);
-
-            if let Some(mut row) = TrafficLog::query()
-                .filter(TrafficLog::node_id.eq(node_id) & TrafficLog::user_id.eq(uid) & TrafficLog::day.eq(day))
-                .first()
-                .await?
-            {
-                let u = row.uploaded.checked_add(billed_up).ok_or_else(|| laravel::abort(422))?;
-                let d = row
-                    .downloaded
-                    .checked_add(billed_down)
-                    .ok_or_else(|| laravel::abort(422))?;
-                update!(row {
-                    uploaded: u,
-                    downloaded: d,
-                })
-                .await?;
-            } else {
-                create!(TrafficLog {
-                    user_id: uid,
-                    node_id,
-                    day,
-                    uploaded: billed_up,
-                    downloaded: billed_down,
-                })
-                .await?;
-            }
-        }
-
-        if total_up > 0 || total_down > 0 {
-            if let Some(mut srv) = StatServer::query()
-                .filter(StatServer::node_id.eq(node_id) & StatServer::day.eq(day))
-                .first()
-                .await?
-            {
-                let u = srv.uploaded.saturating_add(total_up);
-                let d = srv.downloaded.saturating_add(total_down);
-                update!(srv {
-                    uploaded: u,
-                    downloaded: d,
-                })
-                .await?;
-            } else {
-                create!(StatServer {
-                    node_id,
-                    protocol: &full.node.protocol,
-                    day,
-                    uploaded: total_up,
-                    downloaded: total_down,
-                })
-                .await?;
-            }
-        }
-
-        if let Some(mut extra) = NodeExtra::first_where(NodeExtra::node_id.eq(node_id)).await? {
-            update!(extra {
-                online_count: data.len() as i32,
-                last_push_at: now,
-            })
-            .await?;
-        }
-        Ok(())
-    })
-    .await
 }
 
 fn node_load(payload: &Value, ua: Option<&str>, now: i64) -> Option<Value> {

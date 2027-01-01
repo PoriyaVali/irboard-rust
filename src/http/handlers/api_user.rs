@@ -428,6 +428,7 @@ pub async fn traffic_log(
                 "u": l.uploaded,
                 "d": l.downloaded,
                 "record_at": l.day,
+                "server_rate": l.rate,
                 "node_id": l.node_id,
             })
         })

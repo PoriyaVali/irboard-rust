@@ -4805,7 +4805,7 @@ pub async fn stat_user_history(
                 "record_at": r.day,
                 "u": r.uploaded,
                 "d": r.downloaded,
-                "server_rate": "1.00",
+                "server_rate": r.rate,
                 "node_id": r.node_id,
             })
         })

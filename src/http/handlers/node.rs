@@ -6,6 +6,7 @@ use crate::{
         nodes::{
             config, devices,
             identity::{self, Unknown},
+            traffic,
         },
         protocols::{self, FullNode},
         settings,
@@ -32,6 +33,15 @@ type Answer = Result<Response, NodeError>;
 
 fn told(status: u16, message: &str) -> NodeError {
     NodeError::Told(status, json!({"message": message}))
+}
+
+impl From<traffic::Invalid> for NodeError {
+    fn from((field, words): traffic::Invalid) -> Self {
+        Self::Told(
+            422,
+            json!({"message": "The given data was invalid.", "errors": {(field): [words]}}),
+        )
+    }
 }
 
 impl From<laravel::Error> for NodeError {
@@ -165,24 +175,23 @@ pub async fn legacy(uri: Uri, UrlQuery(asked): UrlQuery<Asked>, headers: HeaderM
         "config" => Ok(Response::new(Json(protocols::legacy_config(&full, local_port).await?))),
         "submit" => {
             let items: Value = serde_json::from_slice(&body).map_err(|_| laravel::abort(400))?;
-            let mut data = BTreeMap::new();
             let rows: Vec<_> = match items {
                 Value::Array(rows) => rows,
                 Value::Object(map) => map.into_values().collect(),
                 _ => return Err(laravel::abort(422).into()),
             };
-            for row in rows {
-                let integer = |key: &str| {
-                    match &row[key] {
-                        Value::String(s) => s.parse::<i64>().ok(),
-                        v => v.as_i64(),
-                    }
-                    .ok_or_else(|| laravel::abort(422))
-                };
-                let uid = u64::try_from(integer("user_id")?).map_err(|_| laravel::abort(422))?;
-                data.insert(uid, [integer("u")?, integer("d")?]);
-            }
-            protocols::record_node_push(&full, None, &data).await?;
+            let integer = |value: &Value| match value {
+                Value::String(text) => text.parse().ok().map(|number: i64| json!(number)),
+                other => Some(other.clone()),
+            };
+            let report: serde_json::Map<_, _> = rows
+                .iter()
+                .map(|row| {
+                    let id = integer(&row["user_id"]).unwrap_or_default().to_string();
+                    (id, json!([integer(&row["u"]), integer(&row["d"])]))
+                })
+                .collect();
+            traffic::record(&full, None, &traffic::read(&report.into(), full.rate())?).await?;
             Ok(Response::new(Json(json!({"ret":1,"msg":"ok"}))))
         }
         "user" => {
@@ -259,18 +268,16 @@ pub async fn users(UrlQuery(asked): UrlQuery<Asked>, headers: HeaderMap, body: B
 
 pub async fn push(UrlQuery(asked): UrlQuery<Asked>, headers: HeaderMap, body: Bytes) -> Answer {
     let full = asked.node(&headers).await?;
-    let data: BTreeMap<u64, [i64; 2]> =
-        match serde_json::from_slice::<Value>(&body).map_err(|_| told(400, "Invalid traffic JSON"))? {
-            Value::Array(rows) if rows.is_empty() => BTreeMap::new(),
-            input => serde_json::from_value(input).map_err(|_| laravel::abort(422))?,
-        };
-    let rid = headers.get("x-report-id").and_then(|v| v.to_str().ok()).filter(|id| {
+    let sent = serde_json::from_slice(&body).map_err(|_| told(400, "Invalid traffic JSON"))?;
+    let report = traffic::read(&sent, full.rate())?;
+    // What a report is called, if the node gives it a name that will do.
+    let name = headers.get("x-report-id").and_then(|v| v.to_str().ok()).filter(|id| {
         (8..=64).contains(&id.len())
             && id
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
     });
-    protocols::record_node_push(&full, rid, &data).await?;
+    traffic::record(&full, name, &report).await?;
     Ok(done())
 }
 

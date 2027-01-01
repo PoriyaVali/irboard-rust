@@ -6,6 +6,8 @@ pub mod devices;
 pub mod gateway;
 pub mod identity;
 pub mod managed;
+pub mod traffic;
+pub mod users;
 pub mod xhttp;
 
 use crate::services::settings;

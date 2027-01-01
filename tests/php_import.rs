@@ -95,6 +95,7 @@ async fn imported_group_override_matches_feed_node_and_billing(_app: Application
         assert_eq!(users.len(), usize::from(node.node.name == "Override"));
         protocols::record_node_push(&node, None, &reports).await?;
     }
-    assert_eq!(Subscription::find_or_fail(sub.id).await?.used_bytes, 50);
+    // Both nodes' reports count: a node says who used it, not who may.
+    assert_eq!(Subscription::find_or_fail(sub.id).await?.used_bytes, 100);
     Ok(())
 }

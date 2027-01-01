@@ -118,7 +118,8 @@ async fn isolated_feed_rotation_and_usage(app: Application) -> laravel::Result<(
         .json(json!({(outsider.id.to_string()):[55,0]}))
         .await
         .assert_ok();
-    assert_eq!(Subscription::find_or_fail(other_sub.id).await?.used_bytes, 0);
+    // Whoever a node reports has used it: what it counted is booked, as in PHP Irboard.
+    assert_eq!(Subscription::find_or_fail(other_sub.id).await?.used_bytes, 55);
     let report = json!({(uid.to_string()):[100,150]});
     for _ in 0..2 {
         app.post(&push)
@@ -128,12 +129,13 @@ async fn isolated_feed_rotation_and_usage(app: Application) -> laravel::Result<(
             .await
             .assert_ok();
     }
+    // A name counts once, whatever comes under it later.
     app.post(&push)
         .header("Authorization", &auth)
         .header("X-Report-Id", "report-01")
-        .json(json!({}))
+        .json(json!({(uid.to_string()):[7,7]}))
         .await
-        .assert_status(409);
+        .assert_ok();
     app.post(&push)
         .header("Authorization", &auth)
         .header("X-Report-Id", "report-02")
@@ -161,7 +163,10 @@ async fn isolated_feed_rotation_and_usage(app: Application) -> laravel::Result<(
         .header("Authorization", auth)
         .await
         .assert_json(json!({"users":[]}));
-    let log = TrafficLog::query().first_or_fail().await?;
+    let log = TrafficLog::query()
+        .filter(TrafficLog::user_id.eq(uid))
+        .first_or_fail()
+        .await?;
     assert_eq!((log.uploaded, log.downloaded), (200, 300));
     Ok(())
 }

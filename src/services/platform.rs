@@ -2865,11 +2865,13 @@ pub async fn stat_order_series() -> laravel::Result<Vec<Value>> {
 
 pub async fn stat_user_rank(since_day: i64) -> laravel::Result<Vec<Value>> {
     let rows = TrafficLog::query().filter(TrafficLog::day.ge(since_day)).get().await?;
-    let mut totals: BTreeMap<u64, (i64, i64)> = BTreeMap::new();
+    // What a day's traffic counted for, as the plans saw it.
+    let mut totals: BTreeMap<u64, (i64, i64, f64)> = BTreeMap::new();
     for r in rows {
-        let entry = totals.entry(r.user_id).or_insert((0, 0));
+        let entry = totals.entry(r.user_id).or_default();
         entry.0 += r.uploaded;
         entry.1 += r.downloaded;
+        entry.2 += (r.uploaded + r.downloaded) as f64 * r.rate.parse::<f64>().unwrap_or(1.0);
     }
     let users: BTreeMap<u64, String> = User::query()
         .get()
@@ -2879,9 +2881,9 @@ pub async fn stat_user_rank(since_day: i64) -> laravel::Result<Vec<Value>> {
         .collect();
     let mut list: Vec<Value> = totals
         .into_iter()
-        .map(|(uid, (u, d))| {
+        .map(|(uid, (u, d, total))| {
             let email = users.get(&uid).cloned().unwrap_or_default();
-            let total = u + d;
+            let total = total as i64;
             let total_gb = ((total as f64) / 1_073_741_824.0 * 100.0).round() / 100.0;
             json!({
                 "user_id": uid,
