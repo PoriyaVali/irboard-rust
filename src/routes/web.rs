@@ -1,12 +1,23 @@
-use crate::http::handlers::{api_guest, auth, dashboard, shop, tickets, umi, web_pages};
+use crate::http::handlers::{api_guest, auth, dashboard, shop, tickets, umi, user_media, web_pages};
+use crate::http::middleware::HandleInertiaRequests;
 use laravel::auth::{Authenticate, RedirectIfAuthenticated};
-use laravel::http::middleware::Throttle;
+use laravel::cookie::EncryptCookies;
+use laravel::http::middleware::{PreventRequestForgery, Throttle};
 use laravel::prelude::*;
+use laravel::session::StartSession;
 
 pub fn routes(route: &mut Router) {
-    // Public media stream redirect, music static assets & monitor stats for Umi Admin
-    route.get("/music/t/{file}", api_guest::music_stream_redirect);
-    route.get("/music/{*path}", api_guest::music_static_file);
+    // Songs and their pictures are files anybody may keep: they come without a session and its cookies.
+    route
+        .without_middleware::<EncryptCookies>()
+        .without_middleware::<StartSession>()
+        .without_middleware::<PreventRequestForgery>()
+        .without_middleware::<HandleInertiaRequests>()
+        .group(|route| {
+            route.get("/music/t/{file}", user_media::music_song);
+            route.get("/music/c/{file}", user_media::music_picture);
+        });
+    // The numbers the admin page asks for
     route.get("/monitor/api/stats", api_guest::monitor_stats);
     for path in [
         "/payment/notify/{method}/{trade_no}",

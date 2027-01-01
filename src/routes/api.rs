@@ -1,5 +1,5 @@
 use crate::http::handlers::{
-    admin_orders, admin_statistics, admin_users, api_admin, api_guest, api_staff_mirror, api_user, node,
+    admin_orders, admin_statistics, admin_users, api_admin, api_guest, api_staff_mirror, api_user, node, user_media,
 };
 use laravel::http::middleware::LimitBody;
 use laravel::prelude::*;
@@ -153,11 +153,11 @@ pub fn routes(route: &mut Router) {
     route.get("/v1/user/product/purchases", api_user::product_purchases);
     route.get("/v1/user/product/delivery", api_user::product_delivery);
     route.get("/v1/user/appstore/list", api_user::appstore_list);
-    route.get("/v1/user/music/fetch", api_user::music_fetch);
-    route.get("/v1/user/music/lyrics", api_user::music_lyrics);
-    route.post("/v1/user/music/download", api_user::music_download);
-    route.post("/v1/user/music/played", api_user::music_played);
-    route.post("/v1/user/music/like", api_user::music_like);
+    route.get("/v1/user/music/fetch", user_media::music_fetch);
+    route.get("/v1/user/music/lyrics", user_media::music_lyrics);
+    route.post("/v1/user/music/download", user_media::music_download);
+    route.post("/v1/user/music/played", user_media::music_played);
+    route.post("/v1/user/music/like", user_media::music_like);
     route.get("/v1/user/server/fetch", api_user::server_fetch);
     route.get("/v1/user/ticket/fetch", api_user::ticket_fetch);
     route.post("/v1/user/ticket/save", api_user::ticket_save);
@@ -193,7 +193,7 @@ pub fn routes(route: &mut Router) {
     // Iran Mirror Relay APIs
     route.get("/v1/mirror/export", api_staff_mirror::mirror_export);
     route.post("/v1/mirror/admin-verify", api_staff_mirror::mirror_admin_verify);
-    route.get("/v1/mirror/music", api_staff_mirror::mirror_music);
+    route.get("/v1/mirror/music", user_media::mirror_music);
     route.get("/v1/mirror/apps", api_staff_mirror::mirror_apps);
 
     // Admin APIs (/v1/admin/*)

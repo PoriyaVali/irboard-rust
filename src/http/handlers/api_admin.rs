@@ -2986,6 +2986,7 @@ pub async fn music_track_stream(
             format,
             size: body.get("size").and_then(Value::as_i64).unwrap_or(0),
             duration: body.get("duration").and_then(Value::as_i64).unwrap_or(0) as i32,
+            bitrate: 0_i32,
             cover: body.get("cover").and_then(Value::as_str).map(ToOwned::to_owned),
             color: body.get("color").and_then(Value::as_str).map(ToOwned::to_owned),
             lyrics: body.get("lyrics").and_then(Value::as_str).map(ToOwned::to_owned),

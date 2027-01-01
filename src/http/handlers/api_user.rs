@@ -1,7 +1,6 @@
 use crate::models::{
-    ApiSession, CardPayment, CommissionLog, InviteCode, KnowledgeArticle, MusicLike, MusicTrack, Notice, Order,
-    OrderExtra, Payment, Plan, PlanExtra, ProductDelivery, ReservedPlan, StatUserDevice, Subscription, Ticket,
-    TicketMessage, TrafficLog, User,
+    ApiSession, CardPayment, CommissionLog, InviteCode, KnowledgeArticle, Notice, Order, OrderExtra, Payment, Plan,
+    PlanExtra, ProductDelivery, ReservedPlan, StatUserDevice, Subscription, Ticket, TicketMessage, TrafficLog, User,
 };
 use crate::services::payments::{self, Checkout, cards, receipts};
 use crate::services::{
@@ -1017,88 +1016,6 @@ pub async fn appstore_list(
 ) -> laravel::Result<Json<Value>> {
     let _auth = auth_api::authenticate(&headers, q_auth(&q)).await?;
     Ok(Json(json!({ "data": content::appstore_catalog_json(false).await? })))
-}
-
-pub async fn music_fetch(
-    headers: HeaderMap,
-    UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
-) -> laravel::Result<Json<Value>> {
-    let auth = auth_api::authenticate(&headers, q_auth(&q)).await?;
-    let rev = q.get("rev").map(String::as_str);
-    Ok(Json(
-        json!({ "data": content::music_catalogue_for_user(auth.user.id, rev).await? }),
-    ))
-}
-
-pub async fn music_lyrics(
-    headers: HeaderMap,
-    UrlQuery(q): UrlQuery<BTreeMap<String, String>>,
-) -> laravel::Result<Json<Value>> {
-    let _auth = auth_api::authenticate(&headers, q_auth(&q)).await?;
-    let id = q
-        .get("id")
-        .and_then(|s| s.parse::<u64>().ok())
-        .ok_or_else(|| laravel::abort_with(422, "شناسه آهنگ الزامی است."))?;
-    let track = MusicTrack::find_or_fail(id).await?;
-    Ok(Json(json!({ "data": { "id": track.id, "lyrics": track.lyrics } })))
-}
-
-pub async fn music_download(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
-    let auth = auth_api::authenticate(&headers, body.get("auth_data").and_then(Value::as_str)).await?;
-    let tid = body
-        .get("id")
-        .or_else(|| body.get("track_id"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    Ok(Json(
-        json!({ "data": content::record_music_download(auth.user.id, tid).await? }),
-    ))
-}
-
-pub async fn music_played(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
-    let _auth = auth_api::authenticate(&headers, body.get("auth_data").and_then(Value::as_str)).await?;
-    let tid = body
-        .get("id")
-        .or_else(|| body.get("track_id"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let mut track = MusicTrack::find_or_fail(tid).await?;
-    let next = track.play_count + 1;
-    update!(track { play_count: next }).await?;
-    Ok(Json(json!({ "data": true })))
-}
-
-pub async fn music_like(headers: HeaderMap, axum::Json(body): axum::Json<Value>) -> laravel::Result<Json<Value>> {
-    let auth = auth_api::authenticate(&headers, body.get("auth_data").and_then(Value::as_str)).await?;
-    let tid = body
-        .get("id")
-        .or_else(|| body.get("track_id"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let mut track = MusicTrack::find_or_fail(tid).await?;
-    let liked = if let Some(existing) = MusicLike::query()
-        .filter(MusicLike::user_id.eq(auth.user.id) & MusicLike::track_id.eq(tid))
-        .first()
-        .await?
-    {
-        MusicLike::query()
-            .filter(MusicLike::id.eq(existing.id))
-            .delete()
-            .await?;
-        let next = (track.like_count - 1).max(0);
-        update!(track { like_count: next }).await?;
-        false
-    } else {
-        create!(MusicLike {
-            user_id: auth.user.id,
-            track_id: tid,
-        })
-        .await?;
-        let next = track.like_count + 1;
-        update!(track { like_count: next }).await?;
-        true
-    };
-    Ok(Json(json!({ "data": { "liked": liked } })))
 }
 
 pub async fn server_fetch(

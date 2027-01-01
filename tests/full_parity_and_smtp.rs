@@ -60,6 +60,7 @@ async fn remaining_ten_admin_api_routes_work(app: Application) -> laravel::Resul
         format: "mp3",
         size: 1024_i64,
         duration: 120_i32,
+        bitrate: 0_i32,
         cover: None::<String>,
         color: None::<String>,
         lyrics: None::<String>,

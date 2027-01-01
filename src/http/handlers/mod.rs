@@ -11,4 +11,5 @@ pub mod node;
 pub mod shop;
 pub mod tickets;
 pub mod umi;
+pub mod user_media;
 pub mod web_pages;

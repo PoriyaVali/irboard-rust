@@ -2674,25 +2674,6 @@ pub async fn mirror_export_page(cursor: u64, size: usize) -> laravel::Result<Val
     }))
 }
 
-pub async fn mirror_music_files() -> laravel::Result<Value> {
-    let rev = settings::get_or("music_rev", "1").await?;
-    let tracks = MusicTrack::query().filter(MusicTrack::show.eq(true)).get().await?;
-    let files: Vec<Value> = tracks
-        .into_iter()
-        .filter(|t| t.stream_url.as_deref().is_none_or(str::is_empty))
-        .map(|t| {
-            json!({
-                "hash": t.hash,
-                "format": t.format,
-                "file": format!("{}.{}", t.hash, t.format),
-                "size": t.size,
-                "cover": t.cover,
-            })
-        })
-        .collect();
-    Ok(json!({ "rev": rev, "files": files }))
-}
-
 pub async fn mirror_app_files() -> laravel::Result<Value> {
     let apps = AppCatalogItem::query()
         .filter(AppCatalogItem::show.eq(true) & AppCatalogItem::external.eq(false))
@@ -3239,6 +3220,7 @@ pub async fn import_legacy_json(data: &Value, dry_run: bool) -> laravel::Result<
                     format: t.get("format").and_then(Value::as_str).unwrap_or("mp3"),
                     size: t.get("size").and_then(Value::as_i64).unwrap_or(0),
                     duration: t.get("duration").and_then(Value::as_i64).unwrap_or(0) as i32,
+                    bitrate: t.get("bitrate").and_then(Value::as_i64).unwrap_or(0) as i32,
                     cover: t.get("cover").and_then(Value::as_str),
                     color: t.get("color").and_then(Value::as_str),
                     stream_url: t.get("stream_url").and_then(Value::as_str),
