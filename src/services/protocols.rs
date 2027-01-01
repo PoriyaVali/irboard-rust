@@ -927,6 +927,14 @@ pub async fn record_node_push(
             .await?;
         }
 
+        // Whoever had traffic is online, whether it counts against a plan or not.
+        let reported = json!(data.keys().collect::<Vec<_>>()).to_string();
+        db::query!(
+            "UPDATE subscriptions SET online_at = {now} WHERE user_id IN (SELECT value FROM json_each({reported}))"
+        )
+        .update()
+        .await?;
+
         let mut total_up: i64 = 0;
         let mut total_down: i64 = 0;
         for (&uid, &[up, down]) in data {
