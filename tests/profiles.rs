@@ -195,7 +195,7 @@ async fn customers_see_the_gateway_and_nothing_behind_it(app: Application) -> la
     );
     let clash = profile(&app, &key, "mihomo/1.19.36").await;
     assert!(
-        clash.contains("edge.example.org") && clash.contains("skip-cert-verify\":false"),
+        clash.contains("edge.example.org") && clash.contains("skip-cert-verify: false"),
         "{clash}"
     );
     for text in [list.to_string(), clash] {

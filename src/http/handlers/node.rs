@@ -7,6 +7,7 @@ use crate::{
             identity::{self, Unknown},
             traffic, users,
         },
+        profiles::feed,
         protocols::{self, FullNode},
         settings,
     },
@@ -349,8 +350,7 @@ pub struct FeedQuery {
 
 pub async fn subscribe(UrlQuery(query): UrlQuery<FeedQuery>, headers: HeaderMap) -> laravel::Result<Response> {
     let ua = headers.get("user-agent").and_then(|v| v.to_str().ok());
-    let token = crate::services::subscription_links::resolve(&query.token).await?;
-    protocols::render_subscription(&token, query.flag.as_deref(), ua).await
+    feed::subscription(&query.token, query.flag.as_deref(), ua).await
 }
 
 async fn app_key(query: &FeedQuery) -> laravel::Result<crate::models::AccessKey> {
@@ -361,8 +361,7 @@ async fn app_key(query: &FeedQuery) -> laravel::Result<crate::models::AccessKey>
 }
 
 pub async fn app_config(UrlQuery(query): UrlQuery<FeedQuery>) -> laravel::Result<Response> {
-    let key = app_key(&query).await?;
-    protocols::render_app_config(&key).await
+    feed::app_config(&query.token).await
 }
 
 pub async fn app_version(UrlQuery(query): UrlQuery<FeedQuery>, headers: HeaderMap) -> laravel::Result<Json<Value>> {

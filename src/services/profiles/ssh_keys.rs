@@ -144,6 +144,11 @@ const CURVES: [Curve; 3] = [
     },
 ];
 
+/// Whether these bytes are an uncompressed point on one of the curves.
+pub(super) fn is_point(point: &[u8]) -> bool {
+    CURVES.iter().any(|curve| curve.has(point))
+}
+
 /// Up to 576 bits, lowest word first.
 type Number = [u64; 9];
 

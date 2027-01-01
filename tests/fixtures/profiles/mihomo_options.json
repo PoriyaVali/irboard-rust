@@ -1,0 +1,165 @@
+[
+    { "node": "trojan/tcp", "option": "server", "value": "", "reason": "no address" },
+    { "node": "trojan/tcp", "option": "port", "value": 0, "reason": "no valid port" },
+    { "node": "trojan/tcp", "option": "port", "value": "80-90", "reason": "no valid port" },
+    { "node": "trojan/tcp", "option": "port", "value": "8443", "reason": null },
+    { "node": "trojan/tcp", "option": "password", "value": "", "reason": "a required option is missing" },
+    {
+        "node": "trojan/tcp",
+        "option": "skip-cert-verify",
+        "value": "maybe",
+        "reason": "an option of another type than mihomo's"
+    },
+    { "node": "trojan/tcp", "option": "alpn", "value": "h2", "reason": "an option of another type than mihomo's" },
+    { "node": "trojan/tcp", "option": "alpn", "value": ["h2"], "reason": null },
+    { "node": "trojan/tcp", "option": "ip-version", "value": "ipv4-prefer", "reason": null },
+    { "node": "trojan/ws", "option": "ws-opts", "value": [], "reason": "an option of another type than mihomo's" },
+    {
+        "node": "trojan/ws",
+        "option": "ws-opts.headers.Host",
+        "value": null,
+        "reason": "an option of another type than mihomo's"
+    },
+    {
+        "node": "vless/tcp-reality-vision",
+        "option": "reality-opts.public-key",
+        "value": "abc",
+        "reason": "an invalid REALITY public key"
+    },
+    {
+        "node": "vless/tcp-reality-vision",
+        "option": "reality-opts.short-id",
+        "value": "xyz",
+        "reason": "an invalid REALITY short id"
+    },
+    {
+        "node": "vless/tcp-reality-vision",
+        "option": "reality-opts.short-id",
+        "value": "0123456789abcdef",
+        "reason": null
+    },
+    { "node": "vless/tcp-reality-vision", "option": "flow", "value": "xtls-rprx-direct", "reason": "an unknown flow" },
+    {
+        "node": "vless/tcp-tls",
+        "option": "encryption",
+        "value": "mlkem768x25519plus.native.0rtt",
+        "reason": "an invalid VLESS encryption"
+    },
+    { "node": "vless/tcp-tls", "option": "encryption", "value": "none", "reason": null },
+    {
+        "node": "vless/tcp-tls",
+        "option": "ech-opts",
+        "value": { "enable": true, "config": "not base64!" },
+        "reason": "an invalid ECH configuration"
+    },
+    { "node": "vless/tcp-tls", "option": "ech-opts", "value": { "enable": true }, "reason": null },
+    { "node": "vless/xhttp-reality", "option": "xhttp-opts.mode", "value": "both", "reason": "an unknown XHTTP mode" },
+    {
+        "node": "vless/xhttp-reality",
+        "option": "xhttp-opts.sc-max-each-post-bytes",
+        "value": "many",
+        "reason": "an invalid XHTTP range"
+    },
+    {
+        "node": "vless/xhttp-reality",
+        "option": "xhttp-opts.sc-max-each-post-bytes",
+        "value": "1000-2000",
+        "reason": null
+    },
+    { "node": "vmess/tcp", "option": "cipher", "value": "aes-256-cfb", "reason": "an unknown cipher" },
+    { "node": "vmess/tcp", "option": "cipher", "value": "chacha20-poly1305", "reason": null },
+    { "node": "shadowsocks/aes-128-gcm", "option": "cipher", "value": "des-cfb", "reason": "an unknown cipher" },
+    {
+        "node": "shadowsocks/2022-blake3-aes-128-gcm",
+        "option": "password",
+        "value": "too short",
+        "reason": "a cipher whose keys the panel does not make"
+    },
+    { "node": "shadowsocks/aes-128-gcm", "option": "plugin", "value": "obfs", "reason": "an unknown obfuscation" },
+    {
+        "node": "hysteria2/plain",
+        "option": "obfs",
+        "value": "salamander",
+        "reason": "an unknown obfuscation, or one without a password"
+    },
+    { "node": "x/hysteria2-ports", "option": "ports", "value": "30000:30100", "reason": "an invalid range of ports" },
+    { "node": "x/hysteria2-ports", "option": "ports", "value": "30000-30100,40000", "reason": null },
+    { "node": "hysteria/v1", "option": "up", "value": "", "reason": "a required option is missing" },
+    { "node": "hysteria/v1", "option": "down", "value": "fast", "reason": "no speed" },
+    { "node": "ext/ssr", "option": "obfs", "value": "tls2.0", "reason": "an unknown obfuscation or protocol" },
+    { "node": "ext/ssr", "option": "protocol", "value": "auth_chain_a", "reason": null },
+    { "node": "ext/ssr", "option": "cipher", "value": "aes-128-gcm", "reason": "an unknown cipher" },
+    {
+        "node": "ext/socks5",
+        "option": "username",
+        "value": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "reason": "a name or password SOCKS5 cannot carry"
+    },
+    { "node": "ext/http", "option": "headers", "value": { "Name": "x\r\ny" }, "reason": "an invalid header" },
+    {
+        "node": "ext/http",
+        "option": "fingerprint",
+        "value": "12:34",
+        "reason": "an invalid fingerprint of the certificate"
+    },
+    { "node": "ext/snell", "option": "version", "value": 9, "reason": "an unknown version of Snell" },
+    {
+        "node": "ext/snell",
+        "option": "obfs-opts",
+        "value": { "mode": "quic" },
+        "reason": "an unknown obfuscation, or one that lacks an option"
+    },
+    { "node": "ext/snell", "option": "obfs-opts", "value": { "mode": "tls", "host": "a.example" }, "reason": null },
+    { "node": "ext/wireguard", "option": "private-key", "value": "short", "reason": "an invalid private key" },
+    { "node": "ext/wireguard", "option": "public-key", "value": "short", "reason": "an invalid public key" },
+    { "node": "ext/wireguard", "option": "pre-shared-key", "value": "short", "reason": "an invalid shared key" },
+    {
+        "node": "ext/wireguard",
+        "option": "pre-shared-key",
+        "value": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
+        "reason": null
+    },
+    { "node": "ext/wireguard", "option": "ip", "value": "10.0.0.300", "reason": "an invalid address of the client" },
+    { "node": "ext/wireguard", "option": "ip", "value": "", "reason": "no address of the client" },
+    { "node": "ext/wireguard", "option": "dns", "value": ["gopher://1.1.1.1"], "reason": "an invalid DNS server" },
+    { "node": "ext/wireguard", "option": "dns", "value": ["tls://1.1.1.1", "8.8.8.8"], "reason": null },
+    { "node": "ext/wireguard", "option": "peers", "value": ["x"], "reason": "a peer that is no map" },
+    { "node": "ext/shadowquic", "option": "quic-versions", "value": ["v3"], "reason": "an unknown version of QUIC" },
+    { "node": "ext/shadowquic", "option": "quic-versions", "value": ["v2", "v1"], "reason": null },
+    { "node": "ext/ssh", "option": "private-key", "value": "-----BEGIN nothing", "reason": "an invalid private key" },
+    { "node": "ext/ssh", "option": "host-key", "value": ["ssh-rsa xyz"], "reason": "an invalid key of the host" },
+    { "node": "ext/mieru", "option": "transport", "value": "QUIC", "reason": "an unknown transport" },
+    {
+        "node": "ext/mieru",
+        "option": "port-range",
+        "value": "2000-3000",
+        "reason": "a port and a range of them, or neither"
+    },
+    {
+        "node": "ext/mieru",
+        "option": "multiplexing",
+        "value": "MULTIPLEXING_MAX",
+        "reason": "an unknown multiplexing or handshake"
+    },
+    { "node": "ext/mieru", "option": "traffic-pattern", "value": "%%%", "reason": "an invalid traffic pattern" },
+    { "node": "ext/sudoku", "option": "aead-method", "value": "aes-256-gcm", "reason": "an unknown option of Sudoku" },
+    { "node": "ext/sudoku", "option": "custom-table", "value": "xxppvv", "reason": "an invalid table of Sudoku" },
+    { "node": "ext/sudoku", "option": "custom-table", "value": "xpxvvpvv", "reason": null },
+    {
+        "node": "ext/sudoku",
+        "option": "path-root",
+        "value": "a/b",
+        "reason": "an HTTP mask whose path is not one part"
+    },
+    { "node": "ext/masque", "option": "private-key", "value": "MHcC", "reason": "an invalid private key" },
+    { "node": "ext/masque", "option": "public-key", "value": "MFkw", "reason": "an invalid public key" },
+    { "node": "ext/masque", "option": "network", "value": "h1", "reason": "an unknown network" },
+    { "node": "ext/openvpn", "option": "ca", "value": "nothing", "reason": "an invalid certificate of the authority" },
+    { "node": "ext/openvpn", "option": "proto", "value": "sctp", "reason": "an unknown option of OpenVPN" },
+    { "node": "ext/openvpn", "option": "cipher", "value": "DES-CBC", "reason": "an unknown cipher" },
+    { "node": "ext/openvpn", "option": "auth", "value": "CRC32", "reason": "an unknown digest" },
+    { "node": "ext/openvpn", "option": "tls-crypt", "value": "short", "reason": "an invalid TLS key" },
+    { "node": "ext/zerotier", "option": "network", "value": "123", "reason": "an invalid network" },
+    { "node": "ext/easytier", "option": "peers", "value": ["no address"], "reason": "an invalid address of a peer" },
+    { "node": "ext/easytier", "option": "network-name", "value": "", "reason": "no network, or no peer in it" }
+]

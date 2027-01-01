@@ -1,0 +1,39 @@
+mixed-port: 7890
+mode: rule
+ipv6: false
+dns:
+    enable: true
+    fake-ip-filter: ['*.lan', 'time.*.com', '+.stun.*.*']
+    nameserver: ['https://1.1.1.1/dns-query']
+    nameserver-policy: { 'geosite:category-ir': [system, 8.8.8.8] }
+tun:
+    enable: true
+    stack: mixed
+    dns-hijack: ['any:53']
+proxies:
+    - { name: own, type: socks5, server: 127.0.0.1, port: 1080 }
+    - { name: shadowsocks/aes-128-gcm, type: ss, server: node.example.test, port: 20024, cipher: aes-128-gcm, password: 00000008-aaaa-4bbb-8ccc-000000000008, udp: true }
+    - { name: shadowsocks/chacha20-ietf-poly1305, type: ss, server: node.example.test, port: 20025, cipher: chacha20-ietf-poly1305, password: 00000008-aaaa-4bbb-8ccc-000000000008, udp: true }
+    - { name: x/shadowsocks-256, type: ss, server: extra.example.test, port: 31006, cipher: aes-256-gcm, password: 00000008-aaaa-4bbb-8ccc-000000000008, udp: true }
+    - { name: trojan/tcp, type: trojan, server: node.example.test, port: 20021, password: 00000008-aaaa-4bbb-8ccc-000000000008, udp: true, sni: node.example.test, skip-cert-verify: false }
+    - { name: trojan/ws, type: trojan, server: node.example.test, port: 20022, password: 00000008-aaaa-4bbb-8ccc-000000000008, udp: true, network: ws, ws-opts: { path: /ws, headers: { Host: node.example.test } }, sni: node.example.test, skip-cert-verify: false }
+    - { name: trojan/grpc, type: trojan, server: node.example.test, port: 20023, password: 00000008-aaaa-4bbb-8ccc-000000000008, udp: true, network: grpc, grpc-opts: { grpc-service-name: GunService }, sni: node.example.test, skip-cert-verify: false }
+    - { name: x/trojan-base-and-paid, type: trojan, server: extra.example.test, port: 31004, password: 00000008-aaaa-4bbb-8ccc-000000000008, udp: true, sni: extra.example.test, skip-cert-verify: true }
+    - { name: x/trojan-relay-same-group, type: trojan, server: relay.example.test, port: 31005, password: 00000008-aaaa-4bbb-8ccc-000000000008, udp: true, sni: node.example.test, skip-cert-verify: false }
+    - { name: vmess/tcp, type: vmess, server: node.example.test, port: 20013, uuid: 00000008-aaaa-4bbb-8ccc-000000000008, alterId: 0, cipher: auto, udp: true }
+    - { name: vmess/tcp-http, type: vmess, server: node.example.test, port: 20014, uuid: 00000008-aaaa-4bbb-8ccc-000000000008, alterId: 0, cipher: auto, udp: true, network: http, http-opts: { headers: { Host: [www.baidu.com, www.bing.com] }, path: [/] } }
+    - { name: vmess/ws, type: vmess, server: node.example.test, port: 20015, uuid: 00000008-aaaa-4bbb-8ccc-000000000008, alterId: 0, cipher: auto, udp: true, network: ws, ws-opts: { path: /ws, headers: { Host: node.example.test } } }
+    - { name: vmess/ws-tls, type: vmess, server: node.example.test, port: 20016, uuid: 00000008-aaaa-4bbb-8ccc-000000000008, alterId: 0, cipher: auto, udp: true, tls: true, skip-cert-verify: false, servername: node.example.test, network: ws, ws-opts: { path: /ws, headers: { Host: node.example.test } } }
+    - { name: vmess/grpc, type: vmess, server: node.example.test, port: 20017, uuid: 00000008-aaaa-4bbb-8ccc-000000000008, alterId: 0, cipher: auto, udp: true, network: grpc, grpc-opts: { grpc-service-name: GunService } }
+    - { name: x/v2node-trojan-ws, type: trojan, server: extra.example.test, port: 31019, password: 00000008-aaaa-4bbb-8ccc-000000000008, udp: true, network: ws, ws-opts: { path: /v, headers: { Host: extra.example.test } }, sni: extra.example.test, skip-cert-verify: false }
+    - { name: x/v2node-vmess, type: vmess, server: extra.example.test, port: 31020, uuid: 00000008-aaaa-4bbb-8ccc-000000000008, alterId: 0, cipher: auto, udp: true }
+proxy-groups:
+    - { name: V2Board, type: select, proxies: ['⚡ Auto', XHTTP, own, DIRECT, shadowsocks/aes-128-gcm, shadowsocks/chacha20-ietf-poly1305, x/shadowsocks-256, trojan/tcp, trojan/ws, trojan/grpc, x/trojan-base-and-paid, x/trojan-relay-same-group, vmess/tcp, vmess/tcp-http, vmess/ws, vmess/ws-tls, vmess/grpc, x/v2node-trojan-ws, x/v2node-vmess] }
+    - { name: '⚡ Auto', type: url-test, proxies: [shadowsocks/aes-128-gcm, shadowsocks/chacha20-ietf-poly1305, x/shadowsocks-256, trojan/tcp, trojan/ws, trojan/grpc, x/trojan-base-and-paid, x/trojan-relay-same-group, vmess/tcp, vmess/tcp-http, vmess/ws, vmess/ws-tls, vmess/grpc, x/v2node-trojan-ws, x/v2node-vmess], url: 'http://www.gstatic.com/generate_204', interval: 300 }
+    - { name: XHTTP, type: select, proxies: [DIRECT, vmess/ws-tls] }
+    - { name: 'Served here', type: fallback, proxies: [shadowsocks/aes-128-gcm, shadowsocks/chacha20-ietf-poly1305, x/shadowsocks-256, trojan/tcp, trojan/ws, trojan/grpc, x/trojan-base-and-paid, x/trojan-relay-same-group, vmess/tcp, vmess/tcp-http, vmess/ws, vmess/ws-tls, vmess/grpc, x/v2node-trojan-ws, x/v2node-vmess], url: 'http://V2Board.example.org' }
+rules:
+    - 'DOMAIN-SUFFIX,ir,DIRECT'
+    - 'DOMAIN,example.org,XHTTP'
+    - 'IP-CIDR,10.0.0.0/8,DIRECT,no-resolve'
+    - 'MATCH,V2Board'

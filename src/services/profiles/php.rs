@@ -6,6 +6,17 @@ use serde_json::{Map, Value};
 /// A node as PHP's profile classes get it: one entry per column.
 pub type Row = Map<String, Value>;
 
+/// Setting one column after the other, in the order clients see them.
+pub trait Set {
+    fn set(&mut self, column: &str, value: impl Into<Value>);
+}
+
+impl Set for Row {
+    fn set(&mut self, column: &str, value: impl Into<Value>) {
+        self.insert(column.to_owned(), value.into());
+    }
+}
+
 /// The value under a path of keys, unless it is missing or null (`isset`).
 pub fn at<'a>(value: &'a Value, path: &[&str]) -> Option<&'a Value> {
     let mut value = Some(value);
@@ -93,6 +104,53 @@ pub fn is_one(value: Option<&Value>) -> bool {
     }
 }
 
+/// `is_numeric($value)`
+pub fn is_numeric(value: &Value) -> bool {
+    match value {
+        Value::Number(_) => true,
+        Value::String(text) => is_numeric_text(text.trim_matches([' ', '\t', '\n', '\r', '\u{b}', '\u{c}'])),
+        _ => false,
+    }
+}
+
+/// `is_numeric($text)`, for a text without white space around it.
+pub fn is_numeric_text(text: &str) -> bool {
+    let digits = |text: &str| text.bytes().take_while(u8::is_ascii_digit).count();
+    let text = text.strip_prefix(['-', '+']).unwrap_or(text);
+    let whole = digits(text);
+    let mut rest = &text[whole..];
+    let mut fraction = 0;
+    if let Some(after) = rest.strip_prefix('.') {
+        fraction = digits(after);
+        rest = &after[fraction..];
+    }
+    if whole + fraction == 0 {
+        return false;
+    }
+    match rest.strip_prefix(['e', 'E']) {
+        Some(exponent) => {
+            let exponent = exponent.strip_prefix(['-', '+']).unwrap_or(exponent);
+            !exponent.is_empty() && digits(exponent) == exponent.len()
+        }
+        None => rest.is_empty(),
+    }
+}
+
+/// `filter_var($value, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE)`
+pub fn as_bool(value: &Value) -> Option<bool> {
+    let text = match value {
+        Value::Bool(flag) => return Some(*flag),
+        Value::Number(_) => text(value),
+        Value::String(text) => text.trim().to_ascii_lowercase(),
+        _ => return None,
+    };
+    match text.as_str() {
+        "1" | "true" | "on" | "yes" => Some(true),
+        "0" | "false" | "off" | "no" | "" => Some(false),
+        _ => None,
+    }
+}
+
 /// What the value becomes inside a text. Lists have no text; PHP writes the word "Array" and warns.
 pub fn text(value: &Value) -> String {
     match value {
@@ -168,6 +226,27 @@ mod tests {
             text(&json!(1.0)) + &text(&json!(0.5)) + &text(&json!(true)) + &text(&json!(null)),
             "10.51"
         );
+    }
+
+    #[test]
+    fn numbers_and_switches_are_told_from_texts() {
+        for number in ["1", "-1.5", "+.5", "5.", "1e5", "1E+5", " 7", "7 "] {
+            assert!(is_numeric(&json!(number)), "{number}");
+        }
+        for text in ["", ".", "1e", "e5", "0x1f", "1 2", "a"] {
+            assert!(!is_numeric(&json!(text)), "{text}");
+        }
+        let flags = [
+            json!("Yes"),
+            json!(1),
+            json!(" off "),
+            json!(""),
+            json!("2"),
+            json!(null),
+            json!([1]),
+        ];
+        let read = [Some(true), Some(true), Some(false), Some(false), None, None, None];
+        assert_eq!(flags.each_ref().map(as_bool), read);
     }
 
     #[test]
