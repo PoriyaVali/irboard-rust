@@ -162,6 +162,29 @@ pub fn fill(mut config: Value, mut nodes: Vec<Row>) -> Value {
     config
 }
 
+/// The template of the panel's own app with the customer's proxies in it, all of them in every group.
+pub fn fill_all(mut config: Value, nodes: Vec<Row>) -> Value {
+    let names: Vec<Value> = nodes.iter().filter_map(|node| node.get("name").cloned()).collect();
+    let all: Vec<Value> = entries(&config, "proxies")
+        .iter()
+        .cloned()
+        .chain(nodes.into_iter().map(Value::Object))
+        .collect();
+    let mut groups = entries(&config, "proxy-groups").to_vec();
+    for group in groups.iter_mut().filter_map(Value::as_object_mut) {
+        let members = match group.get("proxies") {
+            Some(Value::Array(members)) => members.iter().chain(&names).cloned().collect(),
+            _ => names.clone(),
+        };
+        group.set("proxies", members);
+    }
+    if let Value::Object(config) = &mut config {
+        config.set("proxies", all);
+        config.set("proxy-groups", groups);
+    }
+    config
+}
+
 /// A group with its members: the nodes its patterns match in place of the patterns, or all of them behind what it has
 /// when there is no pattern.
 fn filled(group: &Value, nodes: &[&str]) -> Value {

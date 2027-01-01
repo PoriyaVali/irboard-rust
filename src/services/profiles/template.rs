@@ -1,7 +1,7 @@
-//! The files profiles are made from: `resources/rules/default.*`, or the administrator's own `custom.*` beside them.
+//! The files profiles are made from: `default.*` of `resources/rules`, or the administrator's own `custom.*` beside
+//! them.
 
 use super::yaml;
-use crate::services::settings;
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -20,10 +20,29 @@ pub struct Template {
 /// The files read so far, each as it was when it had this time and this length.
 type Read = HashMap<PathBuf, ((SystemTime, u64), Arc<Template>)>;
 
+/// The directory the templates are in.
+pub fn directory() -> PathBuf {
+    let own = laravel::config().app.resource_path("rules");
+    if own.exists() {
+        own
+    } else {
+        PathBuf::from("resources/rules")
+    }
+}
+
 /// The administrator's own version of a template when there is one that can be read, else the one that comes with the
 /// panel. `name` is without its `custom.` or `default.`.
-pub fn read(name: &str) -> laravel::Result<Arc<Template>> {
-    let custom = settings::rule_file_path(&format!("custom.{name}"));
+pub fn read(rules: &Path, name: &str) -> laravel::Result<Arc<Template>> {
+    either(rules, &format!("custom.{name}"), &format!("default.{name}"))
+}
+
+/// The template of the panel's own app.
+pub fn app(rules: &Path) -> laravel::Result<Arc<Template>> {
+    either(rules, "custom.app.clash.yaml", "app.clash.yaml")
+}
+
+fn either(rules: &Path, custom: &str, default: &str) -> laravel::Result<Arc<Template>> {
+    let custom = rules.join(custom);
     if custom.exists() {
         match read_file(&custom) {
             Ok(template) => return Ok(template),
@@ -33,15 +52,15 @@ pub fn read(name: &str) -> laravel::Result<Arc<Template>> {
             }
         }
     }
-    let default = settings::rule_file_path(&format!("default.{name}"));
+    let default = rules.join(default);
     read_file(&default).map_err(|problem| laravel::Error::msg(format!("{}: {problem}", default.display())))
 }
 
 /// Whether either version of a template is there.
-pub fn exists(name: &str) -> bool {
+pub fn exists(rules: &Path, name: &str) -> bool {
     ["custom", "default"]
         .iter()
-        .any(|whose| settings::rule_file_path(&format!("{whose}.{name}")).exists())
+        .any(|whose| rules.join(format!("{whose}.{name}")).exists())
 }
 
 /// A file, read again only when it has changed.

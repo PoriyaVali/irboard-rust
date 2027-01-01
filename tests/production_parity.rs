@@ -859,8 +859,8 @@ async fn twenty_two_client_feeds_admin_web_ui_and_full_legacy_import(app: Applic
             "port": 51820,
             "plan_id": plan.id,
             "protocol_settings": {
-                "private-key": "privK",
-                "public-key": "pubK",
+                "private-key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+                "public-key": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
                 "ip": "10.0.0.2/32",
                 "allowed-ips": ["0.0.0.0/0"],
                 "amnezia-wg-option": { "jc": 4, "jmin": 40, "jmax": 70 }
@@ -927,11 +927,15 @@ async fn twenty_two_client_feeds_admin_web_ui_and_full_legacy_import(app: Applic
         .get(format!("/api/v1/client/subscribe?token={}&flag=mihomo", key.token))
         .await;
     mh.assert_ok();
-    let mh_text = mh.text();
-    assert!(mh_text.contains("\"type\":\"trusttunnel\""));
-    assert!(mh_text.contains("\"health-check\":true"));
-    assert!(mh_text.contains("\"amnezia-wg-option\""));
-    assert!(mh_text.contains("\"peers\":[{"));
+    let mh: serde_json::Value = serde_yaml_ng::from_str(&mh.text()).unwrap();
+    let proxy = |kind: &str| {
+        let mut proxies = mh["proxies"].as_array().unwrap().iter();
+        proxies.find(|proxy| proxy["type"] == kind).unwrap().clone()
+    };
+    assert_eq!(proxy("trusttunnel")["health-check"], true);
+    let wireguard = proxy("wireguard");
+    assert_eq!(wireguard["amnezia-wg-option"]["jc"], 4);
+    assert_eq!(wireguard["peers"][0]["allowed-ips"], json!(["0.0.0.0/0"]));
 
     // 5. Singbox JSON -> outbounds includes vless REALITY & wireguard
     let sb = app

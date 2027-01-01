@@ -69,11 +69,11 @@ fn is_filled_array(value: &Value) -> bool {
     }
 }
 
-/// PHP's arrays do not tell a map with the keys 0, 1, 2 … from a list.
+/// PHP's arrays do not tell a map with the keys 0, 1, 2 … from a list. An empty map is written as one, though: PHP's
+/// `[]` in its place is refused by the clients.
 fn is_list(map: &Row) -> bool {
-    map.keys()
-        .enumerate()
-        .all(|(i, key)| key.parse() == Ok(i) && !(key.len() > 1 && key.starts_with(['0', '+'])))
+    let mut keys = map.keys().enumerate();
+    !map.is_empty() && keys.all(|(i, key)| key.parse() == Ok(i) && !(key.len() > 1 && key.starts_with(['0', '+'])))
 }
 
 fn inline(out: &mut String, value: &Value) {
@@ -294,13 +294,13 @@ mod tests {
     #[test]
     fn two_levels_are_blocks_and_the_rest_is_one_line() {
         let config = json!({
-            "port": 7890, "tun": {"enable": true, "dns-hijack": ["any:53"], "empty": []}, "empty": [],
+            "port": 7890, "tun": {"enable": true, "dns-hijack": ["any:53"], "empty": {}}, "empty": [],
             "proxies": [{"name": "A", "ws-opts": {"headers": {"Host": "a.b"}}}], "rules": ["MATCH,DIRECT"],
         });
         let text = dump(&config);
         assert_eq!(
             text,
-            "port: 7890\ntun:\n    enable: true\n    dns-hijack: ['any:53']\n    empty: []\nempty: []\nproxies:\n    \
+            "port: 7890\ntun:\n    enable: true\n    dns-hijack: ['any:53']\n    empty: {  }\nempty: []\nproxies:\n    \
              - { name: A, ws-opts: { headers: { Host: a.b } } }\nrules:\n    - 'MATCH,DIRECT'\n"
         );
         assert_eq!(parse(&text).unwrap(), config);

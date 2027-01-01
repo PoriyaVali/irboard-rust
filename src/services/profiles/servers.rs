@@ -2,6 +2,7 @@
 //! for its kind (ServerService::getAvailableServers and PublishedNodes.php).
 
 use super::{
+    left_out,
     outbound::{self, Customer, Source},
     php::{self, Row, Set},
 };
@@ -104,7 +105,11 @@ fn of_mihomo(node: &FullNode, kind: &str, by_id: &BTreeMap<u64, &FullNode>, cust
         .and_then(|extra| extra.parent_id)
         .is_some_and(|id| id > 0)
     {
-        source = parent(source, kind, by_id).filter(|parent| seen.insert(parent.node.id))?;
+        let Some(next) = parent(source, kind, by_id).filter(|parent| seen.insert(parent.node.id)) else {
+            left_out(&common(node, kind), "the node it leads to is gone or of another kind");
+            return None;
+        };
+        source = next;
     }
     let mut inherited = if seen.len() > 1 { settings(source) } else { own.clone() };
     if seen.len() > 1 && (outbound::has_gateway(kind, &own) || outbound::has_gateway(kind, &inherited)) {

@@ -1,6 +1,7 @@
 //! The profile each client app gets for a customer's nodes, as PHP Irboard's app/Protocols writes them.
 
 pub mod clash;
+pub mod feed;
 pub mod groups;
 pub mod json;
 pub mod mieru;
@@ -20,6 +21,7 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use php::Row;
 use std::{
     collections::HashSet,
+    path::PathBuf,
     sync::{LazyLock, Mutex, PoisonError},
 };
 
@@ -41,6 +43,8 @@ pub struct Account {
 pub struct Site {
     pub name: String,
     pub url: String,
+    /// The directory of the templates.
+    pub rules: PathBuf,
 }
 
 /// What a client app is sent.
@@ -99,7 +103,7 @@ pub fn answer(client: Client, account: &Account, servers: &[Row], site: &Site) -
     }
     Ok(Answer {
         headers,
-        body: clash::profile(flavour, account, servers, &site.name)?,
+        body: clash::profile(flavour, account, servers, site)?,
     })
 }
 
@@ -121,7 +125,9 @@ pub fn raw_url_encode(text: &str) -> String {
 /// Says once why customers do not get a node in a client, for the administrator who looks for it there.
 fn left_out(server: &Row, reason: &'static str) {
     static SAID: LazyLock<Mutex<HashSet<(String, &'static str)>>> = LazyLock::new(Mutex::default);
-    let node = php::text_of(server, &["cache_key", "id"]);
+    let node = ["type", "id", "updated_at"]
+        .map(|column| php::text_of(server, &[column]))
+        .join("-");
     let mut said = SAID.lock().unwrap_or_else(PoisonError::into_inner);
     if said.len() > 10_000 {
         said.clear();

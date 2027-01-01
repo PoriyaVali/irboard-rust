@@ -91,6 +91,10 @@ async fn twenty_five_protocols_feeds_addons_and_hedioum_tunnels(app: Application
                 "tls": 1,
                 "tls_settings": { "server_name": host },
                 "managed": proto == "wireguard",
+                // Options of a WireGuard node; the other kinds have none of these.
+                "ip": "10.0.0.2/32",
+                "private-key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+                "public-key": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
             }))
             .await
             .assert_ok();

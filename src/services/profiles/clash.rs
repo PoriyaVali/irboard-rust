@@ -2,7 +2,7 @@
 //! and Mihomo/Outbound.php). All of them are the administrator's template with the customer's nodes in its groups.
 
 use super::{
-    Account, groups, left_out, mihomo,
+    Account, Site, groups, left_out, mihomo,
     php::{self, Row, Set, is_one},
     template,
     transport::{self, Encryption, Family},
@@ -22,10 +22,12 @@ pub enum Flavour {
     Verge,
 }
 
-pub fn profile(flavour: Flavour, account: &Account, servers: &[Row], app: &str) -> laravel::Result<String> {
-    let template = template::read("clash.yaml")?;
-    let config = groups::with_app_name(&template.config, app);
-    let proxies = proxies(&config, servers, app, |server| flavour.proxy(server, &account.uuid));
+pub fn profile(flavour: Flavour, account: &Account, servers: &[Row], site: &Site) -> laravel::Result<String> {
+    let template = template::read(&site.rules, "clash.yaml")?;
+    let config = groups::with_app_name(&template.config, &site.name);
+    let proxies = proxies(&config, servers, &site.name, |server| {
+        flavour.proxy(server, &account.uuid)
+    });
     Ok(yaml::dump(&groups::fill(config, proxies)))
 }
 

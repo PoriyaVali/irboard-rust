@@ -88,19 +88,6 @@ const OPENVPN_CIPHERS: [&str; 8] = [
     "AES-CBC",
     "CHACHA20-POLY1305",
 ];
-const BROWSERS: [&str; 10] = [
-    "chrome",
-    "firefox",
-    "safari",
-    "ios",
-    "android",
-    "edge",
-    "360",
-    "qq",
-    "random",
-    "randomized",
-];
-
 /// The options without which each kind of proxy is refused.
 fn required(kind: &str) -> &'static [&'static str] {
     match kind {
@@ -200,9 +187,9 @@ static KINDS: LazyLock<HashMap<&'static str, Kind>> = LazyLock::new(|| {
     const NUMBERS: &str = "alterid conns cwnd down-speed h-keep-alive-period handshake-timeout heartbeat-interval \
         idle-session-check-interval idle-session-timeout itime jc jmax jmin keep-alive-interval \
         max-datagram-frame-size max-early-data max-open-streams max-streams max-udp-relay-packet-size \
-        min-idle-session min-streams mtu obfs-max-packet-size obfs-min-packet-size padding-rate persistent-keepalive \
+        min-idle-session min-streams mtu obfs-max-packet-size obfs-min-packet-size padding-max padding-min padding-rate persistent-keepalive \
         physical-mtu ping ping-interval ping-restart port primary-port recv-window recv-window-conn \
-        remote-trace-level request-timeout routing-mark s1 s2 s3 s4 secondary-port tran-window \
+        refresh-server-ip-interval remote-trace-level request-timeout routing-mark s1 s2 s3 s4 secondary-port tran-window \
         udp-over-stream-version udp-over-tcp-version up-speed version workers";
     const LISTS: &str = "advertise-tags allowed-ips alpn custom-tables data-ciphers dns exit-nodes host-key \
         host-key-algorithms listeners mapped-listeners orbit peers proxy-networks quic-versions reserved";
@@ -233,8 +220,9 @@ fn is_decoded(option: &str, value: &Value, inside: Option<&str>) -> bool {
         (Kind::Text, Value::String(_) | Value::Number(_)) => true,
         (Kind::Switch, Value::Bool(_)) => true,
         (Kind::Switch, Value::Number(number)) => !number.is_f64(),
-        (Kind::Number, Value::Number(_)) => true,
-        (Kind::Number, Value::String(text)) => text.parse::<i64>().is_ok(),
+        // None of them has a sense below zero; some kinds are refused for it.
+        (Kind::Number, Value::Number(number)) => number.as_f64() >= Some(0.0) || option == "secondary-port",
+        (Kind::Number, Value::String(text)) => text.parse::<u32>().is_ok(),
         (Kind::List, Value::Array(list)) => list.iter().all(|item| match item {
             Value::Object(map) => ["peers", "orbit"].contains(&option.as_str()) && are_decoded(map, Some(&option)),
             item => is_decoded("", item, None),
@@ -514,18 +502,22 @@ fn shadowsocksr(proxy: &Row) -> Check {
     )
 }
 
+/// The SHA-256 of a certificate, which is not to be confused with the name of a browser.
+fn fingerprint(options: &Row) -> Check {
+    let fingerprint = text(options, "fingerprint").replace(':', "");
+    need(
+        fingerprint.is_empty() || is_hex(fingerprint.trim(), 64),
+        "an invalid fingerprint of the certificate",
+    )
+}
+
+fn is_hex(text: &str, length: usize) -> bool {
+    text.len() == length && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// HTTP, SOCKS5 and GOST relays.
 fn plain_proxy(proxy: &Row, kind: &str) -> Check {
-    let fingerprint = text(proxy, "fingerprint");
-    let digits = fingerprint.replace(':', "");
-    let digits = digits.trim();
-    need(
-        fingerprint.is_empty()
-            || (!BROWSERS.contains(&fingerprint.as_str())
-                && digits.len() == 64
-                && digits.bytes().all(|b| b.is_ascii_hexdigit())),
-        "an invalid fingerprint of the certificate",
-    )?;
+    fingerprint(proxy)?;
     need(
         is_client_certificate(&text(proxy, "certificate"), &text(proxy, "private-key")),
         "an invalid certificate of the client",
@@ -575,26 +567,42 @@ fn snell(proxy: &Row) -> Check {
         ![0, 1, 2].contains(&version) || php::filled(proxy.get("udp")).is_none(),
         "UDP over a version of Snell without it",
     )?;
-    let mode = php::first(proxy, &["obfs-opts"])
-        .and_then(|options| options.get("mode"))
-        .map(php::text)
-        .unwrap_or_default();
+    let none = Row::new();
+    let options = proxy.get("obfs-opts").and_then(Value::as_object).unwrap_or(&none);
+    let has = |names: &[&str]| names.iter().all(|name| !text(options, name).is_empty());
     need(
-        ["", "tls", "http", "shadow-tls", "restls", "jls"].contains(&mode.as_str())
-            && !(version == 6 && ["tls", "http"].contains(&mode.as_str())),
-        "an unknown obfuscation",
+        match text(options, "mode").as_str() {
+            "" => true,
+            "tls" | "http" => version != 6,
+            "shadow-tls" => has(&["host"]),
+            "jls" => has(&["host", "username", "password"]),
+            "restls" => {
+                has(&["host", "password"])
+                    && ["tls12", "tls13"].contains(&text(options, "version-hint").as_str())
+                    && text(options, "restls-script").split(',').all(is_restls_line)
+            }
+            _ => false,
+        },
+        "an unknown obfuscation, or one that lacks an option",
     )?;
-    let host = proxy
-        .get("obfs-opts")
-        .and_then(|options| php::filled(options.get("host")));
-    need(
-        ["", "tls", "http"].contains(&mode.as_str()) || host.is_some(),
-        "an obfuscation without a host",
-    )?;
+    fingerprint(options)?;
     need(
         version != 6 || (12..=255).contains(&text(proxy, "psk").len()),
         "a key Snell 6 does not take",
     )
+}
+
+/// `300?100<1`: a length, a number added to it at random, and the answers waited for.
+fn is_restls_line(line: &str) -> bool {
+    let line = line.replace(' ', "");
+    let (length, answers) = line.split_once('<').unwrap_or((line.as_str(), "0"));
+    let (least, random) = length.split_once(['?', '~']).unwrap_or((length, "0"));
+    let number = |text: &str| text.parse::<u32>().ok().filter(|_| !text.starts_with('+'));
+    line.is_empty()
+        || matches!(
+            (number(least), number(random), number(answers)),
+            (Some(least), Some(random), Some(0..255)) if least < 1 << 15 && random < 1 << 15 && least + random <= 1 << 15
+        )
 }
 
 fn is_wireguard_key(key: &str) -> bool {
@@ -824,6 +832,14 @@ fn sudoku(proxy: &Row) -> Check {
         is_one_of(mask, "mode", &MASKS) && is_one_of(mask, "multiplex", &SWITCHES),
         "an unknown option of Sudoku",
     )?;
+    // Versions before 1.19.33 draw the padding between two percentages.
+    let percent = |option| proxy.get(option).filter(|share| !share.is_null()).map(php::int);
+    let (from, to) = (percent("padding-min"), percent("padding-max"));
+    need(
+        [from, to].into_iter().flatten().all(|share| (0..=100).contains(&share))
+            && from.zip(to).is_none_or(|(from, to)| from <= to),
+        "a padding outside of 0 to 100",
+    )?;
     let root = php::text_of(mask, &["path-root"]);
     let root = if root.is_empty() {
         text(proxy, "path-root")
@@ -922,36 +938,65 @@ fn openvpn(proxy: &Row) -> Check {
     need(
         !certificate.is_empty() || !text(proxy, "username").trim().is_empty(),
         "neither a certificate nor a name",
-    )
+    )?;
+    let is_key = |option: &str| {
+        let key = text(proxy, option);
+        key.trim().is_empty() || is_static_key(&key)
+    };
+    let wrapped = text(proxy, "tls-crypt-v2");
+    let wrapped: String = wrapped
+        .lines()
+        .filter(|line| !line.contains("-----"))
+        .map(str::trim)
+        .collect();
+    need(
+        is_key("tls-auth")
+            && is_key("tls-crypt")
+            && (wrapped.is_empty() || BASE64_STANDARD.decode(wrapped).is_ok_and(|key| key.len() > 256)),
+        "an invalid TLS key",
+    )?;
+    name_servers(proxy)
+}
+
+/// OpenVPN's static key: 256 bytes as hexadecimal lines.
+fn is_static_key(key: &str) -> bool {
+    let is_digits = |line: &&str| !line.starts_with('#') && !line.contains(" OpenVPN Static key");
+    let digits: String = key.lines().map(str::trim).filter(is_digits).collect();
+    is_hex(&digits, 512)
 }
 
 fn zerotier(proxy: &Row) -> Check {
-    let network = text(proxy, "network");
-    need(
-        network.len() == 16 && network.bytes().all(|b| b.is_ascii_hexdigit()),
-        "an invalid network",
-    )?;
+    need(is_hex(&text(proxy, "network"), 16), "an invalid network")?;
     need(text(proxy, "planet").is_empty(), "a file customers do not have")?;
-    let orbits = proxy.get("orbit").and_then(Value::as_array);
-    let is_id = |orbit: &Value, key: &str, length: usize| {
-        let id = orbit.get(key).map(php::text).unwrap_or_default();
-        id.len() == length && id.bytes().all(|b| b.is_ascii_hexdigit()) && id.bytes().any(|b| b != b'0')
-    };
     let mut worlds: Vec<String> = Vec::new();
-    for orbit in orbits.into_iter().flatten() {
+    for orbit in proxy.get("orbit").and_then(Value::as_array).into_iter().flatten() {
+        let of = |key: &str| orbit.get(key).map(php::text).unwrap_or_default();
+        let (world, seed) = (of("world"), of("seed"));
         need(
-            is_id(orbit, "world", 16) && is_id(orbit, "seed", 10) && !worlds.contains(&php::text(&orbit["world"])),
+            is_hex(&world, 16) && is_hex(&seed, 10) && !world.trim_matches('0').is_empty() && !worlds.contains(&world),
             "an invalid orbit",
         )?;
-        worlds.push(php::text(&orbit["world"]));
+        worlds.push(world);
     }
-    let of = |option: &str, or: i64| proxy.get(option).map(php::int).filter(|size| *size != 0).unwrap_or(or);
-    need((1280..=10_000).contains(&of("mtu", 1280)), "an invalid size of packets")?;
+    let is_within = |option: &str, from: i64, to: i64| {
+        let value = proxy.get(option).map_or(0, php::int);
+        value == 0 || (from..=to).contains(&value)
+    };
+    need(
+        is_within("mtu", 1280, 10_000)
+            && is_within("physical-mtu", 510, 10_324)
+            && is_within("primary-port", 0, 65_535)
+            && is_within("secondary-port", -1, 65_535)
+            && is_within("remote-trace-level", 0, 30)
+            && is_one_of(proxy, "tcp-fallback-mode", &["auto", "force", "disable"]),
+        "an option outside its range",
+    )?;
     let target = text(proxy, "remote-trace-target");
     need(
-        target.is_empty() || (target.len() == 10 && target.bytes().all(|b| b.is_ascii_hexdigit())),
+        target.is_empty() || is_hex(&target, 10),
         "an invalid target of the trace",
-    )
+    )?;
+    name_servers(proxy)
 }
 
 fn easytier(proxy: &Row) -> Check {
@@ -991,4 +1036,48 @@ fn easytier(proxy: &Row) -> Check {
 pub fn is_ip(host: &str) -> bool {
     let host = host.trim_matches(['[', ']']);
     host.parse::<Ipv4Addr>().is_ok() || host.parse::<Ipv6Addr>().is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(serde::Deserialize)]
+    struct Changed {
+        node: String,
+        option: String,
+        value: Value,
+        reason: Option<String>,
+    }
+
+    /// Every kind as the panel writes it, and then with one option changed. mihomo 1.19.36 itself was given the same list:
+    /// it opens whatever stays, and refuses what is left out but for nodes that could never connect.
+    #[test]
+    fn what_mihomo_refuses_is_left_out() {
+        let profile = include_str!("../../../tests/fixtures/profiles/php/mihomo.txt");
+        let profile: Value = serde_yaml_ng::from_str(profile).unwrap();
+        let proxies = profile["proxies"].as_array().unwrap();
+        for proxy in proxies {
+            assert_eq!(check(proxy.as_object().unwrap()), Ok(()), "{}", proxy["name"]);
+        }
+        let list = include_str!("../../../tests/fixtures/profiles/mihomo_options.json");
+        let list: Vec<Changed> = serde_json::from_str(list).unwrap();
+        assert!(list.len() > 70);
+        for Changed {
+            node,
+            option,
+            value,
+            reason,
+        } in list
+        {
+            let mut proxy = proxies.iter().find(|proxy| proxy["name"] == node).unwrap().clone();
+            let mut at = &mut proxy;
+            for part in option.split('.') {
+                at = &mut at[part];
+            }
+            *at = value;
+            let verdict = check(proxy.as_object().unwrap());
+            assert_eq!(verdict.err(), reason.as_deref(), "{node}: {option}");
+        }
+    }
 }

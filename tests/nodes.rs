@@ -64,7 +64,7 @@ async fn isolated_feed_rotation_and_usage(app: Application) -> laravel::Result<(
         .acting_as(&user)
         .await
         .assert_redirect();
-    app.get(&feed).await.assert_not_found();
+    app.get(&feed).await.assert_forbidden().assert_see("token is error");
     let next = AccessKey::find_or_fail(key.id).await?;
     assert_ne!(next.uuid, key.uuid);
     let other_plan = create!(Plan {
